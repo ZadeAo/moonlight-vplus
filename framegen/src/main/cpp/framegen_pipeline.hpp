@@ -29,6 +29,7 @@ bool prewarmContext(int width, int height);
 StatsSnapshot getStatsSnapshot();
 
 void reset();
+void setEngineConfig(int32_t engine, int32_t frayxelMultiplier, int32_t frayxelMode);
 void setHdrMode(int32_t mode, bool fullRange);
 void setOutputFrameRate(int32_t fps);
 void setTuningConfig(int32_t internalWidth,

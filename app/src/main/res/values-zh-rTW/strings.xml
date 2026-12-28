@@ -499,8 +499,24 @@
     <string name="toast_developer_verification_expired">GitHub 授權已過期，請重新開始驗證。</string>
     <string name="toast_developer_verification_failed">開發者功能解鎖失敗：%1$s</string>
     <string name="toast_developer_open_project_failed">無法打開專案頁面：%1$s</string>
+    <string name="title_framegen_engine">插幀引擎</string>
+    <string name="summary_framegen_engine">內建 Frayxel 無需額外檔案；Lossless Scaling（LSFG）需要匯入 Lossless.dll。</string>
+    <string name="framegen_engine_frayxel">Frayxel（內建）</string>
+    <string name="framegen_engine_lsfg">Lossless Scaling（LSFG）</string>
+    <string name="title_framegen_frayxel_multiplier">Frayxel 倍率</string>
+    <string name="summary_framegen_frayxel_multiplier">每個原始影格生成的影格數（2×～6×），倍率越高 GPU 負載越大。</string>
+    <string name="framegen_multiplier_2x">2×</string>
+    <string name="framegen_multiplier_3x">3×</string>
+    <string name="framegen_multiplier_4x">4×</string>
+    <string name="framegen_multiplier_5x">5×</string>
+    <string name="framegen_multiplier_6x">6×</string>
+    <string name="title_framegen_frayxel_mode">Frayxel 合成檔位</string>
+    <string name="summary_framegen_frayxel_mode">標準檔畫質優先，平衡檔降低 SDR 亮度讀寫，效能檔使用半解析度光流。</string>
+    <string name="framegen_frayxel_mode_standard">標準（畫質優先）</string>
+    <string name="framegen_frayxel_mode_balanced">平衡</string>
+    <string name="framegen_frayxel_mode_performance">效能</string>
     <string name="title_framegen_enabled">插幀增強</string>
-    <string name="summary_framegen_enabled">在手機端生成額外幀，讓串流更順滑。想輸出 120Hz 時請把串流幀率設為 60 FPS；超過目標刷新率一半的設定不會提升插幀效果。</string>
+    <string name="summary_framegen_enabled">在手機端生成額外幀，讓串流更順滑。Frayxel 支援 2×～6× 且無需匯入 Lossless.dll；請選擇與螢幕刷新率匹配的倍率。</string>
     <string name="summary_framegen_enabled_locked">請先解鎖開發者功能，再啟用插幀增強。</string>
     <string name="summary_framegen_enabled_needs_dll">請先匯入插幀引擎檔案，然後在下一次串流中啟用。</string>
     <string name="title_framegen_adaptive_enabled">弱網補幀</string>
@@ -520,7 +536,7 @@
     <string name="summary_framegen_pick_lossless_dll_selected">插幀引擎已準備好：%1$s
 再次點擊可重新匯入。</string>
     <string name="toast_framegen_selftest_result">裝置支援檢查：%1$s</string>
-    <string name="toast_framegen_enabled_warning">插幀增強將在下次串流時啟用。想輸出 120Hz 時請把串流幀率設為 60 FPS。</string>
+    <string name="toast_framegen_enabled_warning">插幀增強將在下次串流時啟用。請選擇與螢幕刷新率匹配的倍率。</string>
     <string name="toast_framegen_stream_enabled">本次串流已啟用插幀增強。</string>
     <string name="toast_framegen_unavailable">目前裝置不支援插幀增強，需要 Android 10+、arm64-v8a 與 Vulkan 1.1。</string>
     <string name="toast_framegen_need_lossless_dll">請先匯入 Lossless.dll，再啟用插幀增強。</string>

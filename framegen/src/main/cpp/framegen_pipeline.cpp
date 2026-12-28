@@ -10,6 +10,11 @@
 #include "extract/extract.hpp"
 #include "extract/trans.hpp"
 #include "fsr_upscaler.hpp"
+#include "frayxel_rt_vk.h"
+
+extern "C" int frayxel_vk_host_bind(VkDevice dev, VkInstance instance,
+                                    PFN_vkGetInstanceProcAddr gipa,
+                                    PFN_vkGetDeviceProcAddr gdpa);
 
 #include "yuv_to_rgba.comp.spv.h"
 #include "yuv_to_rgba16f.comp.spv.h"
@@ -20,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
@@ -47,6 +53,12 @@ namespace {
 constexpr int32_t kHdrModeSdr = 0;
 constexpr int32_t kHdrModeHdr10 = 1;
 constexpr int32_t kHdrModeHlg = 2;
+
+constexpr int32_t kEngineLsfg = 0;
+constexpr int32_t kEngineFrayxel = 1;
+constexpr int32_t kFrayxelModeStandard = 0;
+constexpr int32_t kFrayxelModeBalanced = 1;
+constexpr int32_t kFrayxelModePerformance = 2;
 
 constexpr int32_t kDataspaceSrgbFull = static_cast<int32_t>(ADATASPACE_SRGB);
 constexpr int32_t kDataspaceBt2020HlgFull = static_cast<int32_t>(ADATASPACE_BT2020_HLG);
@@ -110,6 +122,10 @@ struct VulkanContext {
     uint32_t queueFamilyIndex{UINT32_MAX};
     VkCommandPool cmdPool{VK_NULL_HANDLE};
     VkPhysicalDeviceMemoryProperties memProps{};
+    uint32_t apiVersion{VK_API_VERSION_1_1};
+    PFN_vkGetInstanceProcAddr instanceProcAddr{nullptr};
+    PFN_vkGetDeviceProcAddr deviceProcAddr{nullptr};
+    bool frayxelFeaturesSupported{false};
 
     ~VulkanContext() {
         if (device != VK_NULL_HANDLE) {
@@ -211,9 +227,62 @@ struct ContextResources {
     VkFence dispatchFence{VK_NULL_HANDLE};
     std::vector<DecoderAhbImport> decoderImports;
 
+    // Frayxel 帧生成引擎（内置，2×～6×）。与 LSFG 互斥，按流启动时的引擎配置二选一。
+    int32_t engine{kEngineLsfg};
+    VkInstance ownerInstance{VK_NULL_HANDLE};
+    PFN_vkGetInstanceProcAddr ownerGipa{nullptr};
+    PFN_vkGetDeviceProcAddr ownerGdpa{nullptr};
+    bool fxApiReady{false};
+    FxRtApiVk fxApi{};
+    uint32_t fxCapFlags{0};
+    FxRtStreamVk* fxStream{nullptr};
+    int32_t fxMode{0};
+    int32_t fxMultiplier{2};
+    int32_t fxWidth{0};
+    int32_t fxHeight{0};
+    VkFormat fxFormat{VK_FORMAT_UNDEFINED};
+    uint32_t fxHdrOption{0};
+    VkImage fxOutImages[FX_MAX_OUTPUTS]{};
+    VkDeviceMemory fxOutMemories[FX_MAX_OUTPUTS]{};
+    VkImageView fxOutViews[FX_MAX_OUTPUTS]{};
+    VkFence fxFences[FXRT_SLOT_COUNT]{};
+    uint32_t fxSlot{0};
+    uint64_t fxFrameId{0};
+    bool fxNeedReset{true};
+    bool fxInputInitialized{false};
+    bool fxDisabled{false};
+
     ~ContextResources() {
+        if (fxStream != nullptr && fxApi.destroy != nullptr) {
+            if (ownerDevice != VK_NULL_HANDLE && ownerInstance != VK_NULL_HANDLE &&
+                ownerGipa != nullptr) {
+                frayxel_vk_host_bind(ownerDevice, ownerInstance, ownerGipa, ownerGdpa);
+            }
+            fxApi.destroy(fxStream);
+            fxStream = nullptr;
+        }
         if (ownerDevice == VK_NULL_HANDLE) {
             return;
+        }
+        for (auto& fence : fxFences) {
+            if (fence != VK_NULL_HANDLE) {
+                vkDestroyFence(ownerDevice, fence, nullptr);
+                fence = VK_NULL_HANDLE;
+            }
+        }
+        for (int i = 0; i < FX_MAX_OUTPUTS; ++i) {
+            if (fxOutViews[i] != VK_NULL_HANDLE) {
+                vkDestroyImageView(ownerDevice, fxOutViews[i], nullptr);
+                fxOutViews[i] = VK_NULL_HANDLE;
+            }
+            if (fxOutImages[i] != VK_NULL_HANDLE) {
+                vkDestroyImage(ownerDevice, fxOutImages[i], nullptr);
+                fxOutImages[i] = VK_NULL_HANDLE;
+            }
+            if (fxOutMemories[i] != VK_NULL_HANDLE) {
+                vkFreeMemory(ownerDevice, fxOutMemories[i], nullptr);
+                fxOutMemories[i] = VK_NULL_HANDLE;
+            }
         }
         for (auto& import : decoderImports) {
             if (import.view != VK_NULL_HANDLE) {
@@ -348,6 +417,9 @@ struct ContextResources {
     }
 };
 
+std::atomic<int32_t> g_framegenEngine{kEngineLsfg};
+std::atomic<int32_t> g_frayxelMultiplier{2};
+std::atomic<int32_t> g_frayxelMode{0};
 std::atomic<ProbeState> g_probeState{ProbeState::kUninitialized};
 std::atomic<ContextBootState> g_contextBootState{ContextBootState::kUninitialized};
 std::atomic<bool> g_hdrEnabled{false};
@@ -1311,16 +1383,25 @@ bool probeVulkanAhbSupport() {
 std::unique_ptr<VulkanContext> buildVulkanContext() {
     auto ctx = std::make_unique<VulkanContext>();
 
-    const VkApplicationInfo appInfo{
+    uint32_t instanceApiVersion = VK_API_VERSION_1_1;
+    if (vkEnumerateInstanceVersion != nullptr) {
+        uint32_t loaderVersion = VK_API_VERSION_1_1;
+        if (vkEnumerateInstanceVersion(&loaderVersion) == VK_SUCCESS &&
+            loaderVersion >= VK_API_VERSION_1_2) {
+            instanceApiVersion = VK_API_VERSION_1_2;
+        }
+    }
+
+    VkApplicationInfo appInfo{
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pNext = nullptr,
         .pApplicationName = "moonlight-framegen",
         .applicationVersion = 1,
         .pEngineName = "moonlight",
         .engineVersion = 1,
-        .apiVersion = VK_API_VERSION_1_1,
+        .apiVersion = instanceApiVersion,
     };
-    const VkInstanceCreateInfo instanceCi{
+    VkInstanceCreateInfo instanceCi{
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
@@ -1330,10 +1411,33 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
         .enabledExtensionCount = 0,
         .ppEnabledExtensionNames = nullptr,
     };
-    if (vkCreateInstance(&instanceCi, nullptr, &ctx->instance) != VK_SUCCESS) {
+    if (vkCreateInstance(&instanceCi, nullptr, &ctx->instance) != VK_SUCCESS &&
+        instanceApiVersion > VK_API_VERSION_1_1) {
+        // 某些 Vulkan 1.1 设备驱动不接受 1.2 实例；降级后再试一次，LSFG 路径仍可工作。
+        appInfo.apiVersion = VK_API_VERSION_1_1;
+        ctx->instance = VK_NULL_HANDLE;
+        if (vkCreateInstance(&instanceCi, nullptr, &ctx->instance) != VK_SUCCESS) {
+            throw std::runtime_error("vkCreateInstance (long-lived) failed");
+        }
+        instanceApiVersion = VK_API_VERSION_1_1;
+    } else if (ctx->instance == VK_NULL_HANDLE) {
         throw std::runtime_error("vkCreateInstance (long-lived) failed");
     }
+    ctx->apiVersion = instanceApiVersion;
     volkLoadInstance(ctx->instance);
+
+    void* vkLib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (vkLib == nullptr) {
+        vkLib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    }
+    if (vkLib != nullptr) {
+        ctx->instanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+            dlsym(vkLib, "vkGetInstanceProcAddr"));
+        if (ctx->instanceProcAddr != nullptr) {
+            ctx->deviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+                ctx->instanceProcAddr(ctx->instance, "vkGetDeviceProcAddr"));
+        }
+    }
 
     uint32_t gpuCount = 0;
     if (vkEnumeratePhysicalDevices(ctx->instance, &gpuCount, nullptr) != VK_SUCCESS || gpuCount == 0) {
@@ -1396,12 +1500,70 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
         .pQueuePriorities = &queuePriority,
     };
 
+    // Frayxel 需要 shaderStorageImageWriteWithoutFormat / ExtendedFormats 与 shaderFloat16。
+    VkPhysicalDeviceVulkan12Features available12{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+    };
+    VkPhysicalDeviceShaderFloat16Int8Features availableF16Ext{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+    };
+    const bool useF16Extension = ctx->apiVersion < VK_API_VERSION_1_2 &&
+        hasDeviceExtension(ctx->physicalDevice, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+    VkPhysicalDeviceFeatures2 availableFeatures{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = ctx->apiVersion >= VK_API_VERSION_1_2
+            ? static_cast<void*>(&available12)
+            : (useF16Extension ? static_cast<void*>(&availableF16Ext) : nullptr),
+    };
+    if (vkGetPhysicalDeviceFeatures2 != nullptr) {
+        vkGetPhysicalDeviceFeatures2(ctx->physicalDevice, &availableFeatures);
+    } else {
+        vkGetPhysicalDeviceFeatures(ctx->physicalDevice, &availableFeatures.features);
+    }
+    VkPhysicalDeviceProperties gpuProps{};
+    vkGetPhysicalDeviceProperties(ctx->physicalDevice, &gpuProps);
+    const bool supportsWriteWithoutFormat =
+        availableFeatures.features.shaderStorageImageWriteWithoutFormat == VK_TRUE;
+    const bool supportsExtendedFormats =
+        availableFeatures.features.shaderStorageImageExtendedFormats == VK_TRUE;
+    const bool supportsShaderFloat16 = ctx->apiVersion >= VK_API_VERSION_1_2
+        ? available12.shaderFloat16 == VK_TRUE
+        : (useF16Extension && availableF16Ext.shaderFloat16 == VK_TRUE);
+    ctx->frayxelFeaturesSupported =
+        gpuProps.apiVersion >= VK_API_VERSION_1_1 &&
+        supportsWriteWithoutFormat && supportsExtendedFormats && supportsShaderFloat16;
+
+    VkPhysicalDeviceFeatures enabledFeatures{};
+    enabledFeatures.shaderStorageImageWriteWithoutFormat =
+        supportsWriteWithoutFormat ? VK_TRUE : VK_FALSE;
+    enabledFeatures.shaderStorageImageExtendedFormats =
+        supportsExtendedFormats ? VK_TRUE : VK_FALSE;
+
+    VkPhysicalDeviceVulkan12Features enabled12{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .shaderFloat16 = supportsShaderFloat16 ? VK_TRUE : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderFloat16Int8Features enabledF16Ext{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+        .shaderFloat16 = (useF16Extension && supportsShaderFloat16) ? VK_TRUE : VK_FALSE,
+    };
     VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcrFeatures{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,
         .pNext = nullptr,
         .samplerYcbcrConversion = VK_TRUE,
     };
+    if (supportsShaderFloat16) {
+        if (ctx->apiVersion >= VK_API_VERSION_1_2) {
+            ycbcrFeatures.pNext = &enabled12;
+        } else if (useF16Extension) {
+            ycbcrFeatures.pNext = &enabledF16Ext;
+        }
+    }
 
+    std::vector<const char*> enabledExts(std::begin(kRequiredExts), std::end(kRequiredExts));
+    if (useF16Extension) {
+        enabledExts.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+    }
     const VkDeviceCreateInfo deviceCi{
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &ycbcrFeatures,
@@ -1410,9 +1572,9 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
         .pQueueCreateInfos = &queueCi,
         .enabledLayerCount = 0,
         .ppEnabledLayerNames = nullptr,
-        .enabledExtensionCount = static_cast<uint32_t>(std::size(kRequiredExts)),
-        .ppEnabledExtensionNames = kRequiredExts,
-        .pEnabledFeatures = nullptr,
+        .enabledExtensionCount = static_cast<uint32_t>(enabledExts.size()),
+        .ppEnabledExtensionNames = enabledExts.data(),
+        .pEnabledFeatures = &enabledFeatures,
     };
     if (vkCreateDevice(ctx->physicalDevice, &deviceCi, nullptr, &ctx->device) != VK_SUCCESS) {
         throw std::runtime_error("vkCreateDevice (long-lived) failed");
@@ -1435,16 +1597,163 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
 
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(ctx->physicalDevice, &props);
-    LOGI("stage3.3a: long-lived VkDevice ready gpu=\"%s\" qf=%u driver=0x%x apiVer=%u.%u.%u",
+    LOGI("stage3.3a: long-lived VkDevice ready gpu=\"%s\" qf=%u driver=0x%x apiVer=%u.%u.%u "
+         "frayxelFeat=%d (write=%d extFmt=%d f16=%d extF16=%d)",
          props.deviceName, ctx->queueFamilyIndex, props.driverVersion,
          VK_VERSION_MAJOR(props.apiVersion),
          VK_VERSION_MINOR(props.apiVersion),
-         VK_VERSION_PATCH(props.apiVersion));
+         VK_VERSION_PATCH(props.apiVersion),
+         static_cast<int>(ctx->frayxelFeaturesSupported),
+         static_cast<int>(supportsWriteWithoutFormat),
+         static_cast<int>(supportsExtendedFormats),
+         static_cast<int>(supportsShaderFloat16),
+         static_cast<int>(useF16Extension));
 
     return ctx;
 }
 
 } // namespace
+
+bool bindFrayxelHostLocked() {
+    if (g_vk == nullptr || g_vk->device == VK_NULL_HANDLE || g_vk->instance == VK_NULL_HANDLE ||
+        g_vk->instanceProcAddr == nullptr) {
+        return false;
+    }
+    return frayxel_vk_host_bind(
+        g_vk->device, g_vk->instance, g_vk->instanceProcAddr, g_vk->deviceProcAddr) != 0;
+}
+
+void destroyFrayxelStreamLocked(ContextResources& resources) {
+    if (resources.fxStream != nullptr && resources.fxApi.destroy != nullptr) {
+        if (resources.ownerDevice != VK_NULL_HANDLE && resources.ownerInstance != VK_NULL_HANDLE &&
+            resources.ownerGipa != nullptr) {
+            frayxel_vk_host_bind(resources.ownerDevice, resources.ownerInstance,
+                                 resources.ownerGipa, resources.ownerGdpa);
+        } else {
+            bindFrayxelHostLocked();
+        }
+        resources.fxApi.destroy(resources.fxStream);
+    }
+    resources.fxStream = nullptr;
+    resources.fxApiReady = false;
+}
+
+void ensureFrayxelStreamLocked(ContextResources& resources) {
+    if (!g_vk->frayxelFeaturesSupported) {
+        throw std::runtime_error("Frayxel requires Vulkan 1.1 shaderFloat16/storage write features");
+    }
+    if (!bindFrayxelHostLocked()) {
+        throw std::runtime_error("Frayxel Vulkan host bind failed");
+    }
+
+    FxRtApiVk api{};
+    api.structSize = sizeof(api);
+    int32_t rc = fxGetRealtimeApiVulkan(FXRT_ABI_V2, &api);
+    if (rc != FXRT_OK || api.getCaps == nullptr || api.create == nullptr ||
+        api.queryFormat == nullptr || api.record == nullptr || api.submitted == nullptr ||
+        api.cancel == nullptr || api.retire == nullptr || api.destroy == nullptr ||
+        api.lastError == nullptr) {
+        throw std::runtime_error("Frayxel realtime Vulkan API unavailable rc=" + std::to_string(rc));
+    }
+
+    FxRtCaps caps{};
+    caps.structSize = sizeof(caps);
+    rc = api.getCaps(g_vk->physicalDevice, g_vk->device, g_vk->queueFamilyIndex, &caps);
+    if (rc != FXRT_OK || (caps.flags & FXRT_CAP_FLOW) == 0 || caps.maxFlowMultiplier < 2) {
+        throw std::runtime_error(
+            "Frayxel caps unsupported rc=" + std::to_string(rc) +
+            " flags=" + std::to_string(caps.flags));
+    }
+    resources.fxCapFlags = caps.flags;
+
+    int32_t mode = std::clamp(g_frayxelMode.load(std::memory_order_acquire),
+                              kFrayxelModeStandard, kFrayxelModePerformance);
+    if (mode == kFrayxelModeBalanced && (caps.flags & FXRT_CAP_BALANCED) == 0) {
+        LOGW("Frayxel balanced mode unavailable on this device; using standard");
+        mode = kFrayxelModeStandard;
+    }
+
+    FxRtStreamVk* stream = nullptr;
+    for (;;) {
+        FxRtConfig config{};
+        config.structSize = sizeof(config);
+        config.algorithm = FXRT_FLOW;
+        config.shaderVariant = mode == kFrayxelModePerformance ? FXRT_PERFORMANCE
+            : mode == kFrayxelModeBalanced ? FXRT_BALANCED
+                                           : FXRT_STANDARD;
+        config.options = (mode == kFrayxelModePerformance ? FXRT_HALF_FLOW : 0u) |
+                         resources.fxHdrOption;
+        config.lumaMode = FX_LUMA_FLOAT16;
+        config.weights = nullptr;
+        config.weightCount = 0;
+        rc = api.create(g_vk->physicalDevice, g_vk->device, g_vk->queueFamilyIndex,
+                        &config, 0, &stream);
+        if (mode == kFrayxelModeBalanced &&
+            (rc == FXRT_INVALID || rc == FXRT_UNSUPPORTED)) {
+            LOGW("Frayxel balanced stream refused rc=%d; falling back to standard", rc);
+            stream = nullptr;
+            mode = kFrayxelModeStandard;
+            continue;
+        }
+        break;
+    }
+    if (rc != FXRT_OK || stream == nullptr) {
+        const char* err = api.lastError != nullptr ? api.lastError() : "";
+        throw std::runtime_error(
+            "Frayxel create stream failed rc=" + std::to_string(rc) + " err=" + (err ? err : ""));
+    }
+
+    uint32_t formatFlags = 0;
+    rc = api.queryFormat(stream, resources.vkFormat, &formatFlags);
+    if (rc != FXRT_OK ||
+        (formatFlags & (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT)) !=
+            (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT)) {
+        api.destroy(stream);
+        throw std::runtime_error(
+            "Frayxel does not accept format " + std::to_string(static_cast<int>(resources.vkFormat)) +
+            " rc=" + std::to_string(rc) + " flags=" + std::to_string(formatFlags));
+    }
+
+    resources.fxApi = api;
+    resources.fxStream = stream;
+    resources.fxApiReady = true;
+    resources.fxMode = mode;
+    resources.fxMultiplier = std::clamp(g_frayxelMultiplier.load(std::memory_order_acquire), 2, 6);
+    resources.fxWidth = static_cast<int32_t>(resources.width);
+    resources.fxHeight = static_cast<int32_t>(resources.height);
+    resources.fxFormat = resources.vkFormat;
+    resources.fxSlot = 0;
+    resources.fxFrameId = 0;
+    resources.fxNeedReset = true;
+    resources.fxInputInitialized = false;
+    resources.fxDisabled = false;
+
+    for (int i = 0; i < FX_MAX_OUTPUTS; ++i) {
+        const auto out = createDeviceColorImage(
+            g_vk->device, g_vk->memProps, resources.width, resources.height, resources.vkFormat);
+        resources.fxOutImages[i] = out.image;
+        resources.fxOutMemories[i] = out.memory;
+        resources.fxOutViews[i] = out.view;
+    }
+    for (int i = 0; i < FXRT_SLOT_COUNT; ++i) {
+        VkFenceCreateInfo fenceCi{
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+        };
+        if (vkCreateFence(g_vk->device, &fenceCi, nullptr, &resources.fxFences[i]) != VK_SUCCESS) {
+            throw std::runtime_error("Frayxel fence creation failed");
+        }
+    }
+
+    LOGI("Frayxel stream ready mode=%d requestedMode=%d mult=%d format=%d size=%ux%u caps=%#x",
+         resources.fxMode,
+         g_frayxelMode.load(std::memory_order_acquire),
+         resources.fxMultiplier,
+         static_cast<int>(resources.fxFormat),
+         resources.width, resources.height,
+         resources.fxCapFlags);
+}
 
 bool ensureVulkanAhbReady(AHardwareBuffer* ahb, int width, int height, int format) {
     if (ahb == nullptr) {
@@ -1532,16 +1841,23 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
                  static_cast<long long>(elapsedMs(bootStart, std::chrono::steady_clock::now())));
         }
 
-        const auto extractStart = std::chrono::steady_clock::now();
-        Extract::extractShaders();
-        const auto extractEnd = std::chrono::steady_clock::now();
-        LOGI("stage3.2 bootstrap timing: extractShaders=%lldms total=%lldms",
-             static_cast<long long>(elapsedMs(extractStart, extractEnd)),
-             static_cast<long long>(elapsedMs(bootStart, extractEnd)));
+        const int32_t engine = g_framegenEngine.load(std::memory_order_acquire) == kEngineFrayxel
+            ? kEngineFrayxel
+            : kEngineLsfg;
+
+        if (engine == kEngineLsfg) {
+            const auto extractStart = std::chrono::steady_clock::now();
+            Extract::extractShaders();
+            const auto extractEnd = std::chrono::steady_clock::now();
+            LOGI("stage3.2 bootstrap timing: extractShaders=%lldms total=%lldms",
+                 static_cast<long long>(elapsedMs(extractStart, extractEnd)),
+                 static_cast<long long>(elapsedMs(bootStart, extractEnd)));
+        }
 
         // 先创建 LSFG 自己的 AHB 共享上下文。注意：这里还没有把 decoder AHB copy 到 owned input，
         // 所以后续 submit 仍保持关闭；这一步只验证 device/shader/context 三件事能否真正建立。
         auto resources = std::make_unique<ContextResources>();
+        resources->engine = engine;
         resources->width = ctxWidth;
         resources->height = ctxHeight;
         resources->presentWidth = streamWidth;
@@ -1555,20 +1871,37 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
         resources->presentAhbFormat = resources->ahbFormat;
         resources->presentVkFormat = resources->vkFormat;
         if (resources->hdrPassthrough) {
-            resources->ahbFormat = AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT;
-            resources->vkFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-            resources->windowDataspace = hdrDataspaceForMode(hdrMode, hdrFullRange);
-            if (kPreferHdrRgb10Present) {
-                resources->presentAhbFormat = AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM;
-                resources->presentVkFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-                resources->windowFormat =
-                    static_cast<int32_t>(AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM);
-                resources->bytesPerPixel = 4;
-            } else {
+            if (engine == kEngineFrayxel) {
+                // Frayxel 实时流只支持 SDR、scRGB 与 HDR10 PQ。月光串流的 HDR 采样已是
+                // BT.2020 PQ 编码，使用与呈现一致的 10-bit PQ 格式直接交给 Frayxel。
+                if (hdrMode != kHdrModeHdr10) {
+                    throw std::runtime_error("Frayxel HDR supports HDR10 PQ only");
+                }
+                resources->ahbFormat = AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM;
+                resources->vkFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
                 resources->presentAhbFormat = resources->ahbFormat;
                 resources->presentVkFormat = resources->vkFormat;
-                resources->windowFormat = WINDOW_FORMAT_RGBA_FP16;
-                resources->bytesPerPixel = 8;
+                resources->windowFormat =
+                    static_cast<int32_t>(AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM);
+                resources->windowDataspace = hdrDataspaceForMode(hdrMode, hdrFullRange);
+                resources->bytesPerPixel = 4;
+                resources->fxHdrOption = FXRT_HDR10_PQ;
+            } else {
+                resources->ahbFormat = AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT;
+                resources->vkFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+                resources->windowDataspace = hdrDataspaceForMode(hdrMode, hdrFullRange);
+                if (kPreferHdrRgb10Present) {
+                    resources->presentAhbFormat = AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM;
+                    resources->presentVkFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+                    resources->windowFormat =
+                        static_cast<int32_t>(AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM);
+                    resources->bytesPerPixel = 4;
+                } else {
+                    resources->presentAhbFormat = resources->ahbFormat;
+                    resources->presentVkFormat = resources->vkFormat;
+                    resources->windowFormat = WINDOW_FORMAT_RGBA_FP16;
+                    resources->bytesPerPixel = 8;
+                }
             }
         }
         if (decoderDesc.width > 0 && streamWidth > 0) {
@@ -1588,8 +1921,10 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
             resources->presentWidth, resources->presentHeight, resources->presentAhbFormat);
         resources->interpOutput = allocateOwnedColorAhb(
             resources->presentWidth, resources->presentHeight, resources->presentAhbFormat);
-        resources->outputs.emplace_back(
-            allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat));
+        if (engine == kEngineLsfg) {
+            resources->outputs.emplace_back(
+                allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat));
+        }
         const auto allocateEnd = std::chrono::steady_clock::now();
         LOGI("stage3.2 bootstrap timing: allocateOwnedAhb=%lldms total=%lldms fg=%ux%u present=%ux%u hdrPass=%d hdrMode=%d fullRange=%d dataspace=0x%x vkFmt=%d ahbFmt=0x%x presentVkFmt=%d presentAhbFmt=0x%x bpp=%u",
              static_cast<long long>(elapsedMs(allocateStart, allocateEnd)),
@@ -1607,46 +1942,53 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
              resources->bytesPerPixel);
 
         std::vector<AHardwareBuffer*> outputAhbs;
-        outputAhbs.reserve(resources->outputs.size());
-        for (const auto& output : resources->outputs) {
-            outputAhbs.push_back(output.get());
+        if (engine == kEngineLsfg) {
+            outputAhbs.reserve(resources->outputs.size());
+            for (const auto& output : resources->outputs) {
+                outputAhbs.push_back(output.get());
+            }
+
+            setenv("DISABLE_LSFG", "1", 1); // NOLINT(concurrency-mt-unsafe)
+            const bool hdrEnabled = g_hdrEnabled.load(std::memory_order_acquire);
+            constexpr float kFlowScale = 1.0F; // 实测：Adreno 上 <1.0 反而显著变慢（0.5 → waitIdle 65ms→245ms）
+            const auto lsfgInitStart = std::chrono::steady_clock::now();
+            LSFG_3_1::initialize(
+                kFirstAvailableDeviceUuid,
+                hdrEnabled,
+                kFlowScale,
+                kGenerationCount,
+                loadTranslatedShader);
+            const auto lsfgInitEnd = std::chrono::steady_clock::now();
+            LOGI("stage3.2 bootstrap: LSFG_3_1::initialize isHdr=%d flowScale=%.2f generationCount=%u",
+                 static_cast<int>(hdrEnabled), kFlowScale, kGenerationCount);
+            LOGI("stage3.2 bootstrap timing: lsfgInitialize=%lldms total=%lldms",
+                 static_cast<long long>(elapsedMs(lsfgInitStart, lsfgInitEnd)),
+                 static_cast<long long>(elapsedMs(bootStart, lsfgInitEnd)));
+
+            const auto createContextStart = std::chrono::steady_clock::now();
+            resources->contextId = LSFG_3_1::createContextFromAHB(
+                resources->input0.get(),
+                resources->input1.get(),
+                outputAhbs,
+                VkExtent2D{ctxWidth, ctxHeight},
+                resources->vkFormat);
+            const auto createContextEnd = std::chrono::steady_clock::now();
+            LOGI("stage3.2 bootstrap timing: createContextFromAHB=%lldms total=%lldms context=%d",
+                 static_cast<long long>(elapsedMs(createContextStart, createContextEnd)),
+                 static_cast<long long>(elapsedMs(bootStart, createContextEnd)),
+                 resources->contextId);
+            unsetenv("DISABLE_LSFG"); // NOLINT(concurrency-mt-unsafe)
+        } else {
+            LOGI("stage3.2 bootstrap: engine=frayxel (skip LSFG initialize and Lossless.dll extraction)");
         }
-
-        setenv("DISABLE_LSFG", "1", 1); // NOLINT(concurrency-mt-unsafe)
-        const bool hdrEnabled = g_hdrEnabled.load(std::memory_order_acquire);
-        constexpr float kFlowScale = 1.0F; // 实测：Adreno 上 <1.0 反而显著变慢（0.5 → waitIdle 65ms→245ms）
-        const auto lsfgInitStart = std::chrono::steady_clock::now();
-        LSFG_3_1::initialize(
-            kFirstAvailableDeviceUuid,
-            hdrEnabled,
-            kFlowScale,
-            kGenerationCount,
-            loadTranslatedShader);
-        const auto lsfgInitEnd = std::chrono::steady_clock::now();
-        LOGI("stage3.2 bootstrap: LSFG_3_1::initialize isHdr=%d flowScale=%.2f generationCount=%u",
-             static_cast<int>(hdrEnabled), kFlowScale, kGenerationCount);
-        LOGI("stage3.2 bootstrap timing: lsfgInitialize=%lldms total=%lldms",
-             static_cast<long long>(elapsedMs(lsfgInitStart, lsfgInitEnd)),
-             static_cast<long long>(elapsedMs(bootStart, lsfgInitEnd)));
-
-        const auto createContextStart = std::chrono::steady_clock::now();
-        resources->contextId = LSFG_3_1::createContextFromAHB(
-            resources->input0.get(),
-            resources->input1.get(),
-            outputAhbs,
-            VkExtent2D{ctxWidth, ctxHeight},
-            resources->vkFormat);
-        const auto createContextEnd = std::chrono::steady_clock::now();
-        LOGI("stage3.2 bootstrap timing: createContextFromAHB=%lldms total=%lldms context=%d",
-             static_cast<long long>(elapsedMs(createContextStart, createContextEnd)),
-             static_cast<long long>(elapsedMs(bootStart, createContextEnd)),
-             resources->contextId);
-        unsetenv("DISABLE_LSFG"); // NOLINT(concurrency-mt-unsafe)
 
         // 阶段 3.3a-iii.a：把 owned input0/input1 RGBA AHB 同步 import 到我们自己的 VkDevice，
         // 这样后面 compute shader 可以把 YUV decoder 帧解码写到这些 VkImage 上，LSFG 通过 AHB
         // 共享自动看到内容。output AHB 暂不在我们这边 import，由 LSFG 内部 device 持有。
         resources->ownerDevice = g_vk->device;
+        resources->ownerInstance = g_vk->instance;
+        resources->ownerGipa = g_vk->instanceProcAddr;
+        resources->ownerGdpa = g_vk->deviceProcAddr;
         resources->ownerCmdPool = g_vk->cmdPool;
         const auto ownedImportStart = std::chrono::steady_clock::now();
         {
@@ -1678,12 +2020,14 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
             resources->interpOutputImage = interp.image;
             resources->interpOutputMemory = interp.memory;
             resources->interpOutputView = interp.view;
-            auto lsfgOut = importOwnedColorAhb(g_vk->device, g_vk->memProps,
-                                               resources->outputs[0].get(), ctxWidth, ctxHeight,
-                                               resources->vkFormat);
-            resources->lsfgOutputImage = lsfgOut.image;
-            resources->lsfgOutputMemory = lsfgOut.memory;
-            resources->lsfgOutputView = lsfgOut.view;
+            if (engine == kEngineLsfg) {
+                auto lsfgOut = importOwnedColorAhb(g_vk->device, g_vk->memProps,
+                                                   resources->outputs[0].get(), ctxWidth, ctxHeight,
+                                                   resources->vkFormat);
+                resources->lsfgOutputImage = lsfgOut.image;
+                resources->lsfgOutputMemory = lsfgOut.memory;
+                resources->lsfgOutputView = lsfgOut.view;
+            }
             auto fsrIntermediate = createDeviceColorImage(
                 g_vk->device,
                 g_vk->memProps,
@@ -1703,12 +2047,15 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
         // 留到 iii.b 接到首帧时再建）。
         const auto shaderModuleStart = std::chrono::steady_clock::now();
         {
-            const size_t shaderSize = resources->hdrPassthrough
-                ? k_yuv_to_rgba16f_spv_size
-                : k_yuv_to_rgba_spv_size;
-            const uint32_t* shaderCode = resources->hdrPassthrough
-                ? k_yuv_to_rgba16f_spv
-                : k_yuv_to_rgba_spv;
+            size_t shaderSize = k_yuv_to_rgba_spv_size;
+            const uint32_t* shaderCode = k_yuv_to_rgba_spv;
+            if (engine == kEngineFrayxel && resources->hdrPassthrough) {
+                shaderSize = k_yuv_to_rgb10a2_spv_size;
+                shaderCode = k_yuv_to_rgb10a2_spv;
+            } else if (resources->hdrPassthrough) {
+                shaderSize = k_yuv_to_rgba16f_spv_size;
+                shaderCode = k_yuv_to_rgba16f_spv;
+            }
             VkShaderModuleCreateInfo smCi{
                 .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                 .pNext = nullptr,
@@ -1771,21 +2118,28 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
              resources->presentWidth, resources->presentHeight,
              resources->srcUvScaleX, resources->srcUvScaleY);
 
+        if (engine == kEngineFrayxel) {
+            ensureFrayxelStreamLocked(*resources);
+        }
+
         g_context = std::move(resources);
 
         // 之前这里调一次 LSFG presentContext 做 smoke，但会让 LSFG 内部 frameIdx 起点变成 1，
         // 与本侧 pingPongIndex 起点 0 错位（slot mismatch，3.3b 的插帧会读到错误 slot）。
         // 删掉 smoke：3.3b 的真实 dispatch+presentContext 已经覆盖了 LSFG 调用路径。
 
-        LOGI("stage3.2 bootstrap ok: lsfg context id=%d outputs=%zu",
-             g_context->contextId, g_context->outputs.size());
+        LOGI("stage3.2 bootstrap ok: engine=%d lsfgContext=%d lsfgOutputs=%zu fxStream=%p fxMult=%d",
+             g_context->engine, g_context->contextId, g_context->outputs.size(),
+             static_cast<void*>(g_context->fxStream), g_context->fxMultiplier);
 
         g_contextBootState.store(ContextBootState::kReady, std::memory_order_release);
         return true;
     } catch (const std::exception& e) {
         unsetenv("DISABLE_LSFG"); // NOLINT(concurrency-mt-unsafe)
         LOGE("stage3.2 bootstrap failed: %s", e.what());
-        LSFG_3_1::finalize();
+        if (g_framegenEngine.load(std::memory_order_acquire) != kEngineFrayxel) {
+            LSFG_3_1::finalize();
+        }
         g_context.reset();
         if (g_vk != nullptr && g_vk->device != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(g_vk->device);
@@ -1863,10 +2217,19 @@ void reset() {
     std::lock_guard<std::mutex> lock(g_contextMutex);
     stopPresenterThread();
     resetStats();
+    bool shouldFinalizeLsfg = true;
     if (g_context != nullptr) {
-        LOGI("stage3.2 reset: deleting lsfg context id=%d", g_context->contextId);
+        LOGI("stage3.2 reset: deleting context engine=%d lsfgId=%d fxStream=%p",
+             g_context->engine, g_context->contextId,
+             static_cast<void*>(g_context->fxStream));
+        shouldFinalizeLsfg = g_context->engine == kEngineLsfg;
+        if (g_context->fxStream != nullptr) {
+            destroyFrayxelStreamLocked(*g_context);
+        }
     }
-    LSFG_3_1::finalize();
+    if (shouldFinalizeLsfg) {
+        LSFG_3_1::finalize();
+    }
     g_context.reset();
     if (g_vk != nullptr && g_vk->device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(g_vk->device);
@@ -1885,6 +2248,25 @@ void reset() {
         g_outputWindowHintedFps = 0;
         g_outputWindowBuffersRequested = false;
         g_presentCount.store(0, std::memory_order_relaxed);
+    }
+}
+
+void setEngineConfig(int32_t engine, int32_t frayxelMultiplier, int32_t frayxelMode) {
+    const int32_t clampedEngine = engine == kEngineFrayxel ? kEngineFrayxel : kEngineLsfg;
+    const int32_t clampedMultiplier = std::clamp(frayxelMultiplier, 2, 6);
+    const int32_t clampedMode = std::clamp(
+        frayxelMode, kFrayxelModeStandard, kFrayxelModePerformance);
+    std::lock_guard<std::mutex> lock(g_contextMutex);
+    const int32_t prevEngine =
+        g_framegenEngine.exchange(clampedEngine, std::memory_order_acq_rel);
+    const int32_t prevMultiplier =
+        g_frayxelMultiplier.exchange(clampedMultiplier, std::memory_order_acq_rel);
+    const int32_t prevMode = g_frayxelMode.exchange(clampedMode, std::memory_order_acq_rel);
+    if (prevEngine != clampedEngine || prevMultiplier != clampedMultiplier ||
+        prevMode != clampedMode) {
+        LOGI("setEngineConfig: engine=%d mult=%d mode=%d (prev engine=%d mult=%d mode=%d)",
+             clampedEngine, clampedMultiplier, clampedMode,
+             prevEngine, prevMultiplier, prevMode);
     }
 }
 
@@ -2599,11 +2981,16 @@ bool ensureUpscaleObjectsLocked() {
     return true;
 }
 
-bool upscaleInterpLocked(bool logThisFrame, int64_t* outWaitMs) {
+bool upscaleImageFromLocked(VkImage srcImage,
+                            VkImageView srcView,
+                            bool externalSource,
+                            bool logThisFrame,
+                            int64_t* outWaitMs) {
     if (outWaitMs != nullptr) {
         *outWaitMs = -1;
     }
     if (g_context == nullptr || g_vk == nullptr ||
+        srcImage == VK_NULL_HANDLE || srcView == VK_NULL_HANDLE ||
         g_context->upscalePipeline == VK_NULL_HANDLE ||
         g_context->upscaleRcasPipeline == VK_NULL_HANDLE ||
         g_context->upscaleDsSet == VK_NULL_HANDLE ||
@@ -2620,6 +3007,26 @@ bool upscaleInterpLocked(bool logThisFrame, int64_t* outWaitMs) {
     vkResetCommandBuffer(cmd, 0);
     vkResetFences(device, 1, &fence);
 
+    // 重新绑定 EASU 的源图：LSFG 固定写 lsfgOutputImage，Frayxel 每次取 validMask 里的中间帧。
+    VkDescriptorImageInfo srcInfo{
+        .sampler = g_context->rgbaSampler,
+        .imageView = srcView,
+        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    VkWriteDescriptorSet srcWrite{
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .pNext = nullptr,
+        .dstSet = g_context->upscaleDsSet,
+        .dstBinding = 0,
+        .dstArrayElement = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &srcInfo,
+        .pBufferInfo = nullptr,
+        .pTexelBufferView = nullptr,
+    };
+    vkUpdateDescriptorSets(device, 1, &srcWrite, 0, nullptr);
+
     VkCommandBufferBeginInfo cmdBi{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .pNext = nullptr,
@@ -2630,13 +3037,15 @@ bool upscaleInterpLocked(bool logThisFrame, int64_t* outWaitMs) {
 
     VkImageMemoryBarrier barriers[3]{};
     barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barriers[0].srcAccessMask = 0;
+    barriers[0].srcAccessMask = externalSource ? 0 : VK_ACCESS_SHADER_WRITE_BIT;
     barriers[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     barriers[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
     barriers[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-    barriers[0].dstQueueFamilyIndex = g_vk->queueFamilyIndex;
-    barriers[0].image = g_context->lsfgOutputImage;
+    barriers[0].srcQueueFamilyIndex =
+        externalSource ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED;
+    barriers[0].dstQueueFamilyIndex =
+        externalSource ? g_vk->queueFamilyIndex : VK_QUEUE_FAMILY_IGNORED;
+    barriers[0].image = srcImage;
     barriers[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
     barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -2717,9 +3126,11 @@ bool upscaleInterpLocked(bool logThisFrame, int64_t* outWaitMs) {
     releaseBarrier.dstAccessMask = 0;
     releaseBarrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     releaseBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    releaseBarrier.srcQueueFamilyIndex = g_vk->queueFamilyIndex;
-    releaseBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-    releaseBarrier.image = g_context->lsfgOutputImage;
+    releaseBarrier.srcQueueFamilyIndex =
+        externalSource ? g_vk->queueFamilyIndex : VK_QUEUE_FAMILY_IGNORED;
+    releaseBarrier.dstQueueFamilyIndex =
+        externalSource ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED;
+    releaseBarrier.image = srcImage;
     releaseBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdPipelineBarrier(cmd,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -2770,6 +3181,18 @@ bool upscaleInterpLocked(bool logThisFrame, int64_t* outWaitMs) {
              g_context->presentWidth, g_context->presentHeight);
     }
     return true;
+}
+
+bool upscaleInterpLocked(bool logThisFrame, int64_t* outWaitMs) {
+    if (g_context == nullptr) {
+        return false;
+    }
+    return upscaleImageFromLocked(
+        g_context->lsfgOutputImage,
+        g_context->lsfgOutputView,
+        true,
+        logThisFrame,
+        outWaitMs);
 }
 
 // Adaptive pacing policy. Keep this native-side because decoder timestamps and LSFG cost
@@ -3108,12 +3531,563 @@ DecoderAhbImport* createDecoderImportLocked(
     return &cached;
 }
 
+// Frayxel 运行中失败后的兜底：只把真实帧 YUV→呈现格式后直接上屏，避免采集切走后黑屏。
+bool dispatchRealOnlyLocked(DecoderAhbImport& decoderImport, const char* tag) {
+    if (g_context == nullptr || g_vk == nullptr) {
+        return false;
+    }
+    ContextResources& ctx = *g_context;
+    if (ctx.pipeline == VK_NULL_HANDLE || ctx.dsSets[2] == VK_NULL_HANDLE ||
+        ctx.realOutputImage == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (!ensureDispatchObjectsLocked()) {
+        return false;
+    }
+    VkDevice device = g_vk->device;
+    VkDescriptorImageInfo srcInfo{
+        .sampler = VK_NULL_HANDLE,
+        .imageView = decoderImport.view,
+        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    VkWriteDescriptorSet write{
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .pNext = nullptr,
+        .dstSet = ctx.dsSets[2],
+        .dstBinding = 0,
+        .dstArrayElement = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &srcInfo,
+        .pBufferInfo = nullptr,
+        .pTexelBufferView = nullptr,
+    };
+    vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+
+    VkCommandBuffer cmd = ctx.dispatchCmd;
+    VkFence fence = ctx.dispatchFence;
+    vkResetCommandBuffer(cmd, 0);
+    vkResetFences(device, 1, &fence);
+    VkCommandBufferBeginInfo cmdBi{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .pNext = nullptr,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        .pInheritanceInfo = nullptr,
+    };
+    vkBeginCommandBuffer(cmd, &cmdBi);
+
+    VkImageMemoryBarrier barriers[2]{};
+    barriers[0] = {};
+    barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barriers[0].srcAccessMask = 0;
+    barriers[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barriers[0].oldLayout = decoderImport.layoutInitialized
+        ? VK_IMAGE_LAYOUT_GENERAL
+        : VK_IMAGE_LAYOUT_UNDEFINED;
+    barriers[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+    barriers[0].dstQueueFamilyIndex = g_vk->queueFamilyIndex;
+    barriers[0].image = decoderImport.image;
+    barriers[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    barriers[1] = {};
+    barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barriers[1].srcAccessMask = 0;
+    barriers[1].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barriers[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[1].image = ctx.realOutputImage;
+    barriers[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, 2, barriers);
+    if (ctx.presentPipeline != VK_NULL_HANDLE) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.presentPipeline);
+    } else {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipeline);
+    }
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            ctx.pipelineLayout, 0, 1, &ctx.dsSets[2], 0, nullptr);
+    const YuvToRgbaPushConstants pc{
+        .srcUvScaleX = ctx.srcUvScaleX,
+        .srcUvScaleY = ctx.srcUvScaleY,
+    };
+    vkCmdPushConstants(cmd, ctx.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd, (ctx.presentWidth + 7U) / 8U, (ctx.presentHeight + 7U) / 8U, 1);
+
+    VkImageMemoryBarrier release{};
+    release.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    release.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    release.dstAccessMask = 0;
+    release.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    release.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    release.srcQueueFamilyIndex = g_vk->queueFamilyIndex;
+    release.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+    release.image = decoderImport.image;
+    release.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &release);
+
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+        return false;
+    }
+    VkSubmitInfo si{
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = nullptr,
+        .waitSemaphoreCount = 0,
+        .pWaitSemaphores = nullptr,
+        .pWaitDstStageMask = nullptr,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd,
+        .signalSemaphoreCount = 0,
+        .pSignalSemaphores = nullptr,
+    };
+    if (vkQueueSubmit(g_vk->queue, 1, &si, fence) != VK_SUCCESS) {
+        LOGE("Frayxel fallback: vkQueueSubmit failed");
+        return false;
+    }
+    if (vkWaitForFences(device, 1, &fence, VK_TRUE, 1'000'000'000ULL) != VK_SUCCESS) {
+        LOGE("Frayxel fallback: vkWaitForFences failed");
+        vkQueueWaitIdle(g_vk->queue);
+        return false;
+    }
+    decoderImport.layoutInitialized = true;
+    ctx.dispatchCount += 1;
+    enqueueAhbToPresenterLocked(
+        ctx.realOutput.get(), tag != nullptr ? tag : "real-fallback", ctx.dispatchCount, 0);
+    return true;
+}
+
+// Frayxel engine path: YUV→RGBA into input0, real frame into realOutput, then record
+// Frayxel in the same command buffer (current in SHADER_READ_ONLY, outputs in GENERAL).
+// One record can produce up to five intermediates (2×～6×).
+bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
+                           int64_t timestampNs, float observedInputFps) {
+    if (g_context == nullptr || g_vk == nullptr) {
+        return false;
+    }
+    ContextResources& ctx = *g_context;
+    if (ctx.fxStream == nullptr || !ctx.fxApiReady || ctx.fxDisabled) {
+        return dispatchRealOnlyLocked(decoderImport, "real-fallback");
+    }
+    if (ctx.pipeline == VK_NULL_HANDLE ||
+        ctx.dsSets[0] == VK_NULL_HANDLE ||
+        ctx.dsSets[2] == VK_NULL_HANDLE ||
+        ctx.input0Image == VK_NULL_HANDLE ||
+        ctx.realOutputImage == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (!bindFrayxelHostLocked()) {
+        LOGE("Frayxel: Vulkan host dispatch table bind failed on render thread");
+        ctx.fxDisabled = true;
+        return false;
+    }
+    if (!ensureDispatchObjectsLocked()) {
+        return false;
+    }
+
+    VkDevice device = g_vk->device;
+    const auto frameStart = std::chrono::steady_clock::now();
+    const uint64_t nextDispatchCount = ctx.dispatchCount + 1;
+    const bool logThisFrame = (nextDispatchCount == 1 || (nextDispatchCount % 60) == 0);
+    const int64_t prevTimestampNs = g_adaptive.lastTimestampNs;
+    const bool bypassFramegen =
+        shouldBypassFramegenLocked(timestampNs, observedInputFps, logThisFrame);
+
+    double inputGapMs = 0.0;
+    bool cadenceBreak = false;
+    if (timestampNs > 0 && prevTimestampNs > 0 && timestampNs > prevTimestampNs) {
+        inputGapMs = static_cast<double>(timestampNs - prevTimestampNs) / 1'000'000.0;
+        const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
+        if (targetFps >= 100) {
+            const bool allowHighInputBypass = g_allowHighInputBypass.load(std::memory_order_acquire);
+            const double expectedSourceFps = allowHighInputBypass
+                ? static_cast<double>(targetFps)
+                : std::max(30.0, static_cast<double>(targetFps) * 0.5);
+            const double expectedGapMs = 1000.0 / expectedSourceFps;
+            const double breakGapMs = allowHighInputBypass
+                ? std::max(90.0, expectedGapMs * 10.0)
+                : std::max(60.0, expectedGapMs * 3.5);
+            cadenceBreak = inputGapMs > breakGapMs;
+        }
+    }
+    if (cadenceBreak) {
+        if (g_allowHighInputBypass.load(std::memory_order_acquire) &&
+            g_adaptive.highInputBypass) {
+            g_adaptive.highInputBypass = false;
+            g_adaptive.highInputFrames = 0;
+            g_adaptive.lowInputFrames = 0;
+            LOGI("Frayxel adaptive exit high-input bypass on cadence gap=%.2fms inputEma=%.1f",
+                 inputGapMs, g_adaptive.inputFpsEma);
+        }
+        g_adaptive.cadenceBreakFrames += 1;
+        const bool allowHighInputBypass = g_allowHighInputBypass.load(std::memory_order_acquire);
+        g_adaptive.interpSuppressFrames = std::max(
+            g_adaptive.interpSuppressFrames,
+            allowHighInputBypass ? 1U : kCadenceRecoverySuppressFrames);
+        g_statsMode.store(kModeCadenceRecover, std::memory_order_release);
+        if (!allowHighInputBypass || inputGapMs >= 140.0) {
+            clearPresenterQueue("cadence");
+        }
+        ctx.fxNeedReset = true;
+        if (g_adaptive.cadenceBreakFrames == 1 ||
+            (g_adaptive.cadenceBreakFrames % 60) == 0 ||
+            logThisFrame) {
+            LOGW("Frayxel cadence break suppress interp gap=%.2fms count=%u recover=%u inputEma=%.1f",
+                 inputGapMs, g_adaptive.cadenceBreakFrames,
+                 g_adaptive.interpSuppressFrames, g_adaptive.inputFpsEma);
+        }
+    } else {
+        g_adaptive.cadenceBreakFrames = 0;
+    }
+
+    const bool suppressInterp =
+        bypassFramegen || g_adaptive.interpSuppressFrames > 0;
+    const uint32_t configuredMultiplier =
+        static_cast<uint32_t>(std::clamp(ctx.fxMultiplier, 2, 6));
+    // 目标输出帧率可能被自适应控制降到输入帧率（设备受限）：按目标/输入帧率比例
+    // 限制每对输入真正生成的中间帧数，避免生成帧在呈现队列里堆积后被丢弃。
+    uint32_t multiplier = configuredMultiplier;
+    const int32_t targetFpsNow = g_outputFrameRate.load(std::memory_order_acquire);
+    if (targetFpsNow > 0 && g_adaptive.inputFpsEma > 1.0) {
+        const double ratio = static_cast<double>(targetFpsNow) / g_adaptive.inputFpsEma;
+        if (ratio <= 1.25) {
+            multiplier = 1U;
+        } else if (ratio < static_cast<double>(multiplier)) {
+            multiplier = static_cast<uint32_t>(std::max(2.0, std::floor(ratio)));
+            multiplier = std::min(multiplier, configuredMultiplier);
+        }
+    }
+    const uint32_t outputMask =
+        (suppressInterp || multiplier < 2U) ? 0U : ((1U << (multiplier - 1U)) - 1U);
+    const VkImage inputImage = ctx.input0Image;
+    const VkImage decoderImage = decoderImport.image;
+    const VkImageView decoderView = decoderImport.view;
+    const VkImage realOutputImage = ctx.realOutputImage;
+
+    VkDescriptorImageInfo srcInfo{
+        .sampler = VK_NULL_HANDLE,
+        .imageView = decoderView,
+        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    VkWriteDescriptorSet writes[2]{};
+    writes[0] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .pNext = nullptr,
+        .dstSet = ctx.dsSets[0],
+        .dstBinding = 0,
+        .dstArrayElement = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &srcInfo,
+        .pBufferInfo = nullptr,
+        .pTexelBufferView = nullptr,
+    };
+    writes[1] = writes[0];
+    writes[1].dstSet = ctx.dsSets[2];
+    vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
+
+    VkCommandBuffer cmd = ctx.dispatchCmd;
+    VkFence fence = ctx.fxFences[ctx.fxSlot];
+    vkResetCommandBuffer(cmd, 0);
+    vkResetFences(device, 1, &fence);
+
+    VkCommandBufferBeginInfo cmdBi{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .pNext = nullptr,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        .pInheritanceInfo = nullptr,
+    };
+    vkBeginCommandBuffer(cmd, &cmdBi);
+
+    VkImageMemoryBarrier barriers[3 + FX_MAX_OUTPUTS]{};
+    uint32_t barrierCount = 0;
+    {
+        VkImageMemoryBarrier& b = barriers[barrierCount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b.oldLayout = decoderImport.layoutInitialized
+            ? VK_IMAGE_LAYOUT_GENERAL
+            : VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        b.dstQueueFamilyIndex = g_vk->queueFamilyIndex;
+        b.image = decoderImage;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    {
+        VkImageMemoryBarrier& b = barriers[barrierCount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = ctx.fxInputInitialized ? VK_ACCESS_SHADER_READ_BIT : 0;
+        b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.oldLayout = ctx.fxInputInitialized
+            ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            : VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = inputImage;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    {
+        VkImageMemoryBarrier& b = barriers[barrierCount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = realOutputImage;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    for (int i = 0; i < FX_MAX_OUTPUTS; ++i) {
+        if ((outputMask & (1U << static_cast<uint32_t>(i))) == 0) {
+            continue;
+        }
+        VkImageMemoryBarrier& b = barriers[barrierCount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = ctx.fxOutImages[i];
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0,
+                         0, nullptr,
+                         0, nullptr,
+                         barrierCount, barriers);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            ctx.pipelineLayout, 0, 1, &ctx.dsSets[0],
+                            0, nullptr);
+    const YuvToRgbaPushConstants pc{
+        .srcUvScaleX = ctx.srcUvScaleX,
+        .srcUvScaleY = ctx.srcUvScaleY,
+    };
+    vkCmdPushConstants(cmd, ctx.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0, sizeof(pc), &pc);
+    const uint32_t fgGx = (ctx.width + 7U) / 8U;
+    const uint32_t fgGy = (ctx.height + 7U) / 8U;
+    vkCmdDispatch(cmd, fgGx, fgGy, 1);
+
+    if (ctx.presentPipeline != VK_NULL_HANDLE) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.presentPipeline);
+    }
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            ctx.pipelineLayout, 0, 1, &ctx.dsSets[2],
+                            0, nullptr);
+    const uint32_t presentGx = (ctx.presentWidth + 7U) / 8U;
+    const uint32_t presentGy = (ctx.presentHeight + 7U) / 8U;
+    vkCmdDispatch(cmd, presentGx, presentGy, 1);
+
+    VkImageMemoryBarrier readBarrier{};
+    readBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    readBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    readBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    readBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    readBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    readBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    readBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    readBarrier.image = inputImage;
+    readBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0,
+                         0, nullptr,
+                         0, nullptr,
+                         1, &readBarrier);
+
+    FxRtInputVk fxIn{};
+    fxIn.structSize = sizeof(fxIn);
+    fxIn.flags = ctx.fxNeedReset ? FXRT_RESET_BEFORE : 0u;
+    fxIn.multiplier = outputMask != 0 ? multiplier : 2u;
+    fxIn.outputMask = outputMask;
+    fxIn.frameId = ++ctx.fxFrameId;
+    fxIn.timestampNs = 0;
+    fxIn.slot = ctx.fxSlot;
+    fxIn.width = static_cast<uint32_t>(ctx.fxWidth);
+    fxIn.height = static_cast<uint32_t>(ctx.fxHeight);
+    fxIn.format = ctx.fxFormat;
+    fxIn.commands = cmd;
+    fxIn.current = inputImage;
+    for (uint32_t i = 0; i < FX_MAX_OUTPUTS; ++i) {
+        if (outputMask & (1U << i)) {
+            fxIn.outputs[i] = ctx.fxOutImages[i];
+        }
+    }
+    FxRtResult fxResult{};
+    fxResult.structSize = sizeof(fxResult);
+    const int32_t recordRc = ctx.fxApi.record(ctx.fxStream, &fxIn, &fxResult);
+    bool staged = false;
+    uint32_t validMask = 0;
+    if (recordRc == FXRT_OK || recordRc == FXRT_WARMUP || recordRc == FXRT_HISTORY_ONLY) {
+        staged = true;
+        if (recordRc == FXRT_OK) {
+            validMask = fxResult.validMask & outputMask;
+        }
+    } else {
+        static int s_frayxelRecordErrors = 0;
+        if (s_frayxelRecordErrors++ < 8) {
+            LOGE("Frayxel record failed rc=%d err=%s", recordRc,
+                 ctx.fxApi.lastError != nullptr ? ctx.fxApi.lastError() : "");
+        }
+        if (recordRc == FXRT_INVALID || recordRc == FXRT_UNSUPPORTED ||
+            recordRc == FXRT_DEVICE_LOST) {
+            ctx.fxDisabled = true;
+        }
+    }
+
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+        if (staged) {
+            ctx.fxApi.cancel(ctx.fxStream, ctx.fxSlot);
+        }
+        LOGE("Frayxel: vkEndCommandBuffer failed");
+        return false;
+    }
+
+    VkSubmitInfo si{
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = nullptr,
+        .waitSemaphoreCount = 0,
+        .pWaitSemaphores = nullptr,
+        .pWaitDstStageMask = nullptr,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd,
+        .signalSemaphoreCount = 0,
+        .pSignalSemaphores = nullptr,
+    };
+    const VkResult submitRc = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+    if (submitRc != VK_SUCCESS) {
+        if (staged) {
+            ctx.fxApi.cancel(ctx.fxStream, ctx.fxSlot);
+        }
+        LOGE("Frayxel: vkQueueSubmit failed res=%d", submitRc);
+        if (submitRc == VK_ERROR_DEVICE_LOST) {
+            ctx.fxDisabled = true;
+        }
+        return false;
+    }
+    bool submittedOk = false;
+    if (staged) {
+        const int32_t submittedRc = ctx.fxApi.submitted(ctx.fxStream, ctx.fxSlot, fence);
+        if (submittedRc == FXRT_OK) {
+            submittedOk = true;
+        } else {
+            static int s_frayxelSubmittedErrors = 0;
+            if (s_frayxelSubmittedErrors++ < 8) {
+                LOGE("Frayxel submitted failed rc=%d err=%s", submittedRc,
+                     ctx.fxApi.lastError != nullptr ? ctx.fxApi.lastError() : "");
+            }
+            ctx.fxDisabled = true;
+        }
+    }
+
+    const auto waitStart = std::chrono::steady_clock::now();
+    const VkResult waitRc = vkWaitForFences(device, 1, &fence, VK_TRUE, 1'000'000'000ULL);
+    const auto waitEnd = std::chrono::steady_clock::now();
+    const int64_t waitFenceMs = elapsedMs(waitStart, waitEnd);
+    if (waitRc != VK_SUCCESS) {
+        LOGE("Frayxel: vkWaitForFences failed res=%d", waitRc);
+        vkQueueWaitIdle(g_vk->queue);
+        ctx.fxDisabled = true;
+        return false;
+    }
+    if (staged && submittedOk) {
+        const int32_t retireRc = ctx.fxApi.retire(ctx.fxStream, ctx.fxSlot);
+        if (retireRc != FXRT_OK) {
+            static int s_frayxelRetireErrors = 0;
+            if (s_frayxelRetireErrors++ < 8) {
+                LOGE("Frayxel retire failed rc=%d err=%s", retireRc,
+                     ctx.fxApi.lastError != nullptr ? ctx.fxApi.lastError() : "");
+            }
+            if (retireRc == FXRT_DEVICE_LOST) {
+                ctx.fxDisabled = true;
+            }
+        }
+        ctx.fxSlot = (ctx.fxSlot + 1U) % FXRT_SLOT_COUNT;
+    } else if (staged) {
+        ctx.fxApi.cancel(ctx.fxStream, ctx.fxSlot);
+    }
+
+    ctx.dispatchCount += 1;
+    ctx.fxInputInitialized = true;
+    ctx.fxNeedReset = false;
+    decoderImport.layoutInitialized = true;
+    recordLsfgCostLocked(waitFenceMs, logThisFrame);
+    if (g_adaptive.interpSuppressFrames > 0) {
+        g_adaptive.interpSuppressFrames -= 1;
+    }
+
+    const bool fxUsable = !ctx.fxDisabled && validMask != 0;
+    int enqueuedInterp = 0;
+    if (fxUsable) {
+        for (uint32_t i = 0; i < multiplier - 1U && i < FX_MAX_OUTPUTS; ++i) {
+            if ((validMask & (1U << i)) == 0) {
+                continue;
+            }
+            int64_t upscaleWaitMs = -1;
+            const bool upscaled = upscaleImageFromLocked(
+                ctx.fxOutImages[i], ctx.fxOutViews[i], false, logThisFrame, &upscaleWaitMs);
+            if (!upscaled) {
+                continue;
+            }
+            const bool enqueued = enqueueAhbToPresenterLocked(
+                ctx.interpOutput.get(), "interp-up",
+                ctx.dispatchCount, i + 1U);
+            if (enqueued) {
+                enqueuedInterp += 1;
+            }
+        }
+    }
+    if (enqueuedInterp == 0) {
+        enqueueAhbToPresenterLocked(
+            ctx.realOutput.get(),
+            bypassFramegen || ctx.fxDisabled ? "real-bypass" : "real",
+            ctx.dispatchCount, 0);
+    } else {
+        enqueueAhbToPresenterLocked(
+            ctx.realOutput.get(), "real-pair", ctx.dispatchCount, multiplier);
+    }
+
+    const int64_t totalMs = elapsedMs(frameStart, std::chrono::steady_clock::now());
+    if (logThisFrame || totalMs >= kSlowFrameMs) {
+        LOGI("Frayxel dispatch count=%llu total=%lldms fence=%lldms mult=%u mask=%#x valid=%#x "
+             "interp=%d bypass=%d disabled=%d mode=%d",
+             static_cast<unsigned long long>(ctx.dispatchCount),
+             static_cast<long long>(totalMs),
+             static_cast<long long>(waitFenceMs),
+             multiplier, outputMask, validMask, enqueuedInterp,
+             static_cast<int>(bypassFramegen), static_cast<int>(ctx.fxDisabled),
+             ctx.fxMode);
+    }
+    return true;
+}
+
 // Per-frame decoder AHB import target: convert YUV to the LSFG shared RGBA input,
 // then either bypass to the real frame or invoke LSFG for one interpolated output.
 bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
                              int64_t timestampNs, float observedInputFps) {
     if (g_context == nullptr || g_vk == nullptr) {
         return false;
+    }
+    if (g_context->engine == kEngineFrayxel) {
+        return dispatchFrayxelLocked(decoderImport, timestampNs, observedInputFps);
     }
     if (g_context->pipeline == VK_NULL_HANDLE ||
         g_context->dsSets[0] == VK_NULL_HANDLE ||

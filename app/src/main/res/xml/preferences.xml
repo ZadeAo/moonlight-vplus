@@ -273,6 +273,27 @@
         android:key="category_framegen_settings"
         android:order="4"
         android:layout="@layout/preference_category_material">
+        <ListPreference
+            android:key="list_framegen_engine"
+            android:title="@string/title_framegen_engine"
+            android:summary="@string/summary_framegen_engine"
+            android:entries="@array/framegen_engine_names"
+            android:entryValues="@array/framegen_engine_values"
+            android:defaultValue="frayxel" />
+        <ListPreference
+            android:key="list_framegen_frayxel_multiplier"
+            android:title="@string/title_framegen_frayxel_multiplier"
+            android:summary="@string/summary_framegen_frayxel_multiplier"
+            android:entries="@array/framegen_frayxel_multiplier_names"
+            android:entryValues="@array/framegen_frayxel_multiplier_values"
+            android:defaultValue="2" />
+        <ListPreference
+            android:key="list_framegen_frayxel_mode"
+            android:title="@string/title_framegen_frayxel_mode"
+            android:summary="@string/summary_framegen_frayxel_mode"
+            android:entries="@array/framegen_frayxel_mode_names"
+            android:entryValues="@array/framegen_frayxel_mode_values"
+            android:defaultValue="standard" />
         <Preference
             android:key="pref_framegen_pick_lossless_dll"
             android:title="@string/title_framegen_pick_lossless_dll"

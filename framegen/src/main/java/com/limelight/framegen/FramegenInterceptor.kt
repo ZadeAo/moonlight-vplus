@@ -107,6 +107,20 @@ class FramegenInterceptor {
         }
 
         @JvmStatic
+        fun configureEngine(engine: String?, frayxelMultiplier: Int, frayxelMode: Int) {
+            if (!isAvailable()) return
+            try {
+                nativeSetEngineConfig(
+                    if (engine == "frayxel") 1 else 0,
+                    frayxelMultiplier.coerceIn(2, 6),
+                    frayxelMode.coerceIn(0, 2)
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "failed to configure framegen engine", t)
+            }
+        }
+
+        @JvmStatic
         fun configureHdrMode(mode: Int, fullRange: Boolean) {
             if (!isAvailable()) return
             try {
@@ -295,6 +309,9 @@ class FramegenInterceptor {
 
         @JvmStatic
         private external fun nativeSetLosslessDllPath(dllPath: String)
+
+        @JvmStatic
+        private external fun nativeSetEngineConfig(engine: Int, frayxelMultiplier: Int, frayxelMode: Int)
 
         @JvmStatic
         private external fun nativeSetHdrMode(mode: Int, fullRange: Boolean)

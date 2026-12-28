@@ -195,6 +195,16 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeSetLosslessDllPath(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_framegen_FramegenInterceptor_nativeSetEngineConfig(
+        JNIEnv * /*env*/, jclass /* clazz */,
+        jint engine, jint frayxelMultiplier, jint frayxelMode) {
+    FramegenPipeline::setEngineConfig(
+        static_cast<int32_t>(engine),
+        static_cast<int32_t>(frayxelMultiplier),
+        static_cast<int32_t>(frayxelMode));
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativeSetHdrMode(
         JNIEnv * /*env*/, jclass /* clazz */, jint mode, jboolean fullRange) {
     FramegenPipeline::setHdrMode(

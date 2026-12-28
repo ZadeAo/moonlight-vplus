@@ -7,7 +7,10 @@ import com.limelight.nvstream.jni.MoonBridge
 import com.limelight.preferences.FramegenSettings
 
 data class FramegenRuntimeConfig(
-    val losslessDllPath: String,
+    val engine: String,
+    val losslessDllPath: String?,
+    val frayxelMultiplier: Int,
+    val frayxelMode: Int,
     val inputFps: Int,
     val presentationFps: Int,
     val inputHdrEnabled: Boolean,
@@ -40,7 +43,11 @@ object FramegenRuntimePlanner {
 
     fun presentationFps(prefs: SharedPreferences, inputFps: Int): Int =
         if (regularEnabled(prefs, inputFps)) {
-            inputFps * 2
+            if (FramegenSettings.isFrayxelEngine(prefs)) {
+                inputFps * FramegenSettings.frayxelMultiplier(prefs)
+            } else {
+                inputFps * 2
+            }
         } else {
             inputFps
         }
@@ -72,20 +79,36 @@ object FramegenRuntimePlanner {
             return null
         }
 
-        val dllPath = FramegenSettings.resolveLosslessDllPath(prefs) ?: return null
+        val engine = FramegenSettings.engine(prefs)
+        val isFrayxel = engine == FramegenSettings.ENGINE_FRAYXEL
+        val protocolHdrMode = if (inputHdrEnabled) {
+            HdrModePolicy.toProtocolMode(inputHdrMode)
+        } else {
+            MoonBridge.HDR_MODE_SDR
+        }
+        if (isFrayxel && inputHdrEnabled && protocolHdrMode != MoonBridge.HDR_MODE_HDR10) {
+            // Frayxel 实时接口只支持 SDR / scRGB / HDR10 PQ，HLG 无法正确编码。
+            LimeLog.warning("Frayxel disabled for HLG HDR mode; select LSFG or SDR to use frame generation")
+            return null
+        }
+
+        val dllPath = if (isFrayxel) {
+            null
+        } else {
+            FramegenSettings.resolveLosslessDllPath(prefs) ?: return null
+        }
 
         return FramegenRuntimeConfig(
+            engine = engine,
             losslessDllPath = dllPath,
+            frayxelMultiplier = FramegenSettings.frayxelMultiplier(prefs),
+            frayxelMode = FramegenSettings.frayxelMode(prefs),
             inputFps = inputFps,
             presentationFps = presentationFps(prefs, inputFps),
             inputHdrEnabled = inputHdrEnabled,
             // Framegen carries static transfer characteristics only. HDR10+ therefore uses
             // the same PQ mode as HDR10 while dynamic metadata remains on the direct path.
-            inputHdrMode = if (inputHdrEnabled) {
-                HdrModePolicy.toProtocolMode(inputHdrMode)
-            } else {
-                MoonBridge.HDR_MODE_SDR
-            },
+            inputHdrMode = protocolHdrMode,
             inputHdrFullRange = inputHdrEnabled && inputHdrFullRange,
             adaptiveEnabled = adaptiveEnabled,
             allowAdaptiveWithoutDoubling = adaptiveEnabled && !regularEnabled,
@@ -95,7 +118,14 @@ object FramegenRuntimePlanner {
                 FramegenSettings.PREF_SLOW_THRESHOLD_MS,
                 FramegenSettings.DEFAULT_SLOW_THRESHOLD_MS
             ),
-            presentQueueMax = FramegenSettings.DEFAULT_PRESENT_QUEUE_MAX
+            presentQueueMax = if (isFrayxel) {
+                maxOf(
+                    FramegenSettings.DEFAULT_PRESENT_QUEUE_MAX,
+                    FramegenSettings.frayxelMultiplier(prefs)
+                )
+            } else {
+                FramegenSettings.DEFAULT_PRESENT_QUEUE_MAX
+            }
         )
     }
 

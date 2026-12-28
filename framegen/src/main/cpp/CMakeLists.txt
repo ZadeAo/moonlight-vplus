@@ -66,9 +66,20 @@ add_library(moonlight-framegen SHARED
     pyrowave_vulkan_decoder.cpp
     pyrowave_dynamic_hdr.cpp
     fsr_upscaler.cpp
+    frayxel_glue.cpp
+    frayxel/vk.cpp
     "${LSFGVK_ROOT}/src/config/config.cpp"
     "${LSFGVK_ROOT}/src/extract/extract.cpp"
     "${LSFGVK_ROOT}/src/extract/trans.cpp")
+
+# Frayxel（MIT，来自 Frayxel-Frame-Generation，经 peanuts-native/xiaomiao 适配）
+# 以 VK_NO_PROTOTYPES 编译，所有 Vulkan 调用通过线程本地的 fx_vk_host 表转发。
+set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/frayxel/vk.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/frayxel_glue.cpp"
+    PROPERTIES
+    COMPILE_OPTIONS "-O2"
+    COMPILE_DEFINITIONS "FXVK_BUILD=1;FX_AUTO_PAN=1;VK_NO_PROTOTYPES=1;VK_USE_PLATFORM_ANDROID_KHR=1")
 
 # The framegen Vulkan decoder and the app CPU bridge must compile against the
 # same PyroWave ABI contract headers. Gradle passes this path explicitly; the
@@ -80,6 +91,7 @@ endif()
 
 target_include_directories(moonlight-framegen PRIVATE
     "${MOONLIGHT_NATIVE_INCLUDE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/frayxel"
     "${LSFGVK_ROOT}"                 # <thirdparty/spirv.hpp>
     "${LSFGVK_ROOT}/include"         # extract/trans.hpp 等
     "${LSFGVK_ROOT}/framegen/public"   # LSFG_3_1 / LSFG_3_1P 公共 API
@@ -129,6 +141,7 @@ framegen_compile_shader(pyrowave_yuv_to_rgba16f)
 framegen_compile_shader(pyrowave_yuv_to_rgb10a2)
 framegen_compile_shader(rgba_fsr_easu)
 framegen_compile_shader(rgba_fsr_easu16f)
+framegen_compile_shader(rgba_fsr_easu10a2)
 framegen_compile_shader(rgba_fsr_rcas)
 framegen_compile_shader(rgba_fsr_rcas16f)
 framegen_compile_shader(rgba_fsr_rcas10a2)

@@ -7,17 +7,30 @@ import kotlin.math.roundToInt
 object FramegenSettings {
     const val PREF_ENABLED = "checkbox_framegen_enabled"
     const val PREF_ADAPTIVE_ENABLED = "checkbox_framegen_adaptive_enabled"
+    const val PREF_ENGINE = "list_framegen_engine"
+    const val PREF_FRAYXEL_MULTIPLIER = "list_framegen_frayxel_multiplier"
+    const val PREF_FRAYXEL_MODE = "list_framegen_frayxel_mode"
     const val PREF_QUALITY_PRESET = "list_framegen_quality_preset"
     const val PREF_INTERNAL_WIDTH = "seekbar_framegen_internal_width"
     const val PREF_SLOW_THRESHOLD_MS = "seekbar_framegen_slow_threshold_ms"
     const val PREF_PRESENT_REAL_FIRST = "checkbox_framegen_present_real_first"
     const val PREF_LOSSLESS_DLL_STAGED_PATH = "pref_framegen_lossless_dll_staged_path"
 
+    const val ENGINE_FRAYXEL = "frayxel"
+    const val ENGINE_LSFG = "lsfg"
+
+    const val FRAYXEL_MODE_STANDARD = "standard"
+    const val FRAYXEL_MODE_BALANCED = "balanced"
+    const val FRAYXEL_MODE_PERFORMANCE = "performance"
+
     const val QUALITY_PERFORMANCE = "performance"
     const val QUALITY_BALANCED = "balanced"
     const val QUALITY_CLARITY = "clarity"
     const val QUALITY_CUSTOM = "custom"
 
+    const val DEFAULT_FRAYXEL_MULTIPLIER = 2
+    const val MIN_FRAYXEL_MULTIPLIER = 2
+    const val MAX_FRAYXEL_MULTIPLIER = 6
     const val DEFAULT_INTERNAL_WIDTH = 864
     const val DEFAULT_SLOW_THRESHOLD_MS = 18
     const val DEFAULT_PRESENT_QUEUE_MAX = 2
@@ -38,6 +51,28 @@ object FramegenSettings {
     fun isAdaptiveEnabled(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(PREF_ADAPTIVE_ENABLED, false)
 
+    fun engine(prefs: SharedPreferences): String =
+        prefs.getString(PREF_ENGINE, ENGINE_FRAYXEL)
+            ?.takeIf { it == ENGINE_FRAYXEL || it == ENGINE_LSFG }
+            ?: ENGINE_FRAYXEL
+
+    fun isFrayxelEngine(prefs: SharedPreferences): Boolean =
+        engine(prefs) == ENGINE_FRAYXEL
+
+    fun frayxelMultiplier(prefs: SharedPreferences): Int =
+        prefs.getString(PREF_FRAYXEL_MULTIPLIER, null)
+            ?.toIntOrNull()
+            ?.coerceIn(MIN_FRAYXEL_MULTIPLIER, MAX_FRAYXEL_MULTIPLIER)
+            ?: DEFAULT_FRAYXEL_MULTIPLIER
+
+    /** Native Frayxel synthesis mode: 0 standard, 1 balanced, 2 performance. */
+    fun frayxelMode(prefs: SharedPreferences): Int =
+        when (prefs.getString(PREF_FRAYXEL_MODE, null)) {
+            FRAYXEL_MODE_BALANCED -> 1
+            FRAYXEL_MODE_PERFORMANCE -> 2
+            else -> 0
+        }
+
     fun resolveLosslessDllPath(prefs: SharedPreferences): String? {
         val path = prefs.getString(PREF_LOSSLESS_DLL_STAGED_PATH, null)
             ?.takeUnless { it.isBlank() }
@@ -50,8 +85,12 @@ object FramegenSettings {
     fun isLosslessDllReady(prefs: SharedPreferences): Boolean =
         resolveLosslessDllPath(prefs) != null
 
+    /** 帧生成不再需要 GitHub Star；内置 Frayxel 引擎无需额外引擎文件，LSFG 仍需 Lossless.dll。 */
     fun isReadyForUser(prefs: SharedPreferences): Boolean =
-        DeveloperUnlockSettings.isUnlocked(prefs) && isLosslessDllReady(prefs)
+        when (engine(prefs)) {
+            ENGINE_LSFG -> isLosslessDllReady(prefs)
+            else -> true
+        }
 
     fun isCaptureResolutionSupported(width: Int, height: Int): Boolean =
         width > 0 && height > 0 && width.toLong() * height.toLong() <= MAX_CAPTURE_PIXELS.toLong()

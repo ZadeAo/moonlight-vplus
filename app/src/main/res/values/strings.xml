@@ -1558,8 +1558,24 @@
     <string name="toast_developer_verification_expired">GitHub authorization expired. Start verification again.</string>
     <string name="toast_developer_verification_failed">Developer feature unlock failed: %1$s</string>
     <string name="toast_developer_open_project_failed">Unable to open project page: %1$s</string>
+    <string name="title_framegen_engine">Frame generation engine</string>
+    <string name="summary_framegen_engine">Frayxel is built in and needs no extra file. Lossless Scaling (LSFG) requires importing Lossless.dll.</string>
+    <string name="framegen_engine_frayxel">Frayxel (built-in)</string>
+    <string name="framegen_engine_lsfg">Lossless Scaling (LSFG)</string>
+    <string name="title_framegen_frayxel_multiplier">Frayxel multiplier</string>
+    <string name="summary_framegen_frayxel_multiplier">Number of frames generated per input frame (2×–6×). Higher values increase GPU load.</string>
+    <string name="framegen_multiplier_2x">2×</string>
+    <string name="framegen_multiplier_3x">3×</string>
+    <string name="framegen_multiplier_4x">4×</string>
+    <string name="framegen_multiplier_5x">5×</string>
+    <string name="framegen_multiplier_6x">6×</string>
+    <string name="title_framegen_frayxel_mode">Frayxel quality mode</string>
+    <string name="summary_framegen_frayxel_mode">Standard favors image quality, Balanced reduces SDR luma traffic, and Performance uses half-resolution optical flow.</string>
+    <string name="framegen_frayxel_mode_standard">Standard (best quality)</string>
+    <string name="framegen_frayxel_mode_balanced">Balanced</string>
+    <string name="framegen_frayxel_mode_performance">Performance</string>
     <string name="title_framegen_enabled">Frame generation</string>
-    <string name="summary_framegen_enabled">Generate extra frames on the phone for smoother streaming. For 120 Hz output, set stream FPS to 60; values above half of the target refresh rate will not improve frame generation.</string>
+    <string name="summary_framegen_enabled">Generate extra frames on the phone for smoother streaming. Frayxel supports 2×–6× and needs no Lossless.dll; pick a multiplier that matches your display refresh rate.</string>
     <string name="summary_framegen_enabled_locked">Unlock developer features first to enable frame generation.</string>
     <string name="summary_framegen_enabled_needs_dll">Import the frame generation engine file first, then enable this for your next stream.</string>
     <string name="title_framegen_adaptive_enabled">Compensate for dropped frames</string>
@@ -1579,7 +1595,7 @@
     <string name="summary_framegen_pick_lossless_dll_selected">Frame generation engine is ready: %1$s
 Tap again to replace it.</string>
     <string name="toast_framegen_selftest_result">Device support check: %1$s</string>
-    <string name="toast_framegen_enabled_warning">Frame generation will be used on the next stream. For 120 Hz output, set stream FPS to 60.</string>
+    <string name="toast_framegen_enabled_warning">Frame generation will be used on the next stream. Pick a multiplier that matches your display refresh rate.</string>
     <string name="toast_framegen_stream_enabled">Frame generation is active for this stream.</string>
     <string name="toast_framegen_unavailable">This device does not support frame generation. Android 10+, arm64-v8a, and Vulkan 1.1 are required.</string>
     <string name="toast_framegen_need_lossless_dll">Import Lossless.dll before enabling frame generation.</string>

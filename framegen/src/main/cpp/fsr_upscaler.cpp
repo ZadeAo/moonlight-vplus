@@ -2,6 +2,7 @@
 
 #include "rgba_fsr_easu.comp.spv.h"
 #include "rgba_fsr_easu16f.comp.spv.h"
+#include "rgba_fsr_easu10a2.comp.spv.h"
 #include "rgba_fsr_rcas.comp.spv.h"
 #include "rgba_fsr_rcas16f.comp.spv.h"
 #include "rgba_fsr_rcas10a2.comp.spv.h"
@@ -24,6 +25,9 @@ uint32_t floatBits(float value) {
 ShaderBlob easuShaderForIntermediateFormat(VkFormat format) {
     if (format == VK_FORMAT_R16G16B16A16_SFLOAT) {
         return { k_rgba_fsr_easu16f_spv, k_rgba_fsr_easu16f_spv_size, "rgba_fsr_easu16f" };
+    }
+    if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+        return { k_rgba_fsr_easu10a2_spv, k_rgba_fsr_easu10a2_spv_size, "rgba_fsr_easu10a2" };
     }
     return { k_rgba_fsr_easu_spv, k_rgba_fsr_easu_spv_size, "rgba_fsr_easu" };
 }

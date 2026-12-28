@@ -3923,6 +3923,7 @@ class StreamSettings : ThemedAppCompatActivity() {
             FramegenSettings.migrateLegacyCustomScale(prefs, getSelectedStreamWidth(prefs))
             setupDeveloperUnlockPreference()
             setupFramegenSelfTestPreference()
+            setupFramegenEnginePreference()
             setupFramegenLosslessDllPreference()
             setupFramegenEnabledPreference()
             setupFramegenAdaptivePreference()
@@ -3964,6 +3965,32 @@ class StreamSettings : ThemedAppCompatActivity() {
             }
         }
 
+        private fun setupFramegenEnginePreference() {
+            val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
+            findPreference<ListPreference>(FramegenSettings.PREF_ENGINE)?.onPreferenceChangeListener =
+                Preference.OnPreferenceChangeListener { _, newValue ->
+                    refreshDeveloperFeatureGateState(newValue as? String)
+                    true
+                }
+            updateFramegenEngineVisibility(FramegenSettings.engine(prefs))
+        }
+
+        private fun updateFramegenEngineVisibility(engine: String?) {
+            val isFrayxel = engine != FramegenSettings.ENGINE_LSFG
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_FRAYXEL_MULTIPLIER),
+                isFrayxel
+            )
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_FRAYXEL_MODE),
+                isFrayxel
+            )
+            updateRuntimeVisibility(
+                findPreference("pref_framegen_pick_lossless_dll"),
+                !isFrayxel
+            )
+        }
+
         private fun setupFramegenLosslessDllPreference() {
             findPreference<Preference>("pref_framegen_pick_lossless_dll")?.setOnPreferenceClickListener {
                 val ctx = requireContext()
@@ -3995,11 +4022,7 @@ class StreamSettings : ThemedAppCompatActivity() {
                     if (newValue == true) {
                         val ctx = requireContext()
                         val prefs = PreferenceManager.getDefaultSharedPreferences(ctx)
-                        if (!DeveloperUnlockSettings.isUnlocked(prefs)) {
-                            showDeveloperUnlockDialog()
-                            return@OnPreferenceChangeListener false
-                        }
-                        if (!FramegenSettings.isLosslessDllReady(prefs)) {
+                        if (!FramegenSettings.isReadyForUser(prefs)) {
                             Toast.makeText(ctx, R.string.toast_framegen_need_lossless_dll, Toast.LENGTH_LONG).show()
                             updateFramegenDllPreferenceSummary()
                             return@OnPreferenceChangeListener false
@@ -4020,11 +4043,7 @@ class StreamSettings : ThemedAppCompatActivity() {
                     if (newValue == true) {
                         val ctx = requireContext()
                         val prefs = PreferenceManager.getDefaultSharedPreferences(ctx)
-                        if (!DeveloperUnlockSettings.isUnlocked(prefs)) {
-                            showDeveloperUnlockDialog()
-                            return@OnPreferenceChangeListener false
-                        }
-                        if (!FramegenSettings.isLosslessDllReady(prefs)) {
+                        if (!FramegenSettings.isReadyForUser(prefs)) {
                             Toast.makeText(ctx, R.string.toast_framegen_need_lossless_dll, Toast.LENGTH_LONG).show()
                             updateFramegenDllPreferenceSummary()
                             return@OnPreferenceChangeListener false
@@ -4678,10 +4697,15 @@ class StreamSettings : ThemedAppCompatActivity() {
                 }
         }
 
-        private fun refreshDeveloperFeatureGateState() {
+        private fun refreshDeveloperFeatureGateState(engineOverride: String? = null) {
             val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
             val unlocked = DeveloperUnlockSettings.isUnlocked(prefs)
-            val dllReady = FramegenSettings.isLosslessDllReady(prefs)
+            val engine = engineOverride ?: FramegenSettings.engine(prefs)
+            val engineReady = if (engine == FramegenSettings.ENGINE_LSFG) {
+                FramegenSettings.isLosslessDllReady(prefs)
+            } else {
+                true
+            }
 
             findPreference<Preference>(DeveloperUnlockSettings.PREF_ENTRY)?.summary =
                 getString(
@@ -4692,30 +4716,30 @@ class StreamSettings : ThemedAppCompatActivity() {
                     }
                 )
 
+            updateFramegenEngineVisibility(engine)
+
             findPreference<CheckBoxPreference>(FramegenSettings.PREF_ENABLED)?.let { pref ->
-                pref.isEnabled = unlocked && dllReady
-                if ((!unlocked || !dllReady) && pref.isChecked) {
+                pref.isEnabled = engineReady
+                if (!engineReady && pref.isChecked) {
                     pref.isChecked = false
                     prefs.edit { putBoolean(FramegenSettings.PREF_ENABLED, false) }
                 }
                 pref.summary = getString(
                     when {
-                        !unlocked -> R.string.summary_framegen_enabled_locked
-                        !dllReady -> R.string.summary_framegen_enabled_needs_dll
+                        !engineReady -> R.string.summary_framegen_enabled_needs_dll
                         else -> R.string.summary_framegen_enabled
                     }
                 )
             }
 
-            updateFramegenAdaptivePreferenceState(prefs, unlocked, dllReady)
+            updateFramegenAdaptivePreferenceState(prefs, engineReady)
         }
 
         private fun updateFramegenAdaptivePreferenceState(
             prefs: SharedPreferences = PreferenceManager.getDefaultSharedPreferences(requireContext()),
-            unlocked: Boolean = DeveloperUnlockSettings.isUnlocked(prefs),
-            dllReady: Boolean = FramegenSettings.isLosslessDllReady(prefs)
+            engineReady: Boolean = FramegenSettings.isReadyForUser(prefs)
         ) {
-            val showAdaptive = unlocked && dllReady
+            val showAdaptive = engineReady
             findPreference<CheckBoxPreference>(FramegenSettings.PREF_ADAPTIVE_ENABLED)?.let { pref ->
                 updateRuntimeVisibility(pref, showAdaptive)
                 pref.isEnabled = showAdaptive

@@ -609,6 +609,38 @@
         <item>clarity</item>
         <item>custom</item>
     </string-array>
+    <string-array name="framegen_engine_names">
+        <item>@string/framegen_engine_frayxel</item>
+        <item>@string/framegen_engine_lsfg</item>
+    </string-array>
+    <string-array name="framegen_engine_values" translatable="false">
+        <item>frayxel</item>
+        <item>lsfg</item>
+    </string-array>
+    <string-array name="framegen_frayxel_multiplier_names">
+        <item>@string/framegen_multiplier_2x</item>
+        <item>@string/framegen_multiplier_3x</item>
+        <item>@string/framegen_multiplier_4x</item>
+        <item>@string/framegen_multiplier_5x</item>
+        <item>@string/framegen_multiplier_6x</item>
+    </string-array>
+    <string-array name="framegen_frayxel_multiplier_values" translatable="false">
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+        <item>5</item>
+        <item>6</item>
+    </string-array>
+    <string-array name="framegen_frayxel_mode_names">
+        <item>@string/framegen_frayxel_mode_standard</item>
+        <item>@string/framegen_frayxel_mode_balanced</item>
+        <item>@string/framegen_frayxel_mode_performance</item>
+    </string-array>
+    <string-array name="framegen_frayxel_mode_values" translatable="false">
+        <item>standard</item>
+        <item>balanced</item>
+        <item>performance</item>
+    </string-array>
 
     <!-- Float Ball Gesture Actions -->
     <string-array name="float_ball_action_names">

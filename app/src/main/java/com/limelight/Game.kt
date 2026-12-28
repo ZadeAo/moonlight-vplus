@@ -3604,7 +3604,12 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
     }
 
     private fun applyFramegenConfig(config: FramegenRuntimeConfig) {
-        FramegenInterceptor.configureLosslessDllPath(config.losslessDllPath)
+        FramegenInterceptor.configureEngine(
+            config.engine,
+            config.frayxelMultiplier,
+            config.frayxelMode
+        )
+        config.losslessDllPath?.let { FramegenInterceptor.configureLosslessDllPath(it) }
         FramegenInterceptor.configureHdrMode(config.inputHdrMode, config.inputHdrFullRange)
         FramegenInterceptor.configureOutputFrameRate(config.presentationFps)
         FramegenInterceptor.configureTuning(
