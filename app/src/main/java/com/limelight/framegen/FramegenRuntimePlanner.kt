@@ -5,6 +5,7 @@ import com.limelight.LimeLog
 import com.limelight.nvstream.HdrModePolicy
 import com.limelight.nvstream.jni.MoonBridge
 import com.limelight.preferences.FramegenSettings
+import kotlin.math.roundToInt
 
 data class FramegenRuntimeConfig(
     val engine: String,
@@ -41,10 +42,21 @@ object FramegenRuntimePlanner {
             FramegenSettings.isCaptureResolutionSupported(width, height)
     }
 
-    fun presentationFps(prefs: SharedPreferences, inputFps: Int): Int =
+    fun presentationFps(
+        prefs: SharedPreferences,
+        inputFps: Int,
+        displayRefreshHz: Float = 0f
+    ): Int =
         if (regularEnabled(prefs, inputFps)) {
             if (FramegenSettings.isFrayxelEngine(prefs)) {
-                inputFps * FramegenSettings.frayxelMultiplier(prefs)
+                val raw = inputFps * FramegenSettings.frayxelMultiplier(prefs)
+                // 参考 peanuts-native：Frayxel 允许非整数倍目标（由原生信用累积轮换生成帧数），
+                // 只需把输出帧率限制在屏幕刷新率以内，避免生成屏幕显示不了的帧。
+                if (displayRefreshHz > 1f) {
+                    minOf(raw, displayRefreshHz.roundToInt().coerceAtLeast(1))
+                } else {
+                    raw
+                }
             } else {
                 inputFps * 2
             }
@@ -59,7 +71,8 @@ object FramegenRuntimePlanner {
         inputFps: Int,
         inputHdrEnabled: Boolean,
         inputHdrMode: Int,
-        inputHdrFullRange: Boolean
+        inputHdrFullRange: Boolean,
+        displayRefreshHz: Float = 0f
     ): FramegenRuntimeConfig? {
         if (!ready(prefs)) {
             return null
@@ -104,7 +117,7 @@ object FramegenRuntimePlanner {
             frayxelMultiplier = FramegenSettings.frayxelMultiplier(prefs),
             frayxelMode = FramegenSettings.frayxelMode(prefs),
             inputFps = inputFps,
-            presentationFps = presentationFps(prefs, inputFps),
+            presentationFps = presentationFps(prefs, inputFps, displayRefreshHz),
             inputHdrEnabled = inputHdrEnabled,
             // Framegen carries static transfer characteristics only. HDR10+ therefore uses
             // the same PQ mode as HDR10 while dynamic metadata remains on the direct path.

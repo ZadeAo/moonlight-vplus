@@ -1064,7 +1064,17 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             FramegenRuntimePlanner.shouldUse(prefs, prefConfig.width, prefConfig.height, prefConfig.fps)
 
     private fun framegenPresentationFps(prefs: SharedPreferences = defaultPreferences()): Int =
-        FramegenRuntimePlanner.presentationFps(prefs, prefConfig.fps)
+        FramegenRuntimePlanner.presentationFps(prefs, prefConfig.fps, framegenDisplayRefreshHz())
+
+    private fun framegenDisplayRefreshHz(): Float {
+        val display = currentTargetDisplay
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            display.supportedModes.maxOfOrNull { it.refreshRate } ?: display.refreshRate
+        } else {
+            @Suppress("DEPRECATION")
+            display.supportedRefreshRates.maxOrNull() ?: display.refreshRate
+        }
+    }
 
     private fun defaultPreferences(): SharedPreferences =
         PreferenceManager.getDefaultSharedPreferences(this)
@@ -3572,7 +3582,8 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             prefConfig.fps,
             framegenInputHdrEnabled,
             prefConfig.hdrMode,
-            shouldUseFullRangeHdr(prefConfig.hdrMode)
+            shouldUseFullRangeHdr(prefConfig.hdrMode),
+            framegenDisplayRefreshHz()
         ) ?: return
         applyFramegenConfig(config)
         decoderRenderer?.setFramegenCaptureSwitchReady(false)

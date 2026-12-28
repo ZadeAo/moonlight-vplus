@@ -251,6 +251,9 @@ struct ContextResources {
     bool fxNeedReset{true};
     bool fxInputInitialized{false};
     bool fxDisabled{false};
+    // peanuts-native 风格的自适应生成计数：支持非整数倍目标帧率（如 60→144）。
+    double fxOutputCredit{0.0};
+    double fxSmoothedIntervalMs{0.0};
 
     ~ContextResources() {
         if (fxStream != nullptr && fxApi.destroy != nullptr) {
@@ -1727,6 +1730,8 @@ void ensureFrayxelStreamLocked(ContextResources& resources) {
     resources.fxNeedReset = true;
     resources.fxInputInitialized = false;
     resources.fxDisabled = false;
+    resources.fxOutputCredit = 0.0;
+    resources.fxSmoothedIntervalMs = 0.0;
 
     for (int i = 0; i < FX_MAX_OUTPUTS; ++i) {
         const auto out = createDeviceColorImage(
@@ -3736,6 +3741,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             clearPresenterQueue("cadence");
         }
         ctx.fxNeedReset = true;
+        ctx.fxOutputCredit = 0.0;
+        ctx.fxSmoothedIntervalMs = 0.0;
         if (g_adaptive.cadenceBreakFrames == 1 ||
             (g_adaptive.cadenceBreakFrames % 60) == 0 ||
             logThisFrame) {
@@ -3751,21 +3758,43 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         bypassFramegen || g_adaptive.interpSuppressFrames > 0;
     const uint32_t configuredMultiplier =
         static_cast<uint32_t>(std::clamp(ctx.fxMultiplier, 2, 6));
-    // 目标输出帧率可能被自适应控制降到输入帧率（设备受限）：按目标/输入帧率比例
-    // 限制每对输入真正生成的中间帧数，避免生成帧在呈现队列里堆积后被丢弃。
-    uint32_t multiplier = configuredMultiplier;
-    const int32_t targetFpsNow = g_outputFrameRate.load(std::memory_order_acquire);
-    if (targetFpsNow > 0 && g_adaptive.inputFpsEma > 1.0) {
-        const double ratio = static_cast<double>(targetFpsNow) / g_adaptive.inputFpsEma;
-        if (ratio <= 1.25) {
-            multiplier = 1U;
-        } else if (ratio < static_cast<double>(multiplier)) {
-            multiplier = static_cast<uint32_t>(std::max(2.0, std::floor(ratio)));
-            multiplier = std::min(multiplier, configuredMultiplier);
-        }
+    if (inputGapMs > 1.0 && inputGapMs < 250.0) {
+        ctx.fxSmoothedIntervalMs = ctx.fxSmoothedIntervalMs > 0.0
+            ? (ctx.fxSmoothedIntervalMs * 0.75) + (inputGapMs * 0.25)
+            : inputGapMs;
+    } else if (g_adaptive.inputFpsEma > 1.0) {
+        const double emaMs = 1000.0 / g_adaptive.inputFpsEma;
+        ctx.fxSmoothedIntervalMs = ctx.fxSmoothedIntervalMs > 0.0
+            ? (ctx.fxSmoothedIntervalMs * 0.75) + (emaMs * 0.25)
+            : emaMs;
     }
+    // 参考 peanuts-native 的 lsfg_pacer：用信用累积按目标输出帧率分配每对输入的生成帧数，
+    // 支持 60→144Hz 这类非整数倍目标帧率，同时在设备受限降频时自然退回少生成或不生成。
+    const int32_t targetFpsNow = g_outputFrameRate.load(std::memory_order_acquire);
+    uint32_t generations = 0U;
+    if (!suppressInterp && configuredMultiplier >= 2U &&
+        targetFpsNow > 0 && ctx.fxSmoothedIntervalMs > 0.0) {
+        double desiredOutputs =
+            ctx.fxSmoothedIntervalMs * static_cast<double>(targetFpsNow) / 1000.0;
+        desiredOutputs = std::clamp(
+            desiredOutputs, 1.0, static_cast<double>(configuredMultiplier));
+        ctx.fxOutputCredit += desiredOutputs;
+        int outputs = static_cast<int>(std::floor(ctx.fxOutputCredit + 1e-4));
+        outputs = std::clamp(outputs, 1, static_cast<int>(configuredMultiplier));
+        generations = static_cast<uint32_t>(outputs - 1);
+        ctx.fxOutputCredit -= static_cast<double>(generations + 1U);
+        if (ctx.fxOutputCredit < 0.0) {
+            ctx.fxOutputCredit = 0.0;
+        } else if (outputs == static_cast<int>(configuredMultiplier) &&
+                   ctx.fxOutputCredit >= 1.0) {
+            ctx.fxOutputCredit = std::fmod(ctx.fxOutputCredit, 1.0);
+        }
+    } else {
+        ctx.fxOutputCredit = 0.0;
+    }
+    const uint32_t multiplier = generations + 1U;
     const uint32_t outputMask =
-        (suppressInterp || multiplier < 2U) ? 0U : ((1U << (multiplier - 1U)) - 1U);
+        generations == 0U ? 0U : ((1U << generations) - 1U);
     const VkImage inputImage = ctx.input0Image;
     const VkImage decoderImage = decoderImport.image;
     const VkImageView decoderView = decoderImport.view;
