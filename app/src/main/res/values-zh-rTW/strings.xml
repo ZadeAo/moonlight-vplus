@@ -526,6 +526,7 @@
     <string name="framegen_quality_performance">性能優先（25%，推薦）</string>
     <string name="framegen_quality_balanced">均衡（50%）</string>
     <string name="framegen_quality_clarity">清晰優先（75%）</string>
+    <string name="framegen_quality_original">原畫（100%）</string>
     <string name="framegen_quality_custom">自訂</string>
     <string name="title_framegen_selftest">檢查裝置支援</string>
     <string name="summary_framegen_selftest">插幀無法啟用或畫面異常時使用。</string>

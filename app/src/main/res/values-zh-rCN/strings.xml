@@ -1827,6 +1827,7 @@
     <string name="framegen_quality_performance">性能优先（25%，推荐）</string>
     <string name="framegen_quality_balanced">均衡（50%）</string>
     <string name="framegen_quality_clarity">清晰优先（75%）</string>
+    <string name="framegen_quality_original">原画（100%）</string>
     <string name="framegen_quality_custom">自定义</string>
     <string name="title_framegen_selftest">检查设备支持</string>
     <string name="summary_framegen_selftest">插帧无法启用或画面异常时使用。</string>

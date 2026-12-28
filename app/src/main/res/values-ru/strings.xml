@@ -1253,6 +1253,7 @@
     <string name="framegen_quality_performance">Скорость (25%, рекомендуется)</string>
     <string name="framegen_quality_balanced">Баланс (50%)</string>
     <string name="framegen_quality_clarity">Чёткость (75%)</string>
+    <string name="framegen_quality_original">Оригинал (100%)</string>
     <string name="framegen_quality_custom">Пользовательский</string>
     <string name="title_framegen_selftest">Проверить поддержку</string>
     <string name="summary_framegen_selftest">Если генерация не включается или изображение искажено.</string>

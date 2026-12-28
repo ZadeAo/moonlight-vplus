@@ -26,6 +26,7 @@ object FramegenSettings {
     const val QUALITY_PERFORMANCE = "performance"
     const val QUALITY_BALANCED = "balanced"
     const val QUALITY_CLARITY = "clarity"
+    const val QUALITY_ORIGINAL = "original"
     const val QUALITY_CUSTOM = "custom"
 
     const val DEFAULT_FRAYXEL_MULTIPLIER = 2
@@ -37,10 +38,11 @@ object FramegenSettings {
     const val MAX_CAPTURE_PIXELS = 2560 * 2560
 
     private const val MIN_INTERNAL_WIDTH = 320
-    private const val MAX_INTERNAL_WIDTH = 1920
+    private const val MAX_INTERNAL_WIDTH = 3840
     private const val PERFORMANCE_SCALE = 0.25f
     private const val BALANCED_SCALE = 0.50f
     private const val CLARITY_SCALE = 0.75f
+    private const val ORIGINAL_SCALE = 1.00f
     private const val DEFAULT_CUSTOM_SCALE_PERCENT = 50
     private const val MIN_CUSTOM_SCALE_PERCENT = 20
     private const val MAX_CUSTOM_SCALE_PERCENT = 100
@@ -100,6 +102,7 @@ object FramegenSettings {
             QUALITY_PERFORMANCE -> scaledInternalWidth(streamWidth, PERFORMANCE_SCALE)
             QUALITY_BALANCED -> scaledInternalWidth(streamWidth, BALANCED_SCALE)
             QUALITY_CLARITY -> scaledInternalWidth(streamWidth, CLARITY_SCALE)
+            QUALITY_ORIGINAL -> scaledInternalWidth(streamWidth, ORIGINAL_SCALE)
             QUALITY_CUSTOM -> scaledInternalWidth(
                 streamWidth,
                 resolveCustomScale(prefs, streamWidth)

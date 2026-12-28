@@ -601,12 +601,14 @@
         <item>@string/framegen_quality_performance</item>
         <item>@string/framegen_quality_balanced</item>
         <item>@string/framegen_quality_clarity</item>
+        <item>@string/framegen_quality_original</item>
         <item>@string/framegen_quality_custom</item>
     </string-array>
     <string-array name="framegen_quality_preset_values" translatable="false">
         <item>performance</item>
         <item>balanced</item>
         <item>clarity</item>
+        <item>original</item>
         <item>custom</item>
     </string-array>
     <string-array name="framegen_engine_names">

@@ -91,6 +91,7 @@
         <item>@string/framegen_quality_performance</item>
         <item>@string/framegen_quality_balanced</item>
         <item>@string/framegen_quality_clarity</item>
+        <item>@string/framegen_quality_original</item>
         <item>@string/framegen_quality_custom</item>
     </string-array>
 </resources>

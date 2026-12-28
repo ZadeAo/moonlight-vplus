@@ -1585,6 +1585,7 @@
     <string name="framegen_quality_performance">Performance (25%, recommended)</string>
     <string name="framegen_quality_balanced">Balanced (50%)</string>
     <string name="framegen_quality_clarity">Clarity (75%)</string>
+    <string name="framegen_quality_original">Original (100%)</string>
     <string name="framegen_quality_custom">Custom</string>
     <string name="title_framegen_selftest">Check device support</string>
     <string name="summary_framegen_selftest">Use this if frame generation cannot be enabled or the picture looks wrong.</string>

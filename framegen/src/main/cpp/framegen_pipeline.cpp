@@ -1043,7 +1043,7 @@ VkExtent2D chooseFramegenExtent(uint32_t streamWidth,
     constexpr uint32_t kExtentAlignment = 2;
     const int32_t configured = g_internalFramegenWidth.load(std::memory_order_acquire);
     const uint32_t configuredWidth = static_cast<uint32_t>(
-        std::clamp(configured > 0 ? configured : 864, 320, 1920));
+        std::clamp(configured > 0 ? configured : 864, 320, 3840));
     const uint32_t internalWidth = alignDown(configuredWidth, kExtentAlignment);
     if (internalWidth >= kExtentAlignment &&
         streamWidth > internalWidth) {
@@ -2309,7 +2309,7 @@ void setTuningConfig(int32_t internalWidth,
                      int32_t slowLsfgThresholdMs,
                      int32_t presentQueueMax,
                      bool allowHighInputBypass) {
-    const int32_t clampedWidth = std::clamp(internalWidth, 0, 1920);
+    const int32_t clampedWidth = std::clamp(internalWidth, 0, 3840);
     const int32_t clampedPresentMode = presentMode == 1 ? 1 : 0;
     const int32_t clampedSlowThreshold = std::clamp(slowLsfgThresholdMs, 0, 100);
     const int32_t clampedQueueMax = std::clamp(presentQueueMax, 1, 12);
