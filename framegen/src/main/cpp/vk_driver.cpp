@@ -167,12 +167,13 @@ void set_tag(const char *s) {
     g_tag[n] = 0;
 }
 
-// Adreno 740: the texture unit's UBWC flag hint has to match the system
-// driver's. Qualcomm v6xx drivers leave it off, v7xx ones set it; Mesa's default
-// for the 740 is off, so Turnip next to a v7xx system driver flips it under
-// SurfaceFlinger and compressed buffers come out garbled. Derive the hint from
-// the system driver's version ("V@0863" of libGLESv2_adreno.so). An existing
-// FD_DEV_FEATURES always wins; DM_VK_TU_UBWC_HINT=0 leaves it alone.
+// Adreno: the texture unit's UBWC flag hint has to match the system driver's.
+// Qualcomm v6xx drivers leave it off, v7xx ones set it; Mesa's default is off,
+// so Turnip next to a v7xx system driver flips it under SurfaceFlinger and
+// compressed buffers come out garbled. Derive the hint from the system driver's
+// version ("V@0863" of libGLESv2_adreno.so), falling back to the GPU model when
+// the version is unavailable. An existing FD_DEV_FEATURES always wins;
+// DM_VK_TU_UBWC_HINT=0 leaves it alone.
 int adreno_system_version() {
     int fd = open("/vendor/lib64/libGLESv2_adreno.so", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
@@ -196,7 +197,37 @@ int adreno_system_version() {
     return v;
 }
 
-void ubwc_hint() {
+std::string lower_ascii(std::string s) {
+    for (char &c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// Turnip packages use several library/folder names: vulkan.ad07xx.so,
+// vulkan.adreno.so, Mesa/Turnip folders, etc.
+bool looks_like_turnip(const std::string &libraryName, const std::string &driverDir) {
+    const std::string name = lower_ascii(libraryName);
+    const std::string dir = lower_ascii(driverDir);
+    return name.find("vulkan.ad") != std::string::npos ||
+           name.find("turnip") != std::string::npos ||
+           name.find("freedreno") != std::string::npos ||
+           dir.find("turnip") != std::string::npos ||
+           dir.find("mesa") != std::string::npos ||
+           dir.find("freedreno") != std::string::npos;
+}
+
+int adreno_model_number(const char *model) {
+    if (model == nullptr) return 0;
+    const char *p = model;
+    while (*p && !isdigit(static_cast<unsigned char>(*p))) ++p;
+    int value = 0;
+    while (*p && isdigit(static_cast<unsigned char>(*p))) {
+        value = value * 10 + (*p - '0');
+        ++p;
+    }
+    return value;
+}
+
+void ubwc_hint(const char *libraryName, const std::string &driverDir) {
     const char *flag = getenv("DM_VK_TU_UBWC_HINT");
     if (getenv("FD_DEV_FEATURES") || (flag && *flag && strcmp(flag, "0") == 0)) {
         LOGI("Turnip: FD_DEV_FEATURES %s", getenv("FD_DEV_FEATURES")
@@ -210,19 +241,29 @@ void ubwc_hint() {
         ssize_t n = read(fd, model, sizeof model - 1);
         close(fd);
         if (n > 0) model[n] = 0;
+        for (ssize_t i = strlen(model) - 1; i >= 0 && isspace(static_cast<unsigned char>(model[i])); --i) {
+            model[i] = 0;
+        }
     }
-    if (strncmp(model, "Adreno740", 9)) {
-        LOGI("Turnip: not an Adreno 740 (gpu_model \"%s\"): FD_DEV_FEATURES left alone", model);
+    const int version = adreno_system_version();
+    const int modelNumber = adreno_model_number(model);
+    int hint = -1;
+    const char *source = "none";
+    if (version > 0) {
+        hint = version >= 700 ? 1 : 0;
+        source = "system driver version";
+    } else if (modelNumber >= 600) {
+        hint = modelNumber >= 700 ? 1 : 0;
+        source = "gpu_model";
+    }
+    if (hint < 0) {
+        LOGI("Turnip: cannot determine UBWC flag hint (gpu_model \"%s\", lib %s, dir %s): FD_DEV_FEATURES left alone",
+             model, libraryName, driverDir.c_str());
         return;
     }
-    int v = adreno_system_version();
-    if (!v) {
-        LOGI("Turnip on an Adreno 740: the system driver's version was not found, FD_DEV_FEATURES left alone");
-        return;
-    }
-    setenv("FD_DEV_FEATURES", v >= 700 ? "enable_tp_ubwc_flag_hint=1" : "enable_tp_ubwc_flag_hint=0", 0);
-    LOGI("Turnip on an Adreno 740 (%s), system driver V@%04d: FD_DEV_FEATURES=%s", model, v,
-         getenv("FD_DEV_FEATURES"));
+    setenv("FD_DEV_FEATURES", hint != 0 ? "enable_tp_ubwc_flag_hint=1" : "enable_tp_ubwc_flag_hint=0", 0);
+    LOGI("Turnip (lib %s, dir %s), gpu_model \"%s\", system driver V@%04d, hint from %s: FD_DEV_FEATURES=%s",
+         libraryName, driverDir.c_str(), model, version, source, getenv("FD_DEV_FEATURES"));
 }
 
 // Called with g_mutex held. Returns the custom libvulkan handle, or NULL to use
@@ -272,7 +313,7 @@ void *driver_open() {
         hook.assign(di.dli_fname, static_cast<size_t>(sl - di.dli_fname) + 1);
     }
 
-    if (name.compare(0, 10, "vulkan.ad0") == 0) ubwc_hint();
+    if (looks_like_turnip(name, dir)) ubwc_hint(name.c_str(), dir);
 
     void *at = dlopen("libnxadreno.so", RTLD_NOW | RTLD_LOCAL);
     OpenLibvulkanFn open_vk =
