@@ -2674,6 +2674,11 @@ void setTuningConfig(int32_t internalWidth,
 void setOutputWindow(ANativeWindow* nativeWindow) {
     std::lock_guard<std::mutex> lock(g_contextMutex);
     if (g_outputWindow == nativeWindow) {
+        // 调用方通过 ANativeWindow_fromSurface 传入了新引用；同一窗口重复设置时
+        // 必须归还这个引用，否则每次 configureOutputSurface 都会永久泄漏一份 Surface。
+        if (nativeWindow != nullptr) {
+            ANativeWindow_release(nativeWindow);
+        }
         return;
     }
     const bool restartAsyncConsumer =
@@ -2728,6 +2733,65 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
 
     VkDevice device = g_vk->device;
 
+    // 任一创建步骤失败时回滚本函数已创建的 Vulkan 对象，避免下一帧重试时覆盖句柄造成泄漏。
+    auto rollbackPipelineCreationLocked = [&]() -> bool {
+        auto destroyPipeline = [&](VkPipeline& pipeline) {
+            if (pipeline != VK_NULL_HANDLE) {
+                vkDestroyPipeline(device, pipeline, nullptr);
+                pipeline = VK_NULL_HANDLE;
+            }
+        };
+        auto destroyPipelineLayout = [&](VkPipelineLayout& layout) {
+            if (layout != VK_NULL_HANDLE) {
+                vkDestroyPipelineLayout(device, layout, nullptr);
+                layout = VK_NULL_HANDLE;
+            }
+        };
+        auto destroyDescriptorSetLayout = [&](VkDescriptorSetLayout& layout) {
+            if (layout != VK_NULL_HANDLE) {
+                vkDestroyDescriptorSetLayout(device, layout, nullptr);
+                layout = VK_NULL_HANDLE;
+            }
+        };
+        auto destroySampler = [&](VkSampler& sampler) {
+            if (sampler != VK_NULL_HANDLE) {
+                vkDestroySampler(device, sampler, nullptr);
+                sampler = VK_NULL_HANDLE;
+            }
+        };
+        if (g_context->upscaleDsPool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(device, g_context->upscaleDsPool, nullptr);
+            g_context->upscaleDsPool = VK_NULL_HANDLE;
+        }
+        g_context->upscaleDsSet = VK_NULL_HANDLE;
+        g_context->upscaleRcasDsSet = VK_NULL_HANDLE;
+        g_context->sgsrDsSet = VK_NULL_HANDLE;
+        destroyPipeline(g_context->upscalePipeline);
+        destroyPipeline(g_context->upscaleRcasPipeline);
+        destroyPipeline(g_context->sgsrPipeline);
+        destroyPipelineLayout(g_context->upscalePipelineLayout);
+        destroyDescriptorSetLayout(g_context->upscaleDsLayout);
+        destroySampler(g_context->rgbaSampler);
+        if (g_context->dsPool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(device, g_context->dsPool, nullptr);
+            g_context->dsPool = VK_NULL_HANDLE;
+        }
+        for (auto& set : g_context->dsSets) {
+            set = VK_NULL_HANDLE;
+        }
+        destroyPipeline(g_context->pipeline);
+        destroyPipeline(g_context->presentPipeline);
+        destroyPipelineLayout(g_context->pipelineLayout);
+        destroyDescriptorSetLayout(g_context->dsLayout);
+        destroySampler(g_context->ycbcrSampler);
+        if (g_context->ycbcrConversion != VK_NULL_HANDLE) {
+            vkDestroySamplerYcbcrConversion(device, g_context->ycbcrConversion, nullptr);
+            g_context->ycbcrConversion = VK_NULL_HANDLE;
+        }
+        g_context->boundExternalFormat = 0;
+        return false;
+    };
+
     // 1. YCbCr conversion（external format 绑定）。
     VkExternalFormatANDROID extFmt{
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID,
@@ -2761,7 +2825,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     };
     if (vkCreateSamplerYcbcrConversion(device, &cvtCi, nullptr, &g_context->ycbcrConversion) != VK_SUCCESS) {
         LOGE("stage3.3a-iii.b.1: vkCreateSamplerYcbcrConversion failed");
-        return false;
+        return rollbackPipelineCreationLocked();
     }
 
     // 2. sampler 绑 conversion。
@@ -2792,7 +2856,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     };
     if (vkCreateSampler(device, &samplerCi, nullptr, &g_context->ycbcrSampler) != VK_SUCCESS) {
         LOGE("stage3.3a-iii.b.1: vkCreateSampler failed");
-        return false;
+        return rollbackPipelineCreationLocked();
     }
 
     // 3. descriptor set layout：binding 0 = combined image sampler with immutable ycbcr sampler，
@@ -2818,7 +2882,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     };
     if (vkCreateDescriptorSetLayout(device, &dslCi, nullptr, &g_context->dsLayout) != VK_SUCCESS) {
         LOGE("stage3.3a-iii.b.1: vkCreateDescriptorSetLayout failed");
-        return false;
+        return rollbackPipelineCreationLocked();
     }
 
     // 4. pipeline layout（无 push constants，待 iii.b.2 再加）。
@@ -2839,7 +2903,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     };
     if (vkCreatePipelineLayout(device, &plCi, nullptr, &g_context->pipelineLayout) != VK_SUCCESS) {
         LOGE("stage3.3a-iii.b.1: vkCreatePipelineLayout failed");
-        return false;
+        return rollbackPipelineCreationLocked();
     }
 
     // 5. compute pipeline。spec const 0 = IS_HDR：HDR 串流时开启 PQ→sRGB tonemap。
@@ -2874,14 +2938,14 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     };
     if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeCi, nullptr, &g_context->pipeline) != VK_SUCCESS) {
         LOGE("stage3.3a-iii.b.1: vkCreateComputePipelines failed");
-        return false;
+        return rollbackPipelineCreationLocked();
     }
     if (g_context->presentShaderModule != VK_NULL_HANDLE) {
         pipeCi.stage.module = g_context->presentShaderModule;
         if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeCi, nullptr,
                                      &g_context->presentPipeline) != VK_SUCCESS) {
             LOGE("stage3.3a-iii.b.1: vkCreateComputePipelines present failed");
-            return false;
+            return rollbackPipelineCreationLocked();
         }
     }
     LOGI("stage3.3a-iii.b.1: pipeline ready IS_HDR=%d presentPipeline=%d presentVkFmt=%d",
@@ -2910,7 +2974,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     };
     if (vkCreateDescriptorPool(device, &dpCi, nullptr, &g_context->dsPool) != VK_SUCCESS) {
         LOGE("stage3.3a-iii.b.1: vkCreateDescriptorPool failed");
-        return false;
+        return rollbackPipelineCreationLocked();
     }
 
     VkDescriptorSetLayout setLayouts[4] = {
@@ -2929,7 +2993,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     };
     if (vkAllocateDescriptorSets(device, &dsAi, allocatedSets) != VK_SUCCESS) {
         LOGE("stage3.3a-iii.b.1: vkAllocateDescriptorSets failed");
-        return false;
+        return rollbackPipelineCreationLocked();
     }
     if (needInput1) {
         g_context->dsSets[0] = allocatedSets[0];
@@ -2985,7 +3049,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     };
     if (vkCreateSampler(device, &rgbaSamplerCi, nullptr, &g_context->rgbaSampler) != VK_SUCCESS) {
         LOGE("stage3.3u: vkCreateSampler failed");
-        return false;
+        return rollbackPipelineCreationLocked();
     }
 
     VkDescriptorSetLayoutBinding upscaleBindings[2]{};
@@ -3006,7 +3070,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     };
     if (vkCreateDescriptorSetLayout(device, &upscaleDslCi, nullptr, &g_context->upscaleDsLayout) != VK_SUCCESS) {
         LOGE("stage3.3u: vkCreateDescriptorSetLayout failed");
-        return false;
+        return rollbackPipelineCreationLocked();
     }
 
     VkPipelineLayoutCreateInfo upscalePlCi{
@@ -3023,7 +3087,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     upscalePlCi.pPushConstantRanges = &fsrPushRange;
     if (vkCreatePipelineLayout(device, &upscalePlCi, nullptr, &g_context->upscalePipelineLayout) != VK_SUCCESS) {
         LOGE("stage3.3u: vkCreatePipelineLayout failed");
-        return false;
+        return rollbackPipelineCreationLocked();
     }
 
     auto createUpscalePipeline = [&](VkShaderModule module, VkPipeline* pipeline, const char* tag) -> bool {
@@ -3056,7 +3120,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         if (!createUpscalePipeline(g_context->sgsrShaderModule,
                                    &g_context->sgsrPipeline,
                                    "sgsr-upscale")) {
-            return false;
+            return rollbackPipelineCreationLocked();
         }
     } else if (!createUpscalePipeline(g_context->upscaleShaderModule,
                                       &g_context->upscalePipeline,
@@ -3064,7 +3128,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
                !createUpscalePipeline(g_context->upscaleRcasShaderModule,
                                       &g_context->upscaleRcasPipeline,
                                       "fsr-rcas")) {
-        return false;
+        return rollbackPipelineCreationLocked();
     }
 
     const uint32_t upscaleSetCount = useSgsrUpscale ? 1U : 2U;
@@ -3082,7 +3146,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     };
     if (vkCreateDescriptorPool(device, &upscaleDpCi, nullptr, &g_context->upscaleDsPool) != VK_SUCCESS) {
         LOGE("stage3.3u: vkCreateDescriptorPool failed");
-        return false;
+        return rollbackPipelineCreationLocked();
     }
     VkDescriptorSetLayout upscaleSetLayouts[2]{
         g_context->upscaleDsLayout,
@@ -3098,7 +3162,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     };
     if (vkAllocateDescriptorSets(device, &upscaleDsAi, upscaleSets) != VK_SUCCESS) {
         LOGE("stage3.3u: vkAllocateDescriptorSets failed");
-        return false;
+        return rollbackPipelineCreationLocked();
     }
     if (useSgsrUpscale) {
         g_context->sgsrDsSet = upscaleSets[0];
