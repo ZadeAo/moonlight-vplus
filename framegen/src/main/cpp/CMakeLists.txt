@@ -38,6 +38,43 @@ endif()
 target_include_directories(volk BEFORE PUBLIC "${PYROWAVE_VULKAN_HEADERS}")
 target_include_directories(volk PUBLIC "${LSFGVK_ROOT}/thirdparty/volk")
 target_compile_definitions(volk PUBLIC VK_USE_PLATFORM_ANDROID_KHR=1)
+# Route every volkInitialize() call through the selected GPU driver
+# (volk_driver.cpp). Only volk.c sees the rename.
+target_compile_definitions(volk PRIVATE volkInitialize=volkInitializeFromSystem)
+
+# ----- Custom GPU drivers (libadrenotools, BSD-2-Clause) -----
+# Vendored from peanuts-native; see third-party/libadrenotools/README.md.
+set(ADRENOTOOLS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../third-party/libadrenotools")
+if(NOT EXISTS "${ADRENOTOOLS_ROOT}/src/driver.cpp")
+    message(FATAL_ERROR "libadrenotools is missing: ${ADRENOTOOLS_ROOT}/src/driver.cpp")
+endif()
+add_library(nx_linkernsbypass STATIC
+    "${ADRENOTOOLS_ROOT}/lib/linkernsbypass/android_linker_ns.cpp"
+    "${ADRENOTOOLS_ROOT}/lib/linkernsbypass/elf_soname_patcher.cpp")
+target_include_directories(nx_linkernsbypass PUBLIC "${ADRENOTOOLS_ROOT}/lib/linkernsbypass")
+target_compile_options(nx_linkernsbypass PRIVATE -O2 -w -fPIC)
+add_library(nxadreno SHARED "${ADRENOTOOLS_ROOT}/src/driver.cpp")
+target_include_directories(nxadreno PRIVATE "${ADRENOTOOLS_ROOT}/include" "${ADRENOTOOLS_ROOT}")
+target_compile_options(nxadreno PRIVATE -O2 -w)
+target_link_libraries(nxadreno PRIVATE nx_linkernsbypass android log dl)
+add_library(hook_impl SHARED
+    "${ADRENOTOOLS_ROOT}/src/hook/hook_impl.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/adreno_binder_compat.c")
+target_include_directories(hook_impl PRIVATE "${ADRENOTOOLS_ROOT}/include")
+target_compile_options(hook_impl PRIVATE -O2 -w)
+target_link_options(hook_impl PRIVATE -Wl,-z,global)
+set_target_properties(hook_impl PROPERTIES CXX_VISIBILITY_PRESET hidden)
+target_link_libraries(hook_impl PRIVATE nx_linkernsbypass android log dl)
+add_library(main_hook SHARED "${ADRENOTOOLS_ROOT}/src/hook/main_hook.c")
+target_include_directories(main_hook PRIVATE "${ADRENOTOOLS_ROOT}/include")
+target_compile_options(main_hook PRIVATE -O2 -w)
+target_link_options(main_hook PRIVATE -Wl,-z,global)
+target_link_libraries(main_hook PRIVATE hook_impl)
+add_library(vkdriver SHARED vk_driver.cpp vk_driver_jni.cpp)
+target_link_libraries(vkdriver PRIVATE android log dl)
+add_dependencies(vkdriver nxadreno hook_impl main_hook)
+add_library(vkdriver_shim SHARED vk_driver_shim.cpp)
+target_link_libraries(vkdriver_shim PRIVATE vkdriver dl)
 
 # ----- 第三方依赖：DXBC / PE 解析 -----
 # DXBC 由受控的 lsfg-vk-android-legacy 仓库提供；pe-parse
@@ -66,6 +103,7 @@ add_library(moonlight-framegen SHARED
     pyrowave_vulkan_decoder.cpp
     pyrowave_dynamic_hdr.cpp
     fsr_upscaler.cpp
+    volk_driver.cpp
     frayxel_glue.cpp
     frayxel/vk.cpp
     "${LSFGVK_ROOT}/src/config/config.cpp"
@@ -159,6 +197,7 @@ find_library(nativewindow-lib nativewindow)
 target_link_libraries(moonlight-framegen PRIVATE
     lsfg-vk-framegen
     volk
+    vkdriver
     pe-parse
     dxbc
     ${android-lib}
@@ -170,3 +209,7 @@ set_target_properties(moonlight-framegen PROPERTIES
     C_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
+
+# Keep the Granite shim in every build of the framegen target (AGP builds all
+# shared targets, direct ninja invocations may only build this one).
+add_dependencies(moonlight-framegen vkdriver_shim)

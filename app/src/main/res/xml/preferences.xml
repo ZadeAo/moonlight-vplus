@@ -273,6 +273,11 @@
         android:key="category_framegen_settings"
         android:order="4"
         android:layout="@layout/preference_category_material">
+        <Preference
+            android:key="pref_vulkan_driver"
+            android:persistent="false"
+            android:title="@string/title_vulkan_driver"
+            android:summary="@string/summary_vulkan_driver" />
         <ListPreference
             android:key="list_framegen_engine"
             android:title="@string/title_framegen_engine"

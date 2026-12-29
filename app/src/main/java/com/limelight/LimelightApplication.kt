@@ -31,6 +31,7 @@ class LimelightApplication : Application() {
         AppTheme.applyStoredAppTheme(this)
         initializeFirebaseSafely()
         CrashReporter.install(this)
+        com.limelight.preferences.VulkanDriverStore.applyOnAppStart(this)
         ConfigurationSyncScheduler.runNow(this)
         warmUpClientCertificate()
     }

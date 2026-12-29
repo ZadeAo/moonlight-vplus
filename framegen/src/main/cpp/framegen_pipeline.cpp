@@ -11,6 +11,7 @@
 #include "extract/trans.hpp"
 #include "fsr_upscaler.hpp"
 #include "frayxel_rt_vk.h"
+#include "vk_driver.h"
 
 extern "C" int frayxel_vk_host_bind(VkDevice dev, VkInstance instance,
                                     PFN_vkGetInstanceProcAddr gipa,
@@ -1441,10 +1442,9 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
     ctx->apiVersion = instanceApiVersion;
     volkLoadInstance(ctx->instance);
 
-    void* vkLib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    if (vkLib == nullptr) {
-        vkLib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-    }
+    // Use the same selected loader as volk so Frayxel binds to the custom
+    // driver's function table when one is active (DM_VK_DRIVER).
+    void* vkLib = mlvk_driver_open_loader();
     if (vkLib != nullptr) {
         ctx->instanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
             dlsym(vkLib, "vkGetInstanceProcAddr"));
