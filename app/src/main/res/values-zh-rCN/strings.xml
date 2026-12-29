@@ -1816,6 +1816,8 @@
     <string name="framegen_frayxel_mode_standard">标准（画质优先）</string>
     <string name="framegen_frayxel_mode_balanced">平衡</string>
     <string name="framegen_frayxel_mode_performance">性能</string>
+    <string name="title_framegen_frayxel_async">Frayxel 异步双槽输出</string>
+    <string name="summary_framegen_frayxel_async">用两套输出副本隐藏 Frayxel 与超分等待，改善帧节奏流畅度；会额外占用第二套输入/输出帧缓冲显存，分配失败会自动回退同步模式。下次串流生效。</string>
     <string name="title_framegen_enabled">插帧增强</string>
     <string name="summary_framegen_enabled">在手机端生成额外帧，让串流更顺滑。Frayxel 支持 2×～6× 且无需导入 Lossless.dll；请选择与屏幕刷新率匹配的倍率。</string>
     <string name="summary_framegen_enabled_locked">请先解锁开发者功能，再启用插帧增强。</string>

@@ -63,6 +63,21 @@ constexpr int32_t kFrayxelModePerformance = 2;
 constexpr int32_t kUpscalerFsr1 = 0;
 constexpr int32_t kUpscalerSgsr = 1;
 
+// Frayxel 异步双槽：采集线程只提交 GPU 录制任务，独立消费线程等待 fence、retire 并上采样/上屏。
+// 开关关闭时使用原有同步单槽路径；开启时输出帧副本固定为 2 套，不随运行时间增长。
+constexpr int kFrayxelAsyncSlots = 2;
+
+struct FrayxelAsyncJob {
+    uint32_t slot{0};
+    uint32_t validMask{0};
+    uint32_t multiplier{2};
+    uint64_t sourceFrame{0};
+    bool staged{false};
+    bool submittedOk{false};
+    bool bypassFramegen{false};
+    bool logThisFrame{false};
+};
+
 constexpr int32_t kDataspaceSrgbFull = static_cast<int32_t>(ADATASPACE_SRGB);
 constexpr int32_t kDataspaceBt2020HlgFull = static_cast<int32_t>(ADATASPACE_BT2020_HLG);
 constexpr int32_t kDataspaceBt2020HlgLimited = static_cast<int32_t>(ADATASPACE_BT2020_ITU_HLG);
@@ -143,10 +158,16 @@ struct VulkanContext {
     }
 };
 
+// 异步双槽模式下采集线程与 Frayxel 消费线程都会向同一个 VkQueue 提交命令并访问 presenter，
+// 分属两个线程的提交与入队必须各自串行化。
+std::mutex g_queueSubmitMutex;
+std::mutex g_enqueueMutex;
+
 struct ContextResources {
     AhbPtr input0;
     AhbPtr input1;
     AhbPtr realOutput;
+    AhbPtr realOutput1;
     AhbPtr interpOutput;
     std::vector<AhbPtr> outputs;
     int32_t contextId{-1};
@@ -180,6 +201,9 @@ struct ContextResources {
     VkImage realOutputImage{VK_NULL_HANDLE};
     VkDeviceMemory realOutputMemory{VK_NULL_HANDLE};
     VkImageView realOutputView{VK_NULL_HANDLE};
+    VkImage realOutput1Image{VK_NULL_HANDLE};
+    VkDeviceMemory realOutput1Memory{VK_NULL_HANDLE};
+    VkImageView realOutput1View{VK_NULL_HANDLE};
     VkImage interpOutputImage{VK_NULL_HANDLE};
     VkDeviceMemory interpOutputMemory{VK_NULL_HANDLE};
     VkImageView interpOutputView{VK_NULL_HANDLE};
@@ -212,7 +236,7 @@ struct ContextResources {
     // binding 1 (storage image dst) 在 pipeline 创建时一次性 pre-write 到 input0/input1View；
     // binding 0 (combined sampler src) 每次 dispatch 用本帧 decoder image view 覆盖。
     VkDescriptorPool dsPool{VK_NULL_HANDLE};
-    VkDescriptorSet dsSets[3]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet dsSets[4]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkSampler rgbaSampler{VK_NULL_HANDLE};
     VkDescriptorSetLayout upscaleDsLayout{VK_NULL_HANDLE};
     VkPipelineLayout upscalePipelineLayout{VK_NULL_HANDLE};
@@ -256,12 +280,43 @@ struct ContextResources {
     uint64_t fxFrameId{0};
     bool fxNeedReset{true};
     bool fxInputInitialized{false};
-    bool fxDisabled{false};
+    std::atomic<bool> fxDisabled{false};
     // peanuts-native 风格的自适应生成计数：支持非整数倍目标帧率（如 60→144）。
     double fxOutputCredit{0.0};
     double fxSmoothedIntervalMs{0.0};
 
+    // Frayxel 可选异步双槽（关闭时全部保持空/不分配，不占额外显存）。
+    bool fxAsyncEnabled{false};
+    VkImage fxAsyncOutImages[FX_MAX_OUTPUTS]{};
+    VkDeviceMemory fxAsyncOutMemories[FX_MAX_OUTPUTS]{};
+    VkImageView fxAsyncOutViews[FX_MAX_OUTPUTS]{};
+    VkCommandBuffer fxAsyncCmds[kFrayxelAsyncSlots]{};
+    bool fxAsyncInputInitialized[kFrayxelAsyncSlots]{false, false};
+    uint32_t fxAsyncNextSlot{0};
+    std::mutex fxApiMutex;
+    std::thread fxAsyncThread;
+    std::mutex fxJobMutex;
+    std::condition_variable fxJobCv;
+    std::deque<FrayxelAsyncJob> fxJobs;
+    bool fxAsyncStop{false};
+    std::mutex fxSlotMutex;
+    std::condition_variable fxSlotCv;
+    bool fxSlotInUse[kFrayxelAsyncSlots]{false, false};
+
     ~ContextResources() {
+        if (fxAsyncThread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(fxJobMutex);
+                fxAsyncStop = true;
+            }
+            fxJobCv.notify_all();
+            fxAsyncThread.join();
+        }
+        if (ownerDevice != VK_NULL_HANDLE) {
+            // 若消费线程曾因 fence 超时提前退出，销毁流/图像前需保证 GPU 已空闲。
+            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+            vkDeviceWaitIdle(ownerDevice);
+        }
         if (fxStream != nullptr && fxApi.destroy != nullptr) {
             if (ownerDevice != VK_NULL_HANDLE && ownerInstance != VK_NULL_HANDLE &&
                 ownerGipa != nullptr) {
@@ -292,6 +347,18 @@ struct ContextResources {
                 vkFreeMemory(ownerDevice, fxOutMemories[i], nullptr);
                 fxOutMemories[i] = VK_NULL_HANDLE;
             }
+            if (fxAsyncOutViews[i] != VK_NULL_HANDLE) {
+                vkDestroyImageView(ownerDevice, fxAsyncOutViews[i], nullptr);
+                fxAsyncOutViews[i] = VK_NULL_HANDLE;
+            }
+            if (fxAsyncOutImages[i] != VK_NULL_HANDLE) {
+                vkDestroyImage(ownerDevice, fxAsyncOutImages[i], nullptr);
+                fxAsyncOutImages[i] = VK_NULL_HANDLE;
+            }
+            if (fxAsyncOutMemories[i] != VK_NULL_HANDLE) {
+                vkFreeMemory(ownerDevice, fxAsyncOutMemories[i], nullptr);
+                fxAsyncOutMemories[i] = VK_NULL_HANDLE;
+            }
         }
         for (auto& import : decoderImports) {
             if (import.view != VK_NULL_HANDLE) {
@@ -316,6 +383,12 @@ struct ContextResources {
         }
         if (upscaleCmd != VK_NULL_HANDLE && ownerCmdPool != VK_NULL_HANDLE) {
             vkFreeCommandBuffers(ownerDevice, ownerCmdPool, 1, &upscaleCmd);
+        }
+        for (auto& cmd : fxAsyncCmds) {
+            if (cmd != VK_NULL_HANDLE && ownerCmdPool != VK_NULL_HANDLE) {
+                vkFreeCommandBuffers(ownerDevice, ownerCmdPool, 1, &cmd);
+                cmd = VK_NULL_HANDLE;
+            }
         }
         if (dsPool != VK_NULL_HANDLE) {
             // descriptor sets 自动随 pool 销毁。
@@ -384,6 +457,9 @@ struct ContextResources {
         if (realOutputView != VK_NULL_HANDLE) {
             vkDestroyImageView(ownerDevice, realOutputView, nullptr);
         }
+        if (realOutput1View != VK_NULL_HANDLE) {
+            vkDestroyImageView(ownerDevice, realOutput1View, nullptr);
+        }
         if (interpOutputView != VK_NULL_HANDLE) {
             vkDestroyImageView(ownerDevice, interpOutputView, nullptr);
         }
@@ -401,6 +477,9 @@ struct ContextResources {
         }
         if (realOutputImage != VK_NULL_HANDLE) {
             vkDestroyImage(ownerDevice, realOutputImage, nullptr);
+        }
+        if (realOutput1Image != VK_NULL_HANDLE) {
+            vkDestroyImage(ownerDevice, realOutput1Image, nullptr);
         }
         if (interpOutputImage != VK_NULL_HANDLE) {
             vkDestroyImage(ownerDevice, interpOutputImage, nullptr);
@@ -420,6 +499,9 @@ struct ContextResources {
         if (realOutputMemory != VK_NULL_HANDLE) {
             vkFreeMemory(ownerDevice, realOutputMemory, nullptr);
         }
+        if (realOutput1Memory != VK_NULL_HANDLE) {
+            vkFreeMemory(ownerDevice, realOutput1Memory, nullptr);
+        }
         if (interpOutputMemory != VK_NULL_HANDLE) {
             vkFreeMemory(ownerDevice, interpOutputMemory, nullptr);
         }
@@ -435,6 +517,7 @@ struct ContextResources {
 std::atomic<int32_t> g_framegenEngine{kEngineLsfg};
 std::atomic<int32_t> g_frayxelMultiplier{2};
 std::atomic<int32_t> g_frayxelMode{0};
+std::atomic<bool> g_frayxelAsync{false};
 std::atomic<int32_t> g_upscaler{kUpscalerFsr1};
 std::atomic<ProbeState> g_probeState{ProbeState::kUninitialized};
 std::atomic<ContextBootState> g_contextBootState{ContextBootState::kUninitialized};
@@ -1638,8 +1721,16 @@ bool bindFrayxelHostLocked() {
         g_vk->device, g_vk->instance, g_vk->instanceProcAddr, g_vk->deviceProcAddr) != 0;
 }
 
+void startFrayxelAsyncConsumerLocked(ContextResources& resources);
+void stopFrayxelAsyncConsumerLocked(ContextResources& resources);
+
 void destroyFrayxelStreamLocked(ContextResources& resources) {
     if (resources.fxStream != nullptr && resources.fxApi.destroy != nullptr) {
+        if (resources.ownerDevice != VK_NULL_HANDLE) {
+            // 消费线程可能因 fence 超时/retire 失败提前退出，销毁流内部资源前先等 GPU 空闲。
+            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+            vkDeviceWaitIdle(resources.ownerDevice);
+        }
         if (resources.ownerDevice != VK_NULL_HANDLE && resources.ownerInstance != VK_NULL_HANDLE &&
             resources.ownerGipa != nullptr) {
             frayxel_vk_host_bind(resources.ownerDevice, resources.ownerInstance,
@@ -1651,6 +1742,82 @@ void destroyFrayxelStreamLocked(ContextResources& resources) {
     }
     resources.fxStream = nullptr;
     resources.fxApiReady = false;
+}
+
+// 释放异步双槽额外准备的 input1/realOutput1（含 import 句柄）、第二套中间帧输出与录制
+// command buffer，并关闭异步标志。必须在异步消费线程未运行（未启动或已停止）时调用。
+void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
+    VkDevice device = resources.ownerDevice != VK_NULL_HANDLE
+        ? resources.ownerDevice
+        : (g_vk != nullptr ? g_vk->device : VK_NULL_HANDLE);
+    VkCommandPool cmdPool = resources.ownerCmdPool != VK_NULL_HANDLE
+        ? resources.ownerCmdPool
+        : (g_vk != nullptr ? g_vk->cmdPool : VK_NULL_HANDLE);
+    if (resources.fxStream != nullptr && resources.dispatchCount > 0) {
+        // 运行期 Frayxel slot 仍持有由 input1/realOutput1/fxAsyncOutImages 创建的
+        // VkImageView；异步禁用后该流不再复用，先等待 GPU 空闲并销毁流（内部释放 slot
+        // view），再销毁这些宿主图像，避免 Frayxel 侧留下悬空 view/descriptor。
+        destroyFrayxelStreamLocked(resources);
+    } else if (device != VK_NULL_HANDLE) {
+        // 消费线程可能因 fence 等待超时/retire 失败提前退出，GPU 上仍可能有引用这些
+        // 资源的在途命令；销毁前先等待设备空闲，避免 use-after-free。
+        std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+        vkDeviceWaitIdle(device);
+    }
+    if (device != VK_NULL_HANDLE) {
+        if (resources.realOutput1View != VK_NULL_HANDLE) {
+            vkDestroyImageView(device, resources.realOutput1View, nullptr);
+            resources.realOutput1View = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput1Image != VK_NULL_HANDLE) {
+            vkDestroyImage(device, resources.realOutput1Image, nullptr);
+            resources.realOutput1Image = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput1Memory != VK_NULL_HANDLE) {
+            vkFreeMemory(device, resources.realOutput1Memory, nullptr);
+            resources.realOutput1Memory = VK_NULL_HANDLE;
+        }
+        if (resources.input1View != VK_NULL_HANDLE) {
+            vkDestroyImageView(device, resources.input1View, nullptr);
+            resources.input1View = VK_NULL_HANDLE;
+        }
+        if (resources.input1Image != VK_NULL_HANDLE) {
+            vkDestroyImage(device, resources.input1Image, nullptr);
+            resources.input1Image = VK_NULL_HANDLE;
+        }
+        if (resources.input1Memory != VK_NULL_HANDLE) {
+            vkFreeMemory(device, resources.input1Memory, nullptr);
+            resources.input1Memory = VK_NULL_HANDLE;
+        }
+        for (int i = 0; i < FX_MAX_OUTPUTS; ++i) {
+            if (resources.fxAsyncOutViews[i] != VK_NULL_HANDLE) {
+                vkDestroyImageView(device, resources.fxAsyncOutViews[i], nullptr);
+                resources.fxAsyncOutViews[i] = VK_NULL_HANDLE;
+            }
+            if (resources.fxAsyncOutImages[i] != VK_NULL_HANDLE) {
+                vkDestroyImage(device, resources.fxAsyncOutImages[i], nullptr);
+                resources.fxAsyncOutImages[i] = VK_NULL_HANDLE;
+            }
+            if (resources.fxAsyncOutMemories[i] != VK_NULL_HANDLE) {
+                vkFreeMemory(device, resources.fxAsyncOutMemories[i], nullptr);
+                resources.fxAsyncOutMemories[i] = VK_NULL_HANDLE;
+            }
+        }
+        if (cmdPool != VK_NULL_HANDLE) {
+            for (auto& cmd : resources.fxAsyncCmds) {
+                if (cmd != VK_NULL_HANDLE) {
+                    vkFreeCommandBuffers(device, cmdPool, 1, &cmd);
+                    cmd = VK_NULL_HANDLE;
+                }
+            }
+        }
+    }
+    // input1/realOutput1 的 import 已销毁；对应 descriptor set 不再使用，置空避免留下悬空句柄。
+    resources.dsSets[1] = VK_NULL_HANDLE;
+    resources.dsSets[3] = VK_NULL_HANDLE;
+    resources.input1.reset();
+    resources.realOutput1.reset();
+    resources.fxAsyncEnabled = false;
 }
 
 void ensureFrayxelStreamLocked(ContextResources& resources) {
@@ -1750,7 +1917,7 @@ void ensureFrayxelStreamLocked(ContextResources& resources) {
     resources.fxFrameId = 0;
     resources.fxNeedReset = true;
     resources.fxInputInitialized = false;
-    resources.fxDisabled = false;
+    resources.fxDisabled.store(false, std::memory_order_release);
     resources.fxOutputCredit = 0.0;
     resources.fxSmoothedIntervalMs = 0.0;
 
@@ -1773,11 +1940,59 @@ void ensureFrayxelStreamLocked(ContextResources& resources) {
         }
     }
 
-    LOGI("Frayxel stream ready mode=%d requestedMode=%d mult=%d requestedMult=%d format=%d size=%ux%u caps=%#x",
+    // 可选异步双槽：第二套中间帧输出与两条录制 command buffer 在 bootstrap 内一次性固定分配，
+    // 运行期不再增长。若显存不足则释放半成品并回退同步单槽，避免开启异步导致整条管线启动失败。
+    if (resources.fxAsyncEnabled) {
+        bool asyncOk = true;
+        std::string asyncErr;
+        try {
+            for (int i = 0; i < resources.fxMultiplier - 1; ++i) {
+                const auto out = createDeviceColorImage(
+                    g_vk->device, g_vk->memProps, resources.width, resources.height, resources.vkFormat);
+                resources.fxAsyncOutImages[i] = out.image;
+                resources.fxAsyncOutMemories[i] = out.memory;
+                resources.fxAsyncOutViews[i] = out.view;
+            }
+        } catch (const std::exception& e) {
+            asyncOk = false;
+            asyncErr = e.what();
+        }
+        if (asyncOk) {
+            for (int s = 0; s < kFrayxelAsyncSlots; ++s) {
+                VkCommandBufferAllocateInfo cmdAi{
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    .pNext = nullptr,
+                    .commandPool = g_vk->cmdPool,
+                    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                    .commandBufferCount = 1,
+                };
+                if (vkAllocateCommandBuffers(g_vk->device, &cmdAi, &resources.fxAsyncCmds[s]) != VK_SUCCESS) {
+                    asyncOk = false;
+                    asyncErr = "vkAllocateCommandBuffers failed";
+                    break;
+                }
+            }
+        }
+        if (!asyncOk) {
+            releaseFrayxelAsyncExtrasLocked(resources);
+            LOGW("Frayxel async disabled: %s; falling back to synchronous single-slot",
+                 asyncErr.c_str());
+        } else {
+            for (int s = 0; s < kFrayxelAsyncSlots; ++s) {
+                resources.fxAsyncInputInitialized[s] = false;
+                resources.fxSlotInUse[s] = false;
+            }
+            resources.fxAsyncNextSlot = 0;
+        }
+    }
+
+    LOGI("Frayxel stream ready mode=%d requestedMode=%d mult=%d requestedMult=%d async=%d "
+         "format=%d size=%ux%u caps=%#x",
          resources.fxMode,
          g_frayxelMode.load(std::memory_order_acquire),
          resources.fxMultiplier,
          std::clamp(g_frayxelMultiplier.load(std::memory_order_acquire), 2, 6),
+         static_cast<int>(resources.fxAsyncEnabled),
          static_cast<int>(resources.fxFormat),
          resources.width, resources.height,
          resources.fxCapFlags);
@@ -1872,6 +2087,8 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
         const int32_t engine = g_framegenEngine.load(std::memory_order_acquire) == kEngineFrayxel
             ? kEngineFrayxel
             : kEngineLsfg;
+        const bool asyncRequested =
+            engine == kEngineFrayxel && g_frayxelAsync.load(std::memory_order_acquire);
         // 超分算法在流启动前已确定：只创建所选算法需要的中间图、shader module 与管线。
         const bool useSgsrUpscale =
             g_upscaler.load(std::memory_order_acquire) == kUpscalerSgsr;
@@ -1889,6 +2106,7 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
         // 所以后续 submit 仍保持关闭；这一步只验证 device/shader/context 三件事能否真正建立。
         auto resources = std::make_unique<ContextResources>();
         resources->engine = engine;
+        resources->fxAsyncEnabled = asyncRequested;
         resources->width = ctxWidth;
         resources->height = ctxHeight;
         resources->presentWidth = streamWidth;
@@ -1947,9 +2165,23 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
         }
         const auto allocateStart = std::chrono::steady_clock::now();
         resources->input0 = allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat);
-        // Frayxel 只读 input0；LSFG 才需要 input0/input1 乒乓。省掉 Frayxel 不用的一张整帧显存。
+        // Frayxel 同步路径只读 input0；LSFG 与 Frayxel 异步双槽才需要 input1（整帧乒乓）。
         if (engine != kEngineFrayxel) {
             resources->input1 = allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat);
+        } else if (resources->fxAsyncEnabled) {
+            // 异步双槽额外需要 input1 与第二张 present 尺寸输出 AHB；
+            // 任意一张分配失败都回退同步单槽，保证不会因为开启异步而启动失败。
+            try {
+                resources->input1 = allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat);
+                resources->realOutput1 = allocateOwnedColorAhb(
+                    resources->presentWidth, resources->presentHeight, resources->presentAhbFormat);
+            } catch (const std::exception& e) {
+                LOGW("Frayxel async disabled: extra AHB allocation failed (%s); fallback to sync",
+                     e.what());
+                resources->input1.reset();
+                resources->realOutput1.reset();
+                resources->fxAsyncEnabled = false;
+            }
         }
         resources->realOutput = allocateOwnedColorAhb(
             resources->presentWidth, resources->presentHeight, resources->presentAhbFormat);
@@ -2048,6 +2280,29 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
             resources->realOutputImage = real.image;
             resources->realOutputMemory = real.memory;
             resources->realOutputView = real.view;
+            if (engine == kEngineFrayxel && resources->fxAsyncEnabled) {
+                // 异步双槽所需的额外 AHB import；失败时清理半成品并回退同步路径。
+                try {
+                    auto in1 = importOwnedColorAhb(g_vk->device, g_vk->memProps,
+                                                   resources->input1.get(), ctxWidth, ctxHeight,
+                                                   resources->vkFormat);
+                    resources->input1Image = in1.image;
+                    resources->input1Memory = in1.memory;
+                    resources->input1View = in1.view;
+                    auto real1 = importOwnedColorAhb(g_vk->device, g_vk->memProps,
+                                                     resources->realOutput1.get(),
+                                                     resources->presentWidth,
+                                                     resources->presentHeight,
+                                                     resources->presentVkFormat);
+                    resources->realOutput1Image = real1.image;
+                    resources->realOutput1Memory = real1.memory;
+                    resources->realOutput1View = real1.view;
+                } catch (const std::exception& e) {
+                    LOGW("Frayxel async disabled: extra AHB import failed (%s); fallback to sync",
+                         e.what());
+                    releaseFrayxelAsyncExtrasLocked(*resources);
+                }
+            }
             auto interp = importOwnedColorAhb(g_vk->device, g_vk->memProps,
                                               resources->interpOutput.get(),
                                               resources->presentWidth,
@@ -2176,14 +2431,23 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
         }
 
         g_context = std::move(resources);
+        if (g_context->fxAsyncEnabled && g_context->fxStream != nullptr) {
+            try {
+                startFrayxelAsyncConsumerLocked(*g_context);
+            } catch (const std::exception& e) {
+                LOGW("Frayxel async consumer start failed (%s); fallback to sync", e.what());
+                releaseFrayxelAsyncExtrasLocked(*g_context);
+            }
+        }
 
         // 之前这里调一次 LSFG presentContext 做 smoke，但会让 LSFG 内部 frameIdx 起点变成 1，
         // 与本侧 pingPongIndex 起点 0 错位（slot mismatch，3.3b 的插帧会读到错误 slot）。
         // 删掉 smoke：3.3b 的真实 dispatch+presentContext 已经覆盖了 LSFG 调用路径。
 
-        LOGI("stage3.2 bootstrap ok: engine=%d lsfgContext=%d lsfgOutputs=%zu fxStream=%p fxMult=%d",
+        LOGI("stage3.2 bootstrap ok: engine=%d lsfgContext=%d lsfgOutputs=%zu fxStream=%p fxMult=%d fxAsync=%d",
              g_context->engine, g_context->contextId, g_context->outputs.size(),
-             static_cast<void*>(g_context->fxStream), g_context->fxMultiplier);
+             static_cast<void*>(g_context->fxStream), g_context->fxMultiplier,
+             static_cast<int>(g_context->fxAsyncEnabled));
 
         g_contextBootState.store(ContextBootState::kReady, std::memory_order_release);
         return true;
@@ -2268,6 +2532,9 @@ StatsSnapshot getStatsSnapshot() {
 
 void reset() {
     std::lock_guard<std::mutex> lock(g_contextMutex);
+    if (g_context != nullptr && g_context->fxAsyncEnabled) {
+        stopFrayxelAsyncConsumerLocked(*g_context);
+    }
     stopPresenterThread();
     resetStats();
     bool shouldFinalizeLsfg = true;
@@ -2304,7 +2571,10 @@ void reset() {
     }
 }
 
-void setEngineConfig(int32_t engine, int32_t frayxelMultiplier, int32_t frayxelMode) {
+void setEngineConfig(int32_t engine,
+                     int32_t frayxelMultiplier,
+                     int32_t frayxelMode,
+                     bool frayxelAsync) {
     const int32_t clampedEngine = engine == kEngineFrayxel ? kEngineFrayxel : kEngineLsfg;
     const int32_t clampedMultiplier = std::clamp(frayxelMultiplier, 2, 6);
     const int32_t clampedMode = std::clamp(
@@ -2315,11 +2585,13 @@ void setEngineConfig(int32_t engine, int32_t frayxelMultiplier, int32_t frayxelM
     const int32_t prevMultiplier =
         g_frayxelMultiplier.exchange(clampedMultiplier, std::memory_order_acq_rel);
     const int32_t prevMode = g_frayxelMode.exchange(clampedMode, std::memory_order_acq_rel);
+    const bool prevAsync = g_frayxelAsync.exchange(frayxelAsync, std::memory_order_acq_rel);
     if (prevEngine != clampedEngine || prevMultiplier != clampedMultiplier ||
-        prevMode != clampedMode) {
-        LOGI("setEngineConfig: engine=%d mult=%d mode=%d (prev engine=%d mult=%d mode=%d)",
-             clampedEngine, clampedMultiplier, clampedMode,
-             prevEngine, prevMultiplier, prevMode);
+        prevMode != clampedMode || prevAsync != frayxelAsync) {
+        LOGI("setEngineConfig: engine=%d mult=%d mode=%d async=%d "
+             "(prev engine=%d mult=%d mode=%d async=%d)",
+             clampedEngine, clampedMultiplier, clampedMode, static_cast<int>(frayxelAsync),
+             prevEngine, prevMultiplier, prevMode, static_cast<int>(prevAsync));
     }
 }
 
@@ -2360,6 +2632,9 @@ void setOutputFrameRate(int32_t fps) {
     if (prev != clampedFps) {
         LOGI("stage3.3d: output target fps %d -> %d; adaptive state reset",
              prev, clampedFps);
+        // 消费线程会在 enqueue 中并发更新同一组 window hint 状态；
+        // 与 enqueue 共用 g_enqueueMutex，避免非原子全局变量的数据竞争。
+        std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
         g_outputWindowHintedFps = 0;
         applyOutputWindowHintsLocked(false);
     }
@@ -2401,6 +2676,11 @@ void setOutputWindow(ANativeWindow* nativeWindow) {
     if (g_outputWindow == nativeWindow) {
         return;
     }
+    const bool restartAsyncConsumer =
+        g_context != nullptr && g_context->fxAsyncEnabled;
+    if (restartAsyncConsumer) {
+        stopFrayxelAsyncConsumerLocked(*g_context);
+    }
     stopPresenterThread();
     if (g_outputWindow != nullptr) {
         ANativeWindow_release(g_outputWindow);
@@ -2415,6 +2695,14 @@ void setOutputWindow(ANativeWindow* nativeWindow) {
     g_presentCount.store(0, std::memory_order_relaxed);
     LOGI("stage3.3c: setOutputWindow window=%p", nativeWindow);
     applyOutputWindowHintsLocked(false);
+    if (restartAsyncConsumer) {
+        try {
+            startFrayxelAsyncConsumerLocked(*g_context);
+        } catch (const std::exception& e) {
+            LOGW("Frayxel async consumer restart failed (%s); fallback to sync", e.what());
+            releaseFrayxelAsyncExtrasLocked(*g_context);
+        }
+    }
 }
 
 // 阶段 3.3a-iii.b.1：用首帧的 externalFormat 创建延后到运行时的 YCbCr conversion +
@@ -2601,11 +2889,13 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
          static_cast<int>(g_context->presentPipeline != VK_NULL_HANDLE),
          static_cast<int>(g_context->presentVkFormat));
 
-    // 6. descriptor pool + ping-pong 集合，并预绑 binding 1 = input{0,1}View / realOutputView（GENERAL）。
-    // Frayxel 只用 input0 与 realOutput，跳过 input1 对应的集合，避免无意义地持有 input1 图像。
+    // 6. descriptor pool + ping-pong 集合，并预绑 binding 1 = input{0,1}View / realOutput{,1}View（GENERAL）。
+    // LSFG：3 个 set（input0/input1/realOutput）；Frayxel 同步：2 个 set（input0/realOutput）；
+    // Frayxel 异步双槽：4 个 set（input0/input1/realOutput0/realOutput1）。
     // binding 0 (combined sampler with immutable ycbcr sampler) 每帧 dispatch 时再覆盖。
-    const bool needInput1 = g_context->engine != kEngineFrayxel && g_context->input1View != VK_NULL_HANDLE;
-    const uint32_t dsCount = needInput1 ? 3U : 2U;
+    const bool needInput1 = g_context->input1View != VK_NULL_HANDLE;
+    const bool asyncFx = g_context->fxAsyncEnabled && g_context->realOutput1View != VK_NULL_HANDLE;
+    const uint32_t dsCount = needInput1 ? (asyncFx ? 4U : 3U) : 2U;
     VkDescriptorPoolSize poolSizes[2]{
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, dsCount },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dsCount },
@@ -2623,12 +2913,13 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         return false;
     }
 
-    VkDescriptorSetLayout setLayouts[3] = {
+    VkDescriptorSetLayout setLayouts[4] = {
+        g_context->dsLayout,
         g_context->dsLayout,
         g_context->dsLayout,
         g_context->dsLayout,
     };
-    VkDescriptorSet allocatedSets[3]{};
+    VkDescriptorSet allocatedSets[4]{};
     VkDescriptorSetAllocateInfo dsAi{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .pNext = nullptr,
@@ -2640,24 +2931,28 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         LOGE("stage3.3a-iii.b.1: vkAllocateDescriptorSets failed");
         return false;
     }
-    g_context->dsSets[0] = allocatedSets[0];
     if (needInput1) {
+        g_context->dsSets[0] = allocatedSets[0];
         g_context->dsSets[1] = allocatedSets[1];
         g_context->dsSets[2] = allocatedSets[2];
+        g_context->dsSets[3] = asyncFx ? allocatedSets[3] : VK_NULL_HANDLE;
     } else {
+        g_context->dsSets[0] = allocatedSets[0];
         g_context->dsSets[1] = VK_NULL_HANDLE;
         g_context->dsSets[2] = allocatedSets[1];
+        g_context->dsSets[3] = VK_NULL_HANDLE;
     }
 
-    VkDescriptorImageInfo dstInfos[3]{
+    VkDescriptorImageInfo dstInfos[4]{
         { VK_NULL_HANDLE, g_context->input0View, VK_IMAGE_LAYOUT_GENERAL },
-        { VK_NULL_HANDLE, needInput1 ? g_context->input1View : VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, g_context->input1View, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, g_context->realOutputView, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, g_context->realOutput1View, VK_IMAGE_LAYOUT_GENERAL },
     };
-    VkWriteDescriptorSet preWrites[3]{};
+    VkWriteDescriptorSet preWrites[4]{};
     uint32_t preWriteCount = 0;
-    for (int i = 0; i < 3; ++i) {
-        if (g_context->dsSets[i] == VK_NULL_HANDLE) continue;
+    for (int i = 0; i < 4; ++i) {
+        if (g_context->dsSets[i] == VK_NULL_HANDLE || dstInfos[i].imageView == VK_NULL_HANDLE) continue;
         preWrites[preWriteCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         preWrites[preWriteCount].dstSet = g_context->dsSets[i];
         preWrites[preWriteCount].dstBinding = 1;
@@ -2890,6 +3185,7 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
     if (g_outputWindow == nullptr || srcAhb == nullptr) {
         return false;
     }
+    std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
 
     const auto totalStart = std::chrono::steady_clock::now();
     AHardwareBuffer_Desc desc{};
@@ -2946,8 +3242,8 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
     frame.displayWidth = displayW;
     frame.displayHeight = displayH;
     frame.bytesPerPixel = bytesPerPixel;
-    frame.tag = tag != nullptr ? tag : "";
     try {
+        frame.tag = tag != nullptr ? tag : "";
         frame.rgba = acquirePresentBuffer(
             static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * bytesPerPixel);
     } catch (const std::exception& e) {
@@ -2969,15 +3265,14 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
     const auto copyEnd = std::chrono::steady_clock::now();
     AHardwareBuffer_unlock(srcAhb, nullptr);
 
-    ANativeWindow_acquire(g_outputWindow);
-    frame.window = g_outputWindow;
-    frame.sourceFrame = sourceFrame;
-    frame.sourceOrder = sourceOrder;
-    ensurePresenterThreadLocked();
-
     uint64_t enqueued = 0;
     size_t queueDepth = 0;
-    {
+    try {
+        ANativeWindow_acquire(g_outputWindow);
+        frame.window = g_outputWindow;
+        frame.sourceFrame = sourceFrame;
+        frame.sourceOrder = sourceOrder;
+        ensurePresenterThreadLocked();
         std::lock_guard<std::mutex> lock(g_presentMutex);
         const size_t maxPresentQueue = static_cast<size_t>(
             std::clamp(g_presentQueueMax.load(std::memory_order_acquire), 1, 12));
@@ -2998,6 +3293,10 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
         enqueued = g_presentEnqueued;
         queueDepth = g_presentQueue.size();
         g_statsQueueDepth.store(static_cast<int32_t>(queueDepth), std::memory_order_release);
+    } catch (const std::exception& e) {
+        releasePresentFrame(frame);
+        LOGE("stage3.3c: presenter enqueue failed tag=%s err=%s", tag, e.what());
+        return false;
     }
     g_presentCv.notify_one();
 
@@ -3309,7 +3608,11 @@ bool upscaleImageFromLocked(VkImage srcImage,
         .signalSemaphoreCount = 0,
         .pSignalSemaphores = nullptr,
     };
-    VkResult sres = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+    VkResult sres = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+        sres = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+    }
     if (sres != VK_SUCCESS) {
         LOGE("stage3.3u: vkQueueSubmit failed res=%d", sres);
         return false;
@@ -3324,7 +3627,10 @@ bool upscaleImageFromLocked(VkImage srcImage,
     }
     if (wres != VK_SUCCESS) {
         LOGE("stage3.3u: vkWaitForFences res=%d", wres);
-        vkQueueWaitIdle(g_vk->queue);
+        {
+            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+            vkQueueWaitIdle(g_vk->queue);
+        }
         return false;
     }
     if (logThisFrame || waitMs >= 4) {
@@ -3347,6 +3653,186 @@ bool upscaleInterpLocked(bool logThisFrame, int64_t* outWaitMs) {
         true,
         logThisFrame,
         outWaitMs);
+}
+
+// Frayxel 异步双槽消费线程：等待已提交 job 的 fence、retire 对应 slot，
+// 然后按 validMask 上采样中间帧并连同真实帧一起入队 presenter。
+// 采集线程只负责录制+提交，不再阻塞在 vkWaitForFences/上采样上。
+void frayxelAsyncConsumerLoop(ContextResources* ctx) {
+    if (ctx == nullptr) {
+        return;
+    }
+    if (ctx->ownerDevice != VK_NULL_HANDLE && ctx->ownerInstance != VK_NULL_HANDLE &&
+        ctx->ownerGipa != nullptr) {
+        frayxel_vk_host_bind(ctx->ownerDevice, ctx->ownerInstance, ctx->ownerGipa, ctx->ownerGdpa);
+    }
+    uint64_t jobsProcessed = 0;
+    for (;;) {
+        FrayxelAsyncJob job;
+        {
+            std::unique_lock<std::mutex> lock(ctx->fxJobMutex);
+            ctx->fxJobCv.wait(lock, [&] {
+                return ctx->fxAsyncStop || !ctx->fxJobs.empty();
+            });
+            if (ctx->fxJobs.empty()) {
+                if (ctx->fxAsyncStop) {
+                    break;
+                }
+                continue;
+            }
+            job = ctx->fxJobs.front();
+            ctx->fxJobs.pop_front();
+        }
+        const uint32_t slot = job.slot % static_cast<uint32_t>(kFrayxelAsyncSlots);
+        auto releaseSlotOnFailure = [ctx, slot]() {
+            {
+                std::lock_guard<std::mutex> lock(ctx->fxSlotMutex);
+                ctx->fxSlotInUse[slot] = false;
+            }
+            ctx->fxSlotCv.notify_one();
+        };
+        try {
+        const auto jobStart = std::chrono::steady_clock::now();
+        const VkFence fence = ctx->fxFences[slot];
+        bool fenceOk = fence != VK_NULL_HANDLE;
+        if (fenceOk) {
+            const VkResult waitRc =
+                vkWaitForFences(ctx->ownerDevice, 1, &fence, VK_TRUE, 1'000'000'000ULL);
+            if (waitRc != VK_SUCCESS) {
+                LOGE("Frayxel async consumer: vkWaitForFences slot=%u failed res=%d", slot, waitRc);
+                ctx->fxDisabled.store(true, std::memory_order_release);
+                fenceOk = false;
+            }
+        }
+        if (fenceOk && job.staged && job.submittedOk && ctx->fxStream != nullptr) {
+            int32_t retireRc = FXRT_OK;
+            {
+                std::lock_guard<std::mutex> apiLock(ctx->fxApiMutex);
+                retireRc = ctx->fxApi.retire(ctx->fxStream, slot);
+            }
+            if (retireRc != FXRT_OK) {
+                static int s_retireErrors = 0;
+                if (s_retireErrors++ < 8) {
+                    LOGE("Frayxel async consumer: retire slot=%u failed rc=%d err=%s",
+                         slot, retireRc,
+                         ctx->fxApi.lastError != nullptr ? ctx->fxApi.lastError() : "");
+                }
+                // slot 未成功回收时不再复用，直接切换到真实帧兜底避免状态错乱。
+                ctx->fxDisabled.store(true, std::memory_order_release);
+            }
+        }
+        bool stopping = false;
+        {
+            std::lock_guard<std::mutex> lock(ctx->fxJobMutex);
+            stopping = ctx->fxAsyncStop;
+        }
+        const bool disabledNow = ctx->fxDisabled.load(std::memory_order_acquire);
+        int enqueuedInterp = 0;
+        if (fenceOk && !stopping && !disabledNow && job.validMask != 0U) {
+            const uint32_t multiplier = std::max(2U, job.multiplier);
+            const uint32_t generationCapacity = static_cast<uint32_t>(
+                std::clamp(ctx->fxMultiplier - 1, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
+            for (uint32_t i = 0; i < multiplier - 1U && i < generationCapacity; ++i) {
+                if ((job.validMask & (1U << i)) == 0U) {
+                    continue;
+                }
+                const VkImage outImage =
+                    slot == 0 ? ctx->fxOutImages[i] : ctx->fxAsyncOutImages[i];
+                const VkImageView outView =
+                    slot == 0 ? ctx->fxOutViews[i] : ctx->fxAsyncOutViews[i];
+                int64_t upscaleWaitMs = -1;
+                if (!upscaleImageFromLocked(
+                        outImage, outView, false, job.logThisFrame, &upscaleWaitMs)) {
+                    continue;
+                }
+                if (enqueueAhbToPresenterLocked(
+                        ctx->interpOutput.get(), "interp-up",
+                        job.sourceFrame, i + 1U)) {
+                    enqueuedInterp += 1;
+                }
+            }
+        }
+        if (fenceOk && !stopping) {
+            AHardwareBuffer* realAhb =
+                slot == 0 ? ctx->realOutput.get() : ctx->realOutput1.get();
+            if (realAhb != nullptr) {
+                const bool disabledReal = ctx->fxDisabled.load(std::memory_order_acquire);
+                const char* tag = job.bypassFramegen
+                    ? "real-bypass"
+                    : (disabledReal ? "real-fallback" : (enqueuedInterp > 0 ? "real-pair" : "real"));
+                enqueueAhbToPresenterLocked(
+                    realAhb, tag, job.sourceFrame,
+                    enqueuedInterp > 0 ? job.multiplier : 0U);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(ctx->fxSlotMutex);
+            ctx->fxSlotInUse[slot] = false;
+        }
+        ctx->fxSlotCv.notify_one();
+        jobsProcessed += 1;
+        const int64_t totalMs = elapsedMs(jobStart, std::chrono::steady_clock::now());
+        if (job.logThisFrame || totalMs >= kSlowFrameMs) {
+            LOGI("Frayxel async consumer job#%llu slot=%u total=%lldms mask=%#x mult=%u "
+                 "interp=%d bypass=%d disabled=%d stopping=%d",
+                 static_cast<unsigned long long>(jobsProcessed), slot,
+                 static_cast<long long>(totalMs), job.validMask, job.multiplier,
+                 enqueuedInterp, static_cast<int>(job.bypassFramegen),
+                 static_cast<int>(ctx->fxDisabled.load(std::memory_order_acquire)),
+                 static_cast<int>(stopping));
+        }
+        } catch (const std::exception& e) {
+            LOGE("Frayxel async consumer job failed slot=%u: %s", slot, e.what());
+            ctx->fxDisabled.store(true, std::memory_order_release);
+            releaseSlotOnFailure();
+        }
+    }
+    LOGI("Frayxel async consumer exited jobs=%llu",
+         static_cast<unsigned long long>(jobsProcessed));
+}
+
+void startFrayxelAsyncConsumerLocked(ContextResources& resources) {
+    if (resources.fxAsyncThread.joinable()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(resources.fxJobMutex);
+        resources.fxJobs.clear();
+        resources.fxAsyncStop = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(resources.fxSlotMutex);
+        for (int slot = 0; slot < kFrayxelAsyncSlots; ++slot) {
+            resources.fxSlotInUse[slot] = false;
+        }
+    }
+    resources.fxAsyncThread = std::thread(frayxelAsyncConsumerLoop, &resources);
+    LOGI("Frayxel async consumer started slots=%d", kFrayxelAsyncSlots);
+}
+
+void stopFrayxelAsyncConsumerLocked(ContextResources& resources) {
+    if (!resources.fxAsyncThread.joinable()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(resources.fxJobMutex);
+        resources.fxAsyncStop = true;
+    }
+    resources.fxJobCv.notify_all();
+    resources.fxAsyncThread.join();
+    {
+        std::lock_guard<std::mutex> lock(resources.fxJobMutex);
+        resources.fxJobs.clear();
+        resources.fxAsyncStop = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(resources.fxSlotMutex);
+        for (int slot = 0; slot < kFrayxelAsyncSlots; ++slot) {
+            resources.fxSlotInUse[slot] = false;
+        }
+    }
+    resources.fxSlotCv.notify_all();
+    LOGI("Frayxel async consumer stopped");
 }
 
 // Adaptive pacing policy. Keep this native-side because decoder timestamps and LSFG cost
@@ -3691,6 +4177,13 @@ bool dispatchRealOnlyLocked(DecoderAhbImport& decoderImport, const char* tag) {
         return false;
     }
     ContextResources& ctx = *g_context;
+    if (ctx.fxAsyncEnabled) {
+        // 异步模式下消费线程可能仍在等待/读取 slot0 的 realOutput AHB，或在途命令仍引用
+        // slot0 的 dsSets[2]；回退同步真实帧路径前先停止并排空消费线程并释放异步额外资源。
+        stopFrayxelAsyncConsumerLocked(ctx);
+        releaseFrayxelAsyncExtrasLocked(ctx);
+        LOGW("Frayxel async disabled: drained consumer before real-only fallback");
+    }
     if (ctx.pipeline == VK_NULL_HANDLE || ctx.dsSets[2] == VK_NULL_HANDLE ||
         ctx.realOutputImage == VK_NULL_HANDLE) {
         return false;
@@ -3802,19 +4295,384 @@ bool dispatchRealOnlyLocked(DecoderAhbImport& decoderImport, const char* tag) {
         .signalSemaphoreCount = 0,
         .pSignalSemaphores = nullptr,
     };
-    if (vkQueueSubmit(g_vk->queue, 1, &si, fence) != VK_SUCCESS) {
+    VkResult fallbackSubmitRc = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+        fallbackSubmitRc = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+    }
+    if (fallbackSubmitRc != VK_SUCCESS) {
         LOGE("Frayxel fallback: vkQueueSubmit failed");
         return false;
     }
     if (vkWaitForFences(device, 1, &fence, VK_TRUE, 1'000'000'000ULL) != VK_SUCCESS) {
         LOGE("Frayxel fallback: vkWaitForFences failed");
-        vkQueueWaitIdle(g_vk->queue);
+        {
+            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+            vkQueueWaitIdle(g_vk->queue);
+        }
         return false;
     }
     decoderImport.layoutInitialized = true;
     ctx.dispatchCount += 1;
     enqueueAhbToPresenterLocked(
         ctx.realOutput.get(), tag != nullptr ? tag : "real-fallback", ctx.dispatchCount, 0);
+    return true;
+}
+
+// Frayxel 异步双槽提交路径：每帧录制/提交到自己的 slot（input0/1、realOutput0/1 与两套
+// 中间帧输出副本），不等待 fence；等待/retire/上采样/入队交给消费线程。
+bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
+                                DecoderAhbImport& decoderImport,
+                                bool logThisFrame,
+                                bool bypassFramegen,
+                                uint32_t multiplier,
+                                uint32_t outputMask) {
+    if (g_vk == nullptr || g_vk->device == VK_NULL_HANDLE ||
+        ctx.fxAsyncCmds[0] == VK_NULL_HANDLE || ctx.fxAsyncCmds[1] == VK_NULL_HANDLE ||
+        ctx.dsSets[0] == VK_NULL_HANDLE || ctx.dsSets[1] == VK_NULL_HANDLE ||
+        ctx.dsSets[2] == VK_NULL_HANDLE || ctx.dsSets[3] == VK_NULL_HANDLE ||
+        ctx.fxFences[0] == VK_NULL_HANDLE || ctx.fxFences[1] == VK_NULL_HANDLE ||
+        ctx.input0Image == VK_NULL_HANDLE || ctx.input1Image == VK_NULL_HANDLE ||
+        ctx.realOutputImage == VK_NULL_HANDLE || ctx.realOutput1Image == VK_NULL_HANDLE) {
+        return false;
+    }
+    VkDevice device = g_vk->device;
+    const auto frameStart = std::chrono::steady_clock::now();
+
+    const uint32_t jobSlot = ctx.fxAsyncNextSlot % static_cast<uint32_t>(kFrayxelAsyncSlots);
+    {
+        std::unique_lock<std::mutex> slotLock(ctx.fxSlotMutex);
+        if (!ctx.fxSlotCv.wait_for(slotLock, std::chrono::milliseconds(1000), [&] {
+                return !ctx.fxSlotInUse[jobSlot];
+            })) {
+            LOGW("Frayxel async: slot %u still busy after 1000ms; dropping this frame", jobSlot);
+            return false;
+        }
+        ctx.fxSlotInUse[jobSlot] = true;
+    }
+    auto releaseJobSlot = [&ctx, jobSlot]() {
+        {
+            std::lock_guard<std::mutex> slotLock(ctx.fxSlotMutex);
+            ctx.fxSlotInUse[jobSlot] = false;
+        }
+        ctx.fxSlotCv.notify_one();
+    };
+
+    const VkImage inputImage = jobSlot == 0 ? ctx.input0Image : ctx.input1Image;
+    const VkImage decoderImage = decoderImport.image;
+    const VkImageView decoderView = decoderImport.view;
+    const VkImage realOutputImage =
+        jobSlot == 0 ? ctx.realOutputImage : ctx.realOutput1Image;
+    const VkDescriptorSet inputDs = ctx.dsSets[jobSlot == 0 ? 0 : 1];
+    const VkDescriptorSet realDs = ctx.dsSets[jobSlot == 0 ? 2 : 3];
+
+    VkDescriptorImageInfo srcInfo{
+        .sampler = VK_NULL_HANDLE,
+        .imageView = decoderView,
+        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    VkWriteDescriptorSet writes[2]{};
+    writes[0] = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .pNext = nullptr,
+        .dstSet = inputDs,
+        .dstBinding = 0,
+        .dstArrayElement = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &srcInfo,
+        .pBufferInfo = nullptr,
+        .pTexelBufferView = nullptr,
+    };
+    writes[1] = writes[0];
+    writes[1].dstSet = realDs;
+    vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
+
+    VkCommandBuffer cmd = ctx.fxAsyncCmds[jobSlot];
+    VkFence fence = ctx.fxFences[jobSlot];
+    vkResetCommandBuffer(cmd, 0);
+    vkResetFences(device, 1, &fence);
+
+    VkCommandBufferBeginInfo cmdBi{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .pNext = nullptr,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        .pInheritanceInfo = nullptr,
+    };
+    vkBeginCommandBuffer(cmd, &cmdBi);
+
+    VkImageMemoryBarrier barriers[3 + FX_MAX_OUTPUTS]{};
+    uint32_t barrierCount = 0;
+    {
+        VkImageMemoryBarrier& b = barriers[barrierCount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b.oldLayout = decoderImport.layoutInitialized
+            ? VK_IMAGE_LAYOUT_GENERAL
+            : VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        b.dstQueueFamilyIndex = g_vk->queueFamilyIndex;
+        b.image = decoderImage;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    {
+        VkImageMemoryBarrier& b = barriers[barrierCount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask =
+            ctx.fxAsyncInputInitialized[jobSlot] ? VK_ACCESS_SHADER_READ_BIT : 0;
+        b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.oldLayout = ctx.fxAsyncInputInitialized[jobSlot]
+            ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            : VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = inputImage;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    {
+        VkImageMemoryBarrier& b = barriers[barrierCount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = realOutputImage;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    for (int i = 0; i < FX_MAX_OUTPUTS; ++i) {
+        if ((outputMask & (1U << static_cast<uint32_t>(i))) == 0) {
+            continue;
+        }
+        VkImageMemoryBarrier& b = barriers[barrierCount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = jobSlot == 0 ? ctx.fxOutImages[i] : ctx.fxAsyncOutImages[i];
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    vkCmdPipelineBarrier(cmd,
+                         ctx.fxAsyncInputInitialized[jobSlot]
+                             ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                             : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0,
+                         0, nullptr,
+                         0, nullptr,
+                         barrierCount, barriers);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            ctx.pipelineLayout, 0, 1, &inputDs,
+                            0, nullptr);
+    const YuvToRgbaPushConstants pc{
+        .srcUvScaleX = ctx.srcUvScaleX,
+        .srcUvScaleY = ctx.srcUvScaleY,
+    };
+    vkCmdPushConstants(cmd, ctx.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0, sizeof(pc), &pc);
+    const uint32_t fgGx = (ctx.width + 7U) / 8U;
+    const uint32_t fgGy = (ctx.height + 7U) / 8U;
+    vkCmdDispatch(cmd, fgGx, fgGy, 1);
+
+    if (ctx.presentPipeline != VK_NULL_HANDLE) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.presentPipeline);
+    }
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            ctx.pipelineLayout, 0, 1, &realDs,
+                            0, nullptr);
+    const uint32_t presentGx = (ctx.presentWidth + 7U) / 8U;
+    const uint32_t presentGy = (ctx.presentHeight + 7U) / 8U;
+    vkCmdDispatch(cmd, presentGx, presentGy, 1);
+
+    VkImageMemoryBarrier readBarrier{};
+    readBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    readBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    readBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    readBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    readBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    readBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    readBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    readBarrier.image = inputImage;
+    readBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0,
+                         0, nullptr,
+                         0, nullptr,
+                         1, &readBarrier);
+
+    FxRtInputVk fxIn{};
+    fxIn.structSize = sizeof(fxIn);
+    fxIn.flags = ctx.fxNeedReset ? FXRT_RESET_BEFORE : 0u;
+    fxIn.multiplier = outputMask != 0 ? multiplier : 2u;
+    fxIn.outputMask = outputMask;
+    fxIn.frameId = ++ctx.fxFrameId;
+    fxIn.timestampNs = 0;
+    fxIn.slot = jobSlot;
+    fxIn.width = static_cast<uint32_t>(ctx.fxWidth);
+    fxIn.height = static_cast<uint32_t>(ctx.fxHeight);
+    fxIn.format = ctx.fxFormat;
+    fxIn.commands = cmd;
+    fxIn.current = inputImage;
+    for (uint32_t i = 0; i < FX_MAX_OUTPUTS; ++i) {
+        if (outputMask & (1U << i)) {
+            fxIn.outputs[i] =
+                jobSlot == 0 ? ctx.fxOutImages[i] : ctx.fxAsyncOutImages[i];
+        }
+    }
+    FxRtResult fxResult{};
+    fxResult.structSize = sizeof(fxResult);
+    int32_t recordRc = FXRT_OK;
+    {
+        std::lock_guard<std::mutex> apiLock(ctx.fxApiMutex);
+        recordRc = ctx.fxApi.record(ctx.fxStream, &fxIn, &fxResult);
+    }
+    bool staged = false;
+    uint32_t validMask = 0;
+    if (recordRc == FXRT_OK || recordRc == FXRT_WARMUP || recordRc == FXRT_HISTORY_ONLY) {
+        staged = true;
+        if (recordRc == FXRT_OK) {
+            validMask = fxResult.validMask & outputMask;
+        }
+    } else {
+        static int s_frayxelRecordErrors = 0;
+        if (s_frayxelRecordErrors++ < 8) {
+            LOGE("Frayxel async record failed rc=%d err=%s", recordRc,
+                 ctx.fxApi.lastError != nullptr ? ctx.fxApi.lastError() : "");
+        }
+        if (recordRc == FXRT_INVALID || recordRc == FXRT_UNSUPPORTED ||
+            recordRc == FXRT_DEVICE_LOST) {
+            ctx.fxDisabled.store(true, std::memory_order_release);
+            // 当前 command buffer 处于 recording 状态且未提交，回退路径会释放异步
+            // command buffer，先重置回 initial 状态再交给 releaseFrayxelAsyncExtrasLocked。
+            vkResetCommandBuffer(cmd, 0);
+            releaseJobSlot();
+            return dispatchRealOnlyLocked(decoderImport, "real-fallback");
+        }
+    }
+
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+        if (staged) {
+            std::lock_guard<std::mutex> apiLock(ctx.fxApiMutex);
+            ctx.fxApi.cancel(ctx.fxStream, jobSlot);
+        }
+        LOGE("Frayxel async: vkEndCommandBuffer failed");
+        releaseJobSlot();
+        return false;
+    }
+
+    VkSubmitInfo si{
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = nullptr,
+        .waitSemaphoreCount = 0,
+        .pWaitSemaphores = nullptr,
+        .pWaitDstStageMask = nullptr,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd,
+        .signalSemaphoreCount = 0,
+        .pSignalSemaphores = nullptr,
+    };
+    VkResult submitRc = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+        submitRc = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+    }
+    if (submitRc != VK_SUCCESS) {
+        if (staged) {
+            std::lock_guard<std::mutex> apiLock(ctx.fxApiMutex);
+            ctx.fxApi.cancel(ctx.fxStream, jobSlot);
+        }
+        LOGE("Frayxel async: vkQueueSubmit failed res=%d", submitRc);
+        if (submitRc == VK_ERROR_DEVICE_LOST) {
+            ctx.fxDisabled.store(true, std::memory_order_release);
+        }
+        releaseJobSlot();
+        return false;
+    }
+    bool submittedOk = false;
+    if (staged) {
+        std::lock_guard<std::mutex> apiLock(ctx.fxApiMutex);
+        const int32_t submittedRc = ctx.fxApi.submitted(ctx.fxStream, jobSlot, fence);
+        if (submittedRc == FXRT_OK) {
+            submittedOk = true;
+        } else {
+            static int s_frayxelSubmittedErrors = 0;
+            if (s_frayxelSubmittedErrors++ < 8) {
+                LOGE("Frayxel async submitted failed rc=%d err=%s", submittedRc,
+                     ctx.fxApi.lastError != nullptr ? ctx.fxApi.lastError() : "");
+            }
+            // 录制已随 vkQueueSubmit 提交过，不能再调用 cancel()（仅限未提交录制）。
+            // 后续消费线程仍会等待 fence 并呈现真实帧，下一帧起走真实帧兜底。
+            ctx.fxDisabled.store(true, std::memory_order_release);
+        }
+    }
+
+    ctx.dispatchCount += 1;
+    const uint64_t sourceFrame = ctx.dispatchCount;
+    ctx.fxAsyncInputInitialized[jobSlot] = true;
+    if (staged) {
+        ctx.fxNeedReset = false;
+    }
+    ctx.fxAsyncNextSlot = (jobSlot + 1U) % static_cast<uint32_t>(kFrayxelAsyncSlots);
+    decoderImport.layoutInitialized = true;
+    if (g_adaptive.interpSuppressFrames > 0) {
+        g_adaptive.interpSuppressFrames -= 1;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(ctx.fxJobMutex);
+        ctx.fxJobs.push_back(FrayxelAsyncJob{
+            .slot = jobSlot,
+            .validMask = validMask,
+            .multiplier = multiplier,
+            .sourceFrame = sourceFrame,
+            .staged = staged && submittedOk,
+            .submittedOk = submittedOk,
+            .bypassFramegen = bypassFramegen,
+            .logThisFrame = logThisFrame,
+        });
+    } catch (const std::exception& e) {
+        // 命令已提交但无法入队交给消费线程：等待 fence、retire 并释放 slot 后回退同步。
+        LOGE("Frayxel async: job queue push failed: %s", e.what());
+        if (fence != VK_NULL_HANDLE) {
+            const VkResult waitRc =
+                vkWaitForFences(device, 1, &fence, VK_TRUE, 1'000'000'000ULL);
+            if (waitRc == VK_SUCCESS && staged && submittedOk && ctx.fxStream != nullptr) {
+                std::lock_guard<std::mutex> apiLock(ctx.fxApiMutex);
+                ctx.fxApi.retire(ctx.fxStream, jobSlot);
+            }
+        }
+        ctx.fxDisabled.store(true, std::memory_order_release);
+        releaseJobSlot();
+        return false;
+    }
+    ctx.fxJobCv.notify_one();
+
+    const int64_t totalMs = elapsedMs(frameStart, std::chrono::steady_clock::now());
+    if (logThisFrame || totalMs >= kSlowFrameMs) {
+        size_t queueDepth = 0;
+        {
+            std::lock_guard<std::mutex> lock(ctx.fxJobMutex);
+            queueDepth = ctx.fxJobs.size();
+        }
+        LOGI("Frayxel async dispatch count=%llu slot=%u total=%lldms mult=%u mask=%#x valid=%#x "
+             "bypass=%d disabled=%d mode=%d queued=%zu",
+             static_cast<unsigned long long>(sourceFrame), jobSlot,
+             static_cast<long long>(totalMs),
+             multiplier, outputMask, validMask,
+             static_cast<int>(bypassFramegen),
+             static_cast<int>(ctx.fxDisabled.load(std::memory_order_acquire)),
+             ctx.fxMode, queueDepth);
+    }
     return true;
 }
 
@@ -3827,7 +4685,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         return false;
     }
     ContextResources& ctx = *g_context;
-    if (ctx.fxStream == nullptr || !ctx.fxApiReady || ctx.fxDisabled) {
+    if (ctx.fxStream == nullptr || !ctx.fxApiReady ||
+        ctx.fxDisabled.load(std::memory_order_acquire)) {
         return dispatchRealOnlyLocked(decoderImport, "real-fallback");
     }
     if (ctx.pipeline == VK_NULL_HANDLE ||
@@ -3837,10 +4696,14 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         ctx.realOutputImage == VK_NULL_HANDLE) {
         return false;
     }
-    if (!bindFrayxelHostLocked()) {
-        LOGE("Frayxel: Vulkan host dispatch table bind failed on render thread");
-        ctx.fxDisabled = true;
-        return false;
+    {
+        // 与异步消费线程的 retire 调用串行化，避免并发重绑 Frayxel host 分发表。
+        std::lock_guard<std::mutex> apiLock(ctx.fxApiMutex);
+        if (!bindFrayxelHostLocked()) {
+            LOGE("Frayxel: Vulkan host dispatch table bind failed on render thread");
+            ctx.fxDisabled.store(true, std::memory_order_release);
+            return false;
+        }
     }
     if (!ensureDispatchObjectsLocked()) {
         return false;
@@ -3944,6 +4807,10 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     const uint32_t multiplier = generations + 1U;
     const uint32_t outputMask =
         generations == 0U ? 0U : ((1U << generations) - 1U);
+    if (ctx.fxAsyncEnabled) {
+        return dispatchFrayxelAsyncLocked(
+            ctx, decoderImport, logThisFrame, bypassFramegen, multiplier, outputMask);
+    }
     const VkImage inputImage = ctx.input0Image;
     const VkImage decoderImage = decoderImport.image;
     const VkImageView decoderView = decoderImport.view;
@@ -4123,7 +4990,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         if (recordRc == FXRT_OK) {
             validMask = fxResult.validMask & outputMask;
             const bool realFirst = g_presentMode.load(std::memory_order_acquire) == 1;
-            if (validMask != 0U && !realFirst && !ctx.fxDisabled) {
+            if (validMask != 0U && !realFirst &&
+                !ctx.fxDisabled.load(std::memory_order_acquire)) {
                 uint32_t firstBit = 0;
                 for (uint32_t bit = 0; bit < FX_MAX_OUTPUTS; ++bit) {
                     if ((validMask & (1U << bit)) != 0U) {
@@ -4147,7 +5015,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         }
         if (recordRc == FXRT_INVALID || recordRc == FXRT_UNSUPPORTED ||
             recordRc == FXRT_DEVICE_LOST) {
-            ctx.fxDisabled = true;
+            ctx.fxDisabled.store(true, std::memory_order_release);
         }
     }
 
@@ -4170,14 +5038,18 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         .signalSemaphoreCount = 0,
         .pSignalSemaphores = nullptr,
     };
-    const VkResult submitRc = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+    VkResult submitRc = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+        submitRc = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+    }
     if (submitRc != VK_SUCCESS) {
         if (staged) {
             ctx.fxApi.cancel(ctx.fxStream, ctx.fxSlot);
         }
         LOGE("Frayxel: vkQueueSubmit failed res=%d", submitRc);
         if (submitRc == VK_ERROR_DEVICE_LOST) {
-            ctx.fxDisabled = true;
+            ctx.fxDisabled.store(true, std::memory_order_release);
         }
         return false;
     }
@@ -4192,7 +5064,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
                 LOGE("Frayxel submitted failed rc=%d err=%s", submittedRc,
                      ctx.fxApi.lastError != nullptr ? ctx.fxApi.lastError() : "");
             }
-            ctx.fxDisabled = true;
+            ctx.fxDisabled.store(true, std::memory_order_release);
         }
     }
 
@@ -4202,8 +5074,11 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     const int64_t waitFenceMs = elapsedMs(waitStart, waitEnd);
     if (waitRc != VK_SUCCESS) {
         LOGE("Frayxel: vkWaitForFences failed res=%d", waitRc);
-        vkQueueWaitIdle(g_vk->queue);
-        ctx.fxDisabled = true;
+        {
+            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+            vkQueueWaitIdle(g_vk->queue);
+        }
+        ctx.fxDisabled.store(true, std::memory_order_release);
         return false;
     }
     if (staged && submittedOk) {
@@ -4218,7 +5093,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
                      ctx.fxApi.lastError != nullptr ? ctx.fxApi.lastError() : "");
             }
             // slot 未成功回收时不再复用该 slot，直接退到真实帧兜底。
-            ctx.fxDisabled = true;
+            ctx.fxDisabled.store(true, std::memory_order_release);
         }
     }
     // submitted() 失败时录制已随 vkQueueSubmit 提交过，不能再调用 cancel()；
@@ -4235,7 +5110,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         g_adaptive.interpSuppressFrames -= 1;
     }
 
-    const bool fxUsable = !ctx.fxDisabled && validMask != 0;
+    const bool fxDisabledNow = ctx.fxDisabled.load(std::memory_order_acquire);
+    const bool fxUsable = !fxDisabledNow && validMask != 0;
     const bool presentRealFirst = g_presentMode.load(std::memory_order_acquire) == 1;
     bool realEnqueued = false;
     if (fxUsable && presentRealFirst) {
@@ -4268,7 +5144,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         if (!realEnqueued) {
             enqueueAhbToPresenterLocked(
                 ctx.realOutput.get(),
-                bypassFramegen || ctx.fxDisabled ? "real-bypass" : "real",
+                bypassFramegen || fxDisabledNow ? "real-bypass" : "real",
                 ctx.dispatchCount, 0);
         }
     } else if (!realEnqueued) {
@@ -4284,7 +5160,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
              static_cast<long long>(totalMs),
              static_cast<long long>(waitFenceMs),
              multiplier, outputMask, validMask, enqueuedInterp,
-             static_cast<int>(bypassFramegen), static_cast<int>(ctx.fxDisabled),
+             static_cast<int>(bypassFramegen),
+             static_cast<int>(ctx.fxDisabled.load(std::memory_order_acquire)),
              ctx.fxMode);
     }
     return true;
@@ -4531,7 +5408,11 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
         .signalSemaphoreCount = 0,
         .pSignalSemaphores = nullptr,
     };
-    VkResult sres = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+    VkResult sres = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+        sres = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+    }
     if (sres != VK_SUCCESS) {
         LOGE("stage3.3a-iii.b.2: vkQueueSubmit failed res=%d", sres);
         return false;
@@ -4544,7 +5425,10 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     waitFenceMs = elapsedMs(t0, t1);
     if (wres != VK_SUCCESS) {
         LOGE("stage3.3a-iii.b.2: vkWaitForFences res=%d", wres);
-        vkQueueWaitIdle(g_vk->queue);
+        {
+            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+            vkQueueWaitIdle(g_vk->queue);
+        }
         return false;
     }
 

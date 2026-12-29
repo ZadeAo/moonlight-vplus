@@ -1242,6 +1242,8 @@
     <string name="framegen_frayxel_mode_standard">Стандарт (качество)</string>
     <string name="framegen_frayxel_mode_balanced">Баланс</string>
     <string name="framegen_frayxel_mode_performance">Скорость</string>
+    <string name="title_framegen_frayxel_async">Асинхронный двухслотовый вывод Frayxel</string>
+    <string name="summary_framegen_frayxel_async">Скрывает ожидание Frayxel и апскейлера с помощью двух слотов вывода для более плавного темпа кадров. Требует дополнительную видеопамять под второй набор буферов ввода/вывода; при нехватке памяти автоматически вернётся к синхронному режиму. Действует со следующей трансляции.</string>
     <string name="title_framegen_enabled">Генерация кадров</string>
     <string name="summary_framegen_enabled">Дополнительные кадры на телефоне для плавности. Frayxel поддерживает 2×–6× без Lossless.dll; выберите множитель под частоту экрана.</string>
     <string name="summary_framegen_enabled_locked">Сначала откройте функции разработчика.</string>

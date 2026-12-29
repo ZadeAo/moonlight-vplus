@@ -3400,6 +3400,7 @@ class ConfigurationSyncManager(private val context: Context) {
             "checkbox_fix_mouse_middle",
             "checkbox_fix_mouse_wheel",
             "checkbox_flip_face_buttons",
+            "checkbox_framegen_frayxel_async",
             "checkbox_framegen_present_real_first",
             "checkbox_full_range",
             "checkbox_gamepad_motion_fallback",

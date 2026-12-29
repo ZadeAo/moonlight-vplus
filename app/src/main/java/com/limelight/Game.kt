@@ -3618,7 +3618,8 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         FramegenInterceptor.configureEngine(
             config.engine,
             config.frayxelMultiplier,
-            config.frayxelMode
+            config.frayxelMode,
+            config.frayxelAsync
         )
         FramegenInterceptor.configureUpscaler(config.upscaler)
         config.losslessDllPath?.let { FramegenInterceptor.configureLosslessDllPath(it) }

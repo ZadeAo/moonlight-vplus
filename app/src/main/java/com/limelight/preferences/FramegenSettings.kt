@@ -10,6 +10,7 @@ object FramegenSettings {
     const val PREF_ENGINE = "list_framegen_engine"
     const val PREF_FRAYXEL_MULTIPLIER = "list_framegen_frayxel_multiplier"
     const val PREF_FRAYXEL_MODE = "list_framegen_frayxel_mode"
+    const val PREF_FRAYXEL_ASYNC = "checkbox_framegen_frayxel_async"
     const val PREF_QUALITY_PRESET = "list_framegen_quality_preset"
     const val PREF_UPSCALER = "list_framegen_upscaler"
     const val PREF_INTERNAL_WIDTH = "seekbar_framegen_internal_width"
@@ -78,6 +79,10 @@ object FramegenSettings {
             FRAYXEL_MODE_PERFORMANCE -> 2
             else -> 0
         }
+
+    /** Frayxel 异步双槽输出副本：隐藏上采样等待以改善帧节奏，默认关闭。 */
+    fun frayxelAsync(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(PREF_FRAYXEL_ASYNC, false)
 
     /** Upscaler for generated frames: FSR 1.0 (EASU + RCAS) or SGSR 1. */
     fun upscaler(prefs: SharedPreferences): String =

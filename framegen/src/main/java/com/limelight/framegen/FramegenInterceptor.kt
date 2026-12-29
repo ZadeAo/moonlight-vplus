@@ -124,13 +124,19 @@ class FramegenInterceptor {
         fun vulkanDriverStatus(): String? = VulkanDriverNative.status()
 
         @JvmStatic
-        fun configureEngine(engine: String?, frayxelMultiplier: Int, frayxelMode: Int) {
+        fun configureEngine(
+            engine: String?,
+            frayxelMultiplier: Int,
+            frayxelMode: Int,
+            frayxelAsync: Boolean = false
+        ) {
             if (!isAvailable()) return
             try {
                 nativeSetEngineConfig(
                     if (engine == "frayxel") 1 else 0,
                     frayxelMultiplier.coerceIn(2, 6),
-                    frayxelMode.coerceIn(0, 2)
+                    frayxelMode.coerceIn(0, 2),
+                    frayxelAsync
                 )
             } catch (t: Throwable) {
                 Log.w(TAG, "failed to configure framegen engine", t)
@@ -338,7 +344,12 @@ class FramegenInterceptor {
         private external fun nativeSetLosslessDllPath(dllPath: String)
 
         @JvmStatic
-        private external fun nativeSetEngineConfig(engine: Int, frayxelMultiplier: Int, frayxelMode: Int)
+        private external fun nativeSetEngineConfig(
+            engine: Int,
+            frayxelMultiplier: Int,
+            frayxelMode: Int,
+            frayxelAsync: Boolean
+        )
 
         @JvmStatic
         private external fun nativeSetUpscaler(upscaler: Int)

@@ -299,6 +299,11 @@
             android:entries="@array/framegen_frayxel_mode_names"
             android:entryValues="@array/framegen_frayxel_mode_values"
             android:defaultValue="standard" />
+        <CheckBoxPreference
+            android:key="checkbox_framegen_frayxel_async"
+            android:title="@string/title_framegen_frayxel_async"
+            android:summary="@string/summary_framegen_frayxel_async"
+            android:defaultValue="false" />
         <Preference
             android:key="pref_framegen_pick_lossless_dll"
             android:title="@string/title_framegen_pick_lossless_dll"

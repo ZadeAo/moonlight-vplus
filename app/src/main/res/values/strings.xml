@@ -1574,6 +1574,8 @@
     <string name="framegen_frayxel_mode_standard">Standard (best quality)</string>
     <string name="framegen_frayxel_mode_balanced">Balanced</string>
     <string name="framegen_frayxel_mode_performance">Performance</string>
+    <string name="title_framegen_frayxel_async">Frayxel async dual-slot output</string>
+    <string name="summary_framegen_frayxel_async">Use two output slots to hide Frayxel and upscaler waits for smoother frame pacing. Allocates a second set of input/output frame buffers; falls back to sync mode if allocation fails. Applies on next stream start.</string>
     <string name="title_framegen_enabled">Frame generation</string>
     <string name="summary_framegen_enabled">Generate extra frames on the phone for smoother streaming. Frayxel supports 2×–6× and needs no Lossless.dll; pick a multiplier that matches your display refresh rate.</string>
     <string name="summary_framegen_enabled_locked">Unlock developer features first to enable frame generation.</string>

@@ -197,11 +197,12 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeSetLosslessDllPath(
 extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativeSetEngineConfig(
         JNIEnv * /*env*/, jclass /* clazz */,
-        jint engine, jint frayxelMultiplier, jint frayxelMode) {
+        jint engine, jint frayxelMultiplier, jint frayxelMode, jboolean frayxelAsync) {
     FramegenPipeline::setEngineConfig(
         static_cast<int32_t>(engine),
         static_cast<int32_t>(frayxelMultiplier),
-        static_cast<int32_t>(frayxelMode));
+        static_cast<int32_t>(frayxelMode),
+        frayxelAsync == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT void JNICALL

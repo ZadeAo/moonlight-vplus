@@ -4022,6 +4022,10 @@ class StreamSettings : ThemedAppCompatActivity() {
                 isFrayxel
             )
             updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_FRAYXEL_ASYNC),
+                isFrayxel
+            )
+            updateRuntimeVisibility(
                 findPreference("pref_framegen_pick_lossless_dll"),
                 !isFrayxel
             )
