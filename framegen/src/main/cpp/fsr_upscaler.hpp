@@ -42,6 +42,7 @@ static_assert(sizeof(SgsrPushConstants) == 24);
 ShaderBlob easuShaderForIntermediateFormat(VkFormat format);
 ShaderBlob rcasShaderForOutputFormat(VkFormat format);
 ShaderBlob sgsrShaderForOutputFormat(VkFormat format);
+ShaderBlob copyShaderForOutputFormat(VkFormat format);
 
 EasuPushConstants buildEasuConstants(uint32_t srcWidth,
                                      uint32_t srcHeight,

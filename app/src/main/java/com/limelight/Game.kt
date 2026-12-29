@@ -447,9 +447,6 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
     private var decoderRenderer: MediaCodecDecoderRenderer? = null
     private var framegenCapture: FramegenCapture? = null
     private val framegenAdaptiveController = FramegenAdaptiveController()
-    private val framegenSurfaceExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "FramegenSurface").apply { isDaemon = true }
-    }
     private val framegenSurfaceGeneration = AtomicInteger(0)
     private var framegenInputHdrEnabled = false
     /** Final HDR decision after display and decoder capability negotiation. */
@@ -2395,8 +2392,7 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         microphoneManager?.stopMicrophoneStream()
         clipboardSyncManager?.stop()
         clipboardSyncManager = null
-        framegenSurfaceGeneration.incrementAndGet()
-        framegenSurfaceExecutor.shutdownNow()
+        releaseFramegenCapture(resetNativePipeline = true)
     }
 
     override fun onPause() {
@@ -3585,10 +3581,14 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             shouldUseFullRangeHdr(prefConfig.hdrMode),
             framegenDisplayRefreshHz()
         ) ?: return
-        applyFramegenConfig(config)
+        configureFramegenAdaptiveController(config)
         decoderRenderer?.setFramegenCaptureSwitchReady(false)
 
-        val capture = FramegenCapture.create(prefConfig.width, prefConfig.height)
+        val capture = FramegenCapture.create(
+            prefConfig.width,
+            prefConfig.height,
+            resetNativePipeline = false
+        )
         if (capture == null) {
             configureFramegenOutputSurface(null)
             LimeLog.warning("Framegen capture unavailable; using direct decoder output")
@@ -3599,6 +3599,8 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         decoderRenderer?.framegenSurface = capture.surface
         prewarmFramegen(
             outputSurface,
+            config,
+            capture.sessionId,
             framegenSurfaceGeneration.incrementAndGet()
         )
 
@@ -3614,7 +3616,22 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         }
     }
 
-    private fun applyFramegenConfig(config: FramegenRuntimeConfig) {
+    private fun configureFramegenAdaptiveController(config: FramegenRuntimeConfig) {
+        framegenAdaptiveController.configure(
+            FramegenAdaptiveController.Config(
+                inputFps = config.inputFps,
+                presentationFps = config.presentationFps,
+                adaptiveEnabled = config.adaptiveEnabled,
+                allowAdaptiveWithoutDoubling = config.allowAdaptiveWithoutDoubling,
+                internalWidth = config.internalWidth,
+                presentMode = config.presentMode,
+                slowFrameThresholdMs = config.slowFrameThresholdMs,
+                presentQueueMax = config.presentQueueMax
+            )
+        )
+    }
+
+    private fun applyFramegenNativeConfig(config: FramegenRuntimeConfig) {
         FramegenInterceptor.configureEngine(
             config.engine,
             config.frayxelMultiplier,
@@ -3632,26 +3649,22 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             config.presentQueueMax,
             config.allowAdaptiveWithoutDoubling
         )
-        framegenAdaptiveController.configure(
-            FramegenAdaptiveController.Config(
-                inputFps = config.inputFps,
-                presentationFps = config.presentationFps,
-                adaptiveEnabled = config.adaptiveEnabled,
-                allowAdaptiveWithoutDoubling = config.allowAdaptiveWithoutDoubling,
-                internalWidth = config.internalWidth,
-                presentMode = config.presentMode,
-                slowFrameThresholdMs = config.slowFrameThresholdMs,
-                presentQueueMax = config.presentQueueMax
-            )
-        )
     }
 
     private fun prewarmFramegen(
         outputSurface: Surface,
+        config: FramegenRuntimeConfig,
+        sessionId: Long,
         generation: Int
     ) {
         enqueueFramegenSurfaceTask {
+            if (framegenSurfaceGeneration.get() != generation) {
+                LimeLog.info("Framegen prewarm skipped stale generation=$generation")
+                return@enqueueFramegenSurfaceTask
+            }
             val startedAtMs = SystemClock.uptimeMillis()
+            FramegenInterceptor.nativeResetFrameCounter(sessionId)
+            applyFramegenNativeConfig(config)
             FramegenInterceptor.configureOutputSurface(outputSurface)
             val ok = FramegenInterceptor.prewarmContext(prefConfig.width, prefConfig.height)
             if (framegenSurfaceGeneration.get() == generation) {
@@ -3677,15 +3690,21 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         }
     }
 
-    private fun releaseFramegenCapture() {
+    private fun releaseFramegenCapture(resetNativePipeline: Boolean = false) {
         framegenSurfaceGeneration.incrementAndGet()
-        framegenCapture?.release()
+        val capture = framegenCapture
         framegenCapture = null
         framegenAdaptiveController.reset()
         decoderRenderer?.setFramegenCaptureSwitchReady(false)
         decoderRenderer?.framegenSurface = null
         enqueueFramegenSurfaceTask {
+            // reader.close() 可能等待在途 Image/worker 释放，放到共享 executor，
+            // 避免在 UI 线程同步阻塞。
+            capture?.release()
             FramegenInterceptor.configureOutputSurface(null)
+            if (resetNativePipeline) {
+                FramegenInterceptor.nativeResetFrameCounter(0L)
+            }
         }
     }
 
@@ -3807,11 +3826,11 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
                     LimeLog.info("Extreme Resume: Audio muted for background.")
                 }
                 decoderRenderer?.pauseProcessing()
-                releaseFramegenCapture()
+                releaseFramegenCapture(resetNativePipeline = true)
                 return
             } else {
                 decoderRenderer?.prepareForStop()
-                releaseFramegenCapture()
+                releaseFramegenCapture(resetNativePipeline = true)
                 // Surface destruction may precede onStop(). Preserve the same
                 // resume decision in either lifecycle order, including pending startup.
                 val resumeAfterSurfaceLoss = !streamInForeground &&
@@ -3822,7 +3841,7 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
                 )
             }
         } else {
-            releaseFramegenCapture()
+            releaseFramegenCapture(resetNativePipeline = true)
         }
     }
 
@@ -4873,5 +4892,12 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
 
 
         private const val WHEEL_CLOSE_ANIMATION_MS = 140L
+
+        // 所有 Activity 实例共享同一个串行 executor，保证重建期间旧实例的收尾任务
+        // （关闭 Surface / reset）与新实例的初始化任务不会并发操作全局 native pipeline。
+        private val framegenSurfaceExecutor: ExecutorService =
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "FramegenSurface").apply { isDaemon = true }
+            }
     }
 }

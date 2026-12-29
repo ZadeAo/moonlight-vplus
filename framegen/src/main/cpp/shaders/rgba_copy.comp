@@ -1,0 +1,4 @@
+#version 450
+
+#define COPY_OUTPUT_FORMAT rgba8
+#include "rgba_copy.glsl"

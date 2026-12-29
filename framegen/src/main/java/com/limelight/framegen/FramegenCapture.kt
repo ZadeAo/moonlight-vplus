@@ -7,10 +7,12 @@ import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * MediaCodec output capture for frame generation.
@@ -27,6 +29,7 @@ class FramegenCapture private constructor(
     private val workerThread: HandlerThread,
     private val released: AtomicBoolean,
     private val releasePendingFrames: () -> Unit,
+    val sessionId: Long,
 ) {
 
     val surface: Surface = reader.surface
@@ -48,9 +51,15 @@ class FramegenCapture private constructor(
     companion object {
         private const val TAG = "Framegen"
         private const val MAX_IMAGES = 3
+        private val nextSessionId = AtomicLong(0)
 
         @JvmStatic
-        fun create(width: Int, height: Int): FramegenCapture? {
+        @JvmOverloads
+        fun create(
+            width: Int,
+            height: Int,
+            resetNativePipeline: Boolean = true
+        ): FramegenCapture? {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                 Log.w(TAG, "FramegenCapture requires API 29+, current=${Build.VERSION.SDK_INT}")
                 return null
@@ -70,9 +79,16 @@ class FramegenCapture private constructor(
                 return null
             }
 
-            val callbackThread = HandlerThread("FramegenCapture", Thread.MAX_PRIORITY).apply { start() }
+            val sessionId = nextSessionId.incrementAndGet()
+            val callbackThread = HandlerThread(
+                "FramegenCapture",
+                Process.THREAD_PRIORITY_DISPLAY
+            ).apply { start() }
             val callbackHandler = Handler(callbackThread.looper)
-            val workerThread = HandlerThread("FramegenRender", Thread.MAX_PRIORITY).apply { start() }
+            val workerThread = HandlerThread(
+                "FramegenRender",
+                Process.THREAD_PRIORITY_DISPLAY
+            ).apply { start() }
             val workerHandler = Handler(workerThread.looper)
             val released = AtomicBoolean(false)
             val processing = AtomicBoolean(false)
@@ -84,10 +100,12 @@ class FramegenCapture private constructor(
             var observedInputFps = 0f
             var processedByWorker = 0L
 
-            FramegenInterceptor.nativeResetFrameCounter()
+            if (resetNativePipeline) {
+                FramegenInterceptor.nativeResetFrameCounter(sessionId)
+            }
             Log.i(
                 TAG,
-                "FramegenCapture created ${width}x${height} maxImages=$MAX_IMAGES " +
+                "FramegenCapture created ${width}x${height} session=$sessionId maxImages=$MAX_IMAGES " +
                     "usage=0x${usage.toString(16)}"
             )
 
@@ -130,7 +148,8 @@ class FramegenCapture private constructor(
                                         current.height,
                                         current.format,
                                         current.timestampNs,
-                                        current.observedInputFps
+                                        current.observedInputFps,
+                                        sessionId
                                     )
                                     val nativeElapsedMs =
                                         (SystemClock.elapsedRealtimeNanos() - nativeStartNs) / 1_000_000L
@@ -279,7 +298,8 @@ class FramegenCapture private constructor(
                 callbackThread,
                 workerThread,
                 released,
-                ::closePendingFrame
+                ::closePendingFrame,
+                sessionId
             )
         }
 

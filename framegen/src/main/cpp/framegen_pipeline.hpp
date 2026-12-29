@@ -23,12 +23,19 @@ struct StatsSnapshot {
 };
 
 bool ensureVulkanAhbReady(AHardwareBuffer* ahb, int width, int height, int format);
-bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int height, int format);
-bool probeImportDecoderAhb(AHardwareBuffer* decoderAhb, int64_t timestampNs, float observedInputFps);
+bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
+                               int width,
+                               int height,
+                               int format,
+                               int64_t sessionId = -1);
+bool probeImportDecoderAhb(AHardwareBuffer* decoderAhb,
+                           int64_t timestampNs,
+                           float observedInputFps,
+                           int64_t sessionId = -1);
 bool prewarmContext(int width, int height);
 StatsSnapshot getStatsSnapshot();
 
-void reset();
+void reset(int64_t sessionId = 0);
 void setEngineConfig(int32_t engine,
                      int32_t frayxelMultiplier,
                      int32_t frayxelMode,

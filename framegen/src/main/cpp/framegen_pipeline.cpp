@@ -221,6 +221,7 @@ struct ContextResources {
     VkShaderModule upscaleShaderModule{VK_NULL_HANDLE};
     VkShaderModule upscaleRcasShaderModule{VK_NULL_HANDLE};
     VkShaderModule sgsrShaderModule{VK_NULL_HANDLE};
+    VkShaderModule copyShaderModule{VK_NULL_HANDLE};
 
     // 阶段 3.3a-iii.b.1：首帧到达后才创建的 ycbcr conversion + descriptor 套件 + compute pipeline。
     // conversion 绑 decoder externalFormat，所以必须延后到第一帧才能建。
@@ -243,10 +244,12 @@ struct ContextResources {
     VkPipeline upscalePipeline{VK_NULL_HANDLE};
     VkPipeline upscaleRcasPipeline{VK_NULL_HANDLE};
     VkPipeline sgsrPipeline{VK_NULL_HANDLE};
+    VkPipeline copyPipeline{VK_NULL_HANDLE};
     VkDescriptorPool upscaleDsPool{VK_NULL_HANDLE};
     VkDescriptorSet upscaleDsSet{VK_NULL_HANDLE};
     VkDescriptorSet upscaleRcasDsSet{VK_NULL_HANDLE};
     VkDescriptorSet sgsrDsSet{VK_NULL_HANDLE};
+    VkDescriptorSet copyDsSet{VK_NULL_HANDLE};
     VkCommandBuffer upscaleCmd{VK_NULL_HANDLE};
     VkFence upscaleFence{VK_NULL_HANDLE};
     uint32_t pingPongIndex{0};
@@ -298,17 +301,14 @@ struct ContextResources {
     std::mutex fxJobMutex;
     std::condition_variable fxJobCv;
     std::deque<FrayxelAsyncJob> fxJobs;
-    bool fxAsyncStop{false};
+    std::atomic<bool> fxAsyncStop{false};
     std::mutex fxSlotMutex;
     std::condition_variable fxSlotCv;
     bool fxSlotInUse[kFrayxelAsyncSlots]{false, false};
 
     ~ContextResources() {
         if (fxAsyncThread.joinable()) {
-            {
-                std::lock_guard<std::mutex> lock(fxJobMutex);
-                fxAsyncStop = true;
-            }
+            fxAsyncStop.store(true, std::memory_order_release);
             fxJobCv.notify_all();
             fxAsyncThread.join();
         }
@@ -412,6 +412,9 @@ struct ContextResources {
         if (sgsrPipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(ownerDevice, sgsrPipeline, nullptr);
         }
+        if (copyPipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(ownerDevice, copyPipeline, nullptr);
+        }
         if (pipelineLayout != VK_NULL_HANDLE) {
             vkDestroyPipelineLayout(ownerDevice, pipelineLayout, nullptr);
         }
@@ -447,6 +450,9 @@ struct ContextResources {
         }
         if (sgsrShaderModule != VK_NULL_HANDLE) {
             vkDestroyShaderModule(ownerDevice, sgsrShaderModule, nullptr);
+        }
+        if (copyShaderModule != VK_NULL_HANDLE) {
+            vkDestroyShaderModule(ownerDevice, copyShaderModule, nullptr);
         }
         if (input0View != VK_NULL_HANDLE) {
             vkDestroyImageView(ownerDevice, input0View, nullptr);
@@ -518,6 +524,7 @@ std::atomic<int32_t> g_framegenEngine{kEngineLsfg};
 std::atomic<int32_t> g_frayxelMultiplier{2};
 std::atomic<int32_t> g_frayxelMode{0};
 std::atomic<bool> g_frayxelAsync{false};
+std::atomic<int64_t> g_activeSessionId{0};
 std::atomic<int32_t> g_upscaler{kUpscalerFsr1};
 std::atomic<ProbeState> g_probeState{ProbeState::kUninitialized};
 std::atomic<ContextBootState> g_contextBootState{ContextBootState::kUninitialized};
@@ -536,6 +543,7 @@ int32_t g_outputWindowConfiguredH = 0;
 int32_t g_outputWindowConfiguredFormat = 0;
 int32_t g_outputWindowConfiguredDataspace = 0;
 int32_t g_outputWindowHintedFps = 0;
+int32_t g_outputWindowHintAttemptedFps = 0;
 bool g_outputWindowBuffersRequested = false;
 std::atomic<uint64_t> g_presentCount{0};
 
@@ -569,7 +577,9 @@ std::mutex g_presentMutex;
 std::condition_variable g_presentCv;
 std::deque<PresentFrame> g_presentQueue;
 std::thread g_presentThread;
-bool g_presentStop = false;
+// 每次启动/停止 presenter 线程都会推进 epoch；旧线程即使仍阻塞在
+// ANativeWindow_lock 中，返回后也会因 epoch 失效而退出且不再触碰新会话状态。
+std::atomic<uint64_t> g_presenterEpoch{0};
 uint64_t g_presentEnqueued = 0;
 uint64_t g_presentDropped = 0;
 std::atomic<int32_t> g_presentQueueMax{2};
@@ -597,7 +607,9 @@ std::atomic<int32_t> g_internalFramegenWidth{864};
 std::atomic<int32_t> g_presentMode{0};
 std::atomic<int32_t> g_slowLsfgThresholdMs{18};
 std::atomic<bool> g_allowHighInputBypass{false};
+std::atomic<uint64_t> g_adaptiveResetRequest{0};
 AdaptiveFramegenState g_adaptive;
+uint64_t g_adaptiveAppliedReset{0};
 
 enum FramegenRuntimeMode : int32_t {
     kModeNormal = 0,
@@ -717,7 +729,9 @@ void applyOutputWindowHintsLocked(bool requestBuffers) {
 
     const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
     if (targetFps > 0 && targetFps != g_outputWindowHintedFps &&
+        targetFps != g_outputWindowHintAttemptedFps &&
         setFrameRateWithChangeStrategy != nullptr) {
+        g_outputWindowHintAttemptedFps = targetFps;
         constexpr int8_t kFrameRateCompatibilityDefault = 0;
         constexpr int8_t kChangeFrameRateAlways = 1;
         const int32_t rc = setFrameRateWithChangeStrategy(
@@ -959,7 +973,7 @@ void copyRgbaToWindowBuffer(const PresentFrame& frame, ANativeWindow_Buffer& dst
     }
 }
 
-void presentFrameToWindow(PresentFrame frame) {
+void presentFrameToWindow(PresentFrame frame, uint64_t epoch) {
     if (frame.window == nullptr || frame.rgba.empty() || frame.width <= 0 || frame.height <= 0) {
         releasePresentFrame(frame);
         return;
@@ -991,9 +1005,11 @@ void presentFrameToWindow(PresentFrame frame) {
     const auto totalEnd = std::chrono::steady_clock::now();
     const int64_t totalMs = elapsedMs(totalStart, totalEnd);
     if (postRc == 0) {
-        recordPresentedFrame(frame, totalMs);
         std::lock_guard<std::mutex> lock(g_presentMutex);
-        rememberFrameForFallbackLocked(frame, totalEnd);
+        if (g_presenterEpoch.load(std::memory_order_acquire) == epoch) {
+            recordPresentedFrame(frame, totalMs);
+            rememberFrameForFallbackLocked(frame, totalEnd);
+        }
     }
     releasePresentFrame(frame);
 
@@ -1016,19 +1032,25 @@ void presentFrameToWindow(PresentFrame frame) {
     }
 }
 
-void presenterLoop() {
+void presenterLoop(uint64_t epoch) {
+    const auto isCurrentEpoch = [epoch]() {
+        return g_presenterEpoch.load(std::memory_order_acquire) == epoch;
+    };
     std::chrono::steady_clock::time_point nextPresentAt{};
     for (;;) {
         PresentFrame frame;
         {
             std::unique_lock<std::mutex> lock(g_presentMutex);
-            while (g_presentQueue.empty() && !g_presentStop && frame.window == nullptr) {
+            if (!isCurrentEpoch()) {
+                break;
+            }
+            while (g_presentQueue.empty() && isCurrentEpoch() && frame.window == nullptr) {
                 const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
                 const auto interval = presenterIntervalForTarget(targetFps);
                 if (interval <= std::chrono::nanoseconds::zero()) {
                     nextPresentAt = {};
-                    g_presentCv.wait(lock, [] {
-                        return g_presentStop || !g_presentQueue.empty();
+                    g_presentCv.wait(lock, [&] {
+                        return !isCurrentEpoch() || !g_presentQueue.empty();
                     });
                     continue;
                 }
@@ -1041,18 +1063,18 @@ void presenterLoop() {
                     if (makeFallbackFrameLocked(frame)) {
                         break;
                     }
-                    g_presentCv.wait_for(lock, std::chrono::milliseconds(1), [] {
-                        return g_presentStop || !g_presentQueue.empty();
+                    g_presentCv.wait_for(lock, std::chrono::milliseconds(1), [&] {
+                        return !isCurrentEpoch() || !g_presentQueue.empty();
                     });
                     continue;
                 }
-                g_presentCv.wait_until(lock, nextPresentAt, [] {
-                    return g_presentStop || !g_presentQueue.empty();
+                g_presentCv.wait_until(lock, nextPresentAt, [&] {
+                    return !isCurrentEpoch() || !g_presentQueue.empty();
                 });
                 if (!g_presentQueue.empty()) {
                     break;
                 }
-                if (g_presentStop) {
+                if (!isCurrentEpoch()) {
                     break;
                 }
                 if (std::chrono::steady_clock::now() >= nextPresentAt &&
@@ -1063,7 +1085,7 @@ void presenterLoop() {
                     nextPresentAt = std::chrono::steady_clock::now();
                 }
             }
-            if (g_presentStop && g_presentQueue.empty() && frame.window == nullptr) {
+            if (!isCurrentEpoch()) {
                 break;
             }
             if (frame.window == nullptr) {
@@ -1075,16 +1097,19 @@ void presenterLoop() {
         }
         const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
         pacePresenterFrame(nextPresentAt, presenterIntervalForTarget(targetFps));
-        presentFrameToWindow(std::move(frame));
+        presentFrameToWindow(std::move(frame), epoch);
     }
+    LOGI("stage3.3c: presenter thread exit epoch=%llu",
+         static_cast<unsigned long long>(epoch));
 }
 
 void ensurePresenterThreadLocked() {
     std::lock_guard<std::mutex> lock(g_presentMutex);
     if (!g_presentThread.joinable()) {
-        g_presentStop = false;
-        g_presentThread = std::thread(presenterLoop);
-        LOGI("stage3.3c: presenter thread started");
+        const uint64_t epoch = g_presenterEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+        g_presentThread = std::thread(presenterLoop, epoch);
+        LOGI("stage3.3c: presenter thread started epoch=%llu",
+             static_cast<unsigned long long>(epoch));
     }
 }
 
@@ -1092,25 +1117,23 @@ void stopPresenterThread() {
     std::thread presenter;
     {
         std::lock_guard<std::mutex> lock(g_presentMutex);
-        g_presentStop = true;
+        g_presenterEpoch.fetch_add(1, std::memory_order_acq_rel);
         for (auto& frame : g_presentQueue) {
             releasePresentFrame(frame);
         }
         g_presentQueue.clear();
         releaseLastPresentedFrameLocked();
         g_statsQueueDepth.store(0, std::memory_order_release);
+        g_presentEnqueued = 0;
+        g_presentDropped = 0;
         presenter = std::move(g_presentThread);
     }
     g_presentCv.notify_all();
     if (presenter.joinable()) {
-        presenter.join();
-        LOGI("stage3.3c: presenter thread stopped");
-    }
-    {
-        std::lock_guard<std::mutex> lock(g_presentMutex);
-        g_presentStop = false;
-        g_presentEnqueued = 0;
-        g_presentDropped = 0;
+        // 不阻塞调用方：旧线程可能卡在 ANativeWindow_lock（BufferQueue 满或 Surface
+        // 正在销毁）。detach 后它在返回时会因 epoch 失效退出，且不再改动新会话状态。
+        presenter.detach();
+        LOGI("stage3.3c: presenter thread detached (non-blocking stop)");
     }
     clearPresentBufferPool();
 }
@@ -2023,7 +2046,15 @@ bool ensureVulkanAhbReady(AHardwareBuffer* ahb, int width, int height, int forma
     return ready;
 }
 
-bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int height, int format) {
+bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
+                               int width,
+                               int height,
+                               int format,
+                               int64_t sessionId) {
+    if (sessionId >= 0 &&
+        sessionId != g_activeSessionId.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (!ensureVulkanAhbReady(decoderAhb, width, height, format)) {
         return false;
     }
@@ -2037,6 +2068,10 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
     }
 
     std::lock_guard<std::mutex> lock(g_contextMutex);
+    if (sessionId >= 0 &&
+        sessionId != g_activeSessionId.load(std::memory_order_acquire)) {
+        return false;
+    }
     const ContextBootState stateAfterLock = g_contextBootState.load(std::memory_order_acquire);
     if (stateAfterLock == ContextBootState::kReady) {
         return true;
@@ -2417,6 +2452,24 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
                 throw std::runtime_error(std::string("vkCreateShaderModule (") + shader.name + ") failed");
             }
         }
+        const bool oneToOneCopy =
+            resources->width == resources->presentWidth &&
+            resources->height == resources->presentHeight &&
+            resources->vkFormat == resources->presentVkFormat;
+        if (oneToOneCopy) {
+            const auto shader = FsrUpscaler::copyShaderForOutputFormat(resources->presentVkFormat);
+            VkShaderModuleCreateInfo smCi{
+                .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+                .codeSize = shader.size,
+                .pCode = shader.code,
+            };
+            if (vkCreateShaderModule(g_vk->device, &smCi, nullptr,
+                                     &resources->copyShaderModule) != VK_SUCCESS) {
+                throw std::runtime_error(std::string("vkCreateShaderModule (") + shader.name + ") failed");
+            }
+        }
         const auto shaderModuleEnd = std::chrono::steady_clock::now();
         LOGI("stage3.2 bootstrap timing: shaderModules=%lldms total=%lldms",
              static_cast<long long>(elapsedMs(shaderModuleStart, shaderModuleEnd)),
@@ -2530,8 +2583,9 @@ StatsSnapshot getStatsSnapshot() {
     return snapshot;
 }
 
-void reset() {
+void reset(int64_t sessionId) {
     std::lock_guard<std::mutex> lock(g_contextMutex);
+    g_activeSessionId.store(sessionId, std::memory_order_release);
     if (g_context != nullptr && g_context->fxAsyncEnabled) {
         stopFrayxelAsyncConsumerLocked(*g_context);
     }
@@ -2558,16 +2612,21 @@ void reset() {
     g_probeState.store(ProbeState::kUninitialized, std::memory_order_release);
     g_contextBootState.store(ContextBootState::kUninitialized, std::memory_order_release);
     g_adaptive = AdaptiveFramegenState{};
-    if (g_outputWindow != nullptr) {
-        ANativeWindow_release(g_outputWindow);
-        g_outputWindow = nullptr;
-        g_outputWindowConfiguredW = 0;
-        g_outputWindowConfiguredH = 0;
-        g_outputWindowConfiguredFormat = 0;
-        g_outputWindowConfiguredDataspace = 0;
-        g_outputWindowHintedFps = 0;
-        g_outputWindowBuffersRequested = false;
-        g_presentCount.store(0, std::memory_order_relaxed);
+    g_adaptiveAppliedReset = g_adaptiveResetRequest.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
+        if (g_outputWindow != nullptr) {
+            ANativeWindow_release(g_outputWindow);
+            g_outputWindow = nullptr;
+            g_outputWindowConfiguredW = 0;
+            g_outputWindowConfiguredH = 0;
+            g_outputWindowConfiguredFormat = 0;
+            g_outputWindowConfiguredDataspace = 0;
+            g_outputWindowHintedFps = 0;
+            g_outputWindowHintAttemptedFps = 0;
+            g_outputWindowBuffersRequested = false;
+            g_presentCount.store(0, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -2579,7 +2638,6 @@ void setEngineConfig(int32_t engine,
     const int32_t clampedMultiplier = std::clamp(frayxelMultiplier, 2, 6);
     const int32_t clampedMode = std::clamp(
         frayxelMode, kFrayxelModeStandard, kFrayxelModePerformance);
-    std::lock_guard<std::mutex> lock(g_contextMutex);
     const int32_t prevEngine =
         g_framegenEngine.exchange(clampedEngine, std::memory_order_acq_rel);
     const int32_t prevMultiplier =
@@ -2626,17 +2684,13 @@ void setHdrMode(int32_t mode, bool fullRange) {
 
 void setOutputFrameRate(int32_t fps) {
     const int32_t clampedFps = std::max(0, fps);
-    std::lock_guard<std::mutex> lock(g_contextMutex);
+    // 不抢 g_contextMutex：自适应状态由下一帧 dispatch 在实际持锁时重置，
+    // window frame-rate hint 由 enqueue 路径按新目标帧率应用。
+    g_adaptiveResetRequest.fetch_add(1, std::memory_order_acq_rel);
     const int32_t prev = g_outputFrameRate.exchange(clampedFps, std::memory_order_acq_rel);
-    g_adaptive = AdaptiveFramegenState{};
     if (prev != clampedFps) {
         LOGI("stage3.3d: output target fps %d -> %d; adaptive state reset",
              prev, clampedFps);
-        // 消费线程会在 enqueue 中并发更新同一组 window hint 状态；
-        // 与 enqueue 共用 g_enqueueMutex，避免非原子全局变量的数据竞争。
-        std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
-        g_outputWindowHintedFps = 0;
-        applyOutputWindowHintsLocked(false);
     }
 }
 
@@ -2650,7 +2704,6 @@ void setTuningConfig(int32_t internalWidth,
     const int32_t clampedSlowThreshold = std::clamp(slowLsfgThresholdMs, 0, 100);
     const int32_t clampedQueueMax = std::clamp(presentQueueMax, 1, 12);
 
-    std::lock_guard<std::mutex> lock(g_contextMutex);
     const int32_t prevWidth = g_internalFramegenWidth.exchange(clampedWidth, std::memory_order_acq_rel);
     const int32_t prevMode = g_presentMode.exchange(clampedPresentMode, std::memory_order_acq_rel);
     const int32_t prevSlow = g_slowLsfgThresholdMs.exchange(clampedSlowThreshold, std::memory_order_acq_rel);
@@ -2672,7 +2725,9 @@ void setTuningConfig(int32_t internalWidth,
 }
 
 void setOutputWindow(ANativeWindow* nativeWindow) {
-    std::lock_guard<std::mutex> lock(g_contextMutex);
+    // 只依赖 enqueue 侧的 g_enqueueMutex，不再等 g_contextMutex，
+    // 避免 dispatch 在 GPU fence 等待期间把 Surface 切换任务卡住。
+    std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
     if (g_outputWindow == nativeWindow) {
         // 调用方通过 ANativeWindow_fromSurface 传入了新引用；同一窗口重复设置时
         // 必须归还这个引用，否则每次 configureOutputSurface 都会永久泄漏一份 Surface。
@@ -2681,11 +2736,8 @@ void setOutputWindow(ANativeWindow* nativeWindow) {
         }
         return;
     }
-    const bool restartAsyncConsumer =
-        g_context != nullptr && g_context->fxAsyncEnabled;
-    if (restartAsyncConsumer) {
-        stopFrayxelAsyncConsumerLocked(*g_context);
-    }
+    // 异步 consumer 继续运行，只与 enqueue 串行化窗口指针切换，避免每次切换 Surface
+    // 都停启 consumer 造成长时间 join。
     stopPresenterThread();
     if (g_outputWindow != nullptr) {
         ANativeWindow_release(g_outputWindow);
@@ -2696,18 +2748,11 @@ void setOutputWindow(ANativeWindow* nativeWindow) {
     g_outputWindowConfiguredFormat = 0;
     g_outputWindowConfiguredDataspace = 0;
     g_outputWindowHintedFps = 0;
+    g_outputWindowHintAttemptedFps = 0;
     g_outputWindowBuffersRequested = false;
     g_presentCount.store(0, std::memory_order_relaxed);
     LOGI("stage3.3c: setOutputWindow window=%p", nativeWindow);
     applyOutputWindowHintsLocked(false);
-    if (restartAsyncConsumer) {
-        try {
-            startFrayxelAsyncConsumerLocked(*g_context);
-        } catch (const std::exception& e) {
-            LOGW("Frayxel async consumer restart failed (%s); fallback to sync", e.what());
-            releaseFrayxelAsyncExtrasLocked(*g_context);
-        }
-    }
 }
 
 // 阶段 3.3a-iii.b.1：用首帧的 externalFormat 创建延后到运行时的 YCbCr conversion +
@@ -2766,9 +2811,11 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         g_context->upscaleDsSet = VK_NULL_HANDLE;
         g_context->upscaleRcasDsSet = VK_NULL_HANDLE;
         g_context->sgsrDsSet = VK_NULL_HANDLE;
+        g_context->copyDsSet = VK_NULL_HANDLE;
         destroyPipeline(g_context->upscalePipeline);
         destroyPipeline(g_context->upscaleRcasPipeline);
         destroyPipeline(g_context->sgsrPipeline);
+        destroyPipeline(g_context->copyPipeline);
         destroyPipelineLayout(g_context->upscalePipelineLayout);
         destroyDescriptorSetLayout(g_context->upscaleDsLayout);
         destroySampler(g_context->rgbaSampler);
@@ -3130,17 +3177,26 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
                                       "fsr-rcas")) {
         return rollbackPipelineCreationLocked();
     }
+    if (g_context->copyShaderModule != VK_NULL_HANDLE) {
+        if (!createUpscalePipeline(g_context->copyShaderModule,
+                                   &g_context->copyPipeline,
+                                   "copy-1to1")) {
+            return rollbackPipelineCreationLocked();
+        }
+    }
 
     const uint32_t upscaleSetCount = useSgsrUpscale ? 1U : 2U;
+    const bool useCopyPipeline = g_context->copyPipeline != VK_NULL_HANDLE;
+    const uint32_t totalUpscaleSetCount = upscaleSetCount + (useCopyPipeline ? 1U : 0U);
     VkDescriptorPoolSize upscalePoolSizes[2]{
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, upscaleSetCount },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, upscaleSetCount },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, totalUpscaleSetCount },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, totalUpscaleSetCount },
     };
     VkDescriptorPoolCreateInfo upscaleDpCi{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
-        .maxSets = upscaleSetCount,
+        .maxSets = totalUpscaleSetCount,
         .poolSizeCount = 2,
         .pPoolSizes = upscalePoolSizes,
     };
@@ -3148,16 +3204,17 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         LOGE("stage3.3u: vkCreateDescriptorPool failed");
         return rollbackPipelineCreationLocked();
     }
-    VkDescriptorSetLayout upscaleSetLayouts[2]{
+    VkDescriptorSetLayout upscaleSetLayouts[3]{
+        g_context->upscaleDsLayout,
         g_context->upscaleDsLayout,
         g_context->upscaleDsLayout,
     };
-    VkDescriptorSet upscaleSets[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet upscaleSets[3]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDescriptorSetAllocateInfo upscaleDsAi{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .pNext = nullptr,
         .descriptorPool = g_context->upscaleDsPool,
-        .descriptorSetCount = upscaleSetCount,
+        .descriptorSetCount = totalUpscaleSetCount,
         .pSetLayouts = upscaleSetLayouts,
     };
     if (vkAllocateDescriptorSets(device, &upscaleDsAi, upscaleSets) != VK_SUCCESS) {
@@ -3170,6 +3227,9 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         g_context->upscaleDsSet = upscaleSets[0];
         g_context->upscaleRcasDsSet = upscaleSets[1];
     }
+    if (useCopyPipeline) {
+        g_context->copyDsSet = upscaleSets[upscaleSetCount];
+    }
 
     VkDescriptorImageInfo upscaleInfos[4]{
         { g_context->rgbaSampler, g_context->lsfgOutputView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
@@ -3177,7 +3237,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         { g_context->rgbaSampler, g_context->fsrIntermediateView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { VK_NULL_HANDLE, g_context->interpOutputView, VK_IMAGE_LAYOUT_GENERAL },
     };
-    VkWriteDescriptorSet upscaleWrites[4]{};
+    VkWriteDescriptorSet upscaleWrites[5]{};
     uint32_t upscaleWriteCount = 0;
     if (useSgsrUpscale) {
         // SGSR 单趟直出：binding 0 = 源图（运行时按中间帧重写），binding 1 = interpOutput。
@@ -3218,6 +3278,15 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
             dstWrite.pImageInfo = &upscaleInfos[(i * 2) + 1];
         }
     }
+    if (g_context->copyDsSet != VK_NULL_HANDLE) {
+        VkWriteDescriptorSet& dstWrite = upscaleWrites[upscaleWriteCount++];
+        dstWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        dstWrite.dstSet = g_context->copyDsSet;
+        dstWrite.dstBinding = 1;
+        dstWrite.descriptorCount = 1;
+        dstWrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        dstWrite.pImageInfo = &upscaleInfos[3];
+    }
     vkUpdateDescriptorSets(device, upscaleWriteCount, upscaleWrites, 0, nullptr);
 
     g_context->boundExternalFormat = fp.externalFormat;
@@ -3232,13 +3301,16 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
          g_context->hdrMode,
          static_cast<int>(g_context->hdrFullRange),
          static_cast<int>(cvtCi.chromaFilter));
-    LOGI("stage3.3u: rgba upscale pipeline ready src=%ux%u mid=%ux%u dst=%ux%u filter=fsr1-easu+rcas sharp=%.2f sgsr=%d selected=%s",
+    LOGI("stage3.3u: rgba upscale pipeline ready src=%ux%u mid=%ux%u dst=%ux%u filter=fsr1-easu+rcas sharp=%.2f sgsr=%d copy=%d selected=%s",
          g_context->width, g_context->height,
          g_context->presentWidth, g_context->presentHeight,
          g_context->presentWidth, g_context->presentHeight,
          static_cast<double>(FsrUpscaler::kDefaultRcasSharpnessStops),
          static_cast<int>(g_context->sgsrPipeline != VK_NULL_HANDLE),
-         g_upscaler.load(std::memory_order_acquire) == kUpscalerSgsr ? "sgsr" : "fsr1");
+         static_cast<int>(g_context->copyPipeline != VK_NULL_HANDLE),
+         g_context->copyPipeline != VK_NULL_HANDLE
+             ? "copy"
+             : (g_upscaler.load(std::memory_order_acquire) == kUpscalerSgsr ? "sgsr" : "fsr1"));
     return true;
 }
 
@@ -3246,10 +3318,11 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
                                  const char* tag,
                                  uint64_t sourceFrame,
                                  uint32_t sourceOrder) {
+    std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
     if (g_outputWindow == nullptr || srcAhb == nullptr) {
         return false;
     }
-    std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
+    applyOutputWindowHintsLocked(false);
 
     const auto totalStart = std::chrono::steady_clock::now();
     AHardwareBuffer_Desc desc{};
@@ -3466,7 +3539,8 @@ bool upscaleImageFromLocked(VkImage srcImage,
                             bool externalSource,
                             bool logThisFrame,
                             int64_t* outWaitMs,
-                            VkCommandBuffer sharedCmd = VK_NULL_HANDLE) {
+                            VkCommandBuffer sharedCmd = VK_NULL_HANDLE,
+                            const std::atomic<bool>* cancelFlag = nullptr) {
     if (outWaitMs != nullptr) {
         *outWaitMs = -1;
     }
@@ -3476,6 +3550,12 @@ bool upscaleImageFromLocked(VkImage srcImage,
     }
     const bool fused = sharedCmd != VK_NULL_HANDLE;
     const bool useSgsr = g_upscaler.load(std::memory_order_acquire) == kUpscalerSgsr;
+    const bool useCopy =
+        g_context->width == g_context->presentWidth &&
+        g_context->height == g_context->presentHeight &&
+        g_context->vkFormat == g_context->presentVkFormat &&
+        g_context->copyPipeline != VK_NULL_HANDLE &&
+        g_context->copyDsSet != VK_NULL_HANDLE;
     const bool upscaleObjectsReady = useSgsr
         ? (g_context->sgsrPipeline != VK_NULL_HANDLE && g_context->sgsrDsSet != VK_NULL_HANDLE)
         : (g_context->upscalePipeline != VK_NULL_HANDLE &&
@@ -3506,7 +3586,9 @@ bool upscaleImageFromLocked(VkImage srcImage,
     VkWriteDescriptorSet srcWrite{
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         .pNext = nullptr,
-        .dstSet = useSgsr ? g_context->sgsrDsSet : g_context->upscaleDsSet,
+        .dstSet = useCopy
+            ? g_context->copyDsSet
+            : (useSgsr ? g_context->sgsrDsSet : g_context->upscaleDsSet),
         .dstBinding = 0,
         .dstArrayElement = 0,
         .descriptorCount = 1,
@@ -3553,7 +3635,7 @@ bool upscaleImageFromLocked(VkImage srcImage,
         b.image = image;
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     };
-    if (!useSgsr) {
+    if (!useCopy && !useSgsr) {
         // FSR1 两趟：EASU 写 fsrIntermediate，RCAS 写 interpOutput。
         appendWriteBarrier(g_context->fsrIntermediateImage);
     }
@@ -3571,7 +3653,16 @@ bool upscaleImageFromLocked(VkImage srcImage,
 
     const uint32_t gx = FsrUpscaler::dispatchGroupCount(g_context->presentWidth);
     const uint32_t gy = FsrUpscaler::dispatchGroupCount(g_context->presentHeight);
-    if (useSgsr) {
+    if (useCopy) {
+        // 原画 1:1 且格式一致：只做一次直拷，跳过 EASU + RCAS 两趟全屏 pass。
+        const uint32_t copyGx = (g_context->presentWidth + 15U) / 16U;
+        const uint32_t copyGy = (g_context->presentHeight + 15U) / 16U;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_context->copyPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                g_context->upscalePipelineLayout, 0, 1,
+                                &g_context->copyDsSet, 0, nullptr);
+        vkCmdDispatch(cmd, copyGx, copyGy, 1);
+    } else if (useSgsr) {
         const FsrUpscaler::SgsrPushConstants sgsrConstants = FsrUpscaler::buildSgsrConstants(
             g_context->width,
             g_context->height,
@@ -3683,7 +3774,28 @@ bool upscaleImageFromLocked(VkImage srcImage,
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    VkResult wres = vkWaitForFences(device, 1, &fence, VK_TRUE, 1'000'000'000ULL);
+    VkResult wres = VK_TIMEOUT;
+    if (cancelFlag == nullptr) {
+        wres = vkWaitForFences(device, 1, &fence, VK_TRUE, 1'000'000'000ULL);
+    } else {
+        const auto deadline = t0 + std::chrono::seconds(1);
+        while (!cancelFlag->load(std::memory_order_acquire)) {
+            wres = vkWaitForFences(device, 1, &fence, VK_TRUE, 10'000'000ULL);
+            if (wres == VK_SUCCESS || wres != VK_TIMEOUT) {
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+        }
+        if (cancelFlag->load(std::memory_order_acquire)) {
+            // 停止请求：放弃等待，交由上下文销毁时的 vkDeviceWaitIdle 兜底。
+            if (outWaitMs != nullptr) {
+                *outWaitMs = elapsedMs(t0, std::chrono::steady_clock::now());
+            }
+            return false;
+        }
+    }
     const auto t1 = std::chrono::steady_clock::now();
     const int64_t waitMs = elapsedMs(t0, t1);
     if (outWaitMs != nullptr) {
@@ -3702,7 +3814,7 @@ bool upscaleImageFromLocked(VkImage srcImage,
              static_cast<long long>(waitMs),
              g_context->width, g_context->height,
              g_context->presentWidth, g_context->presentHeight,
-             useSgsr ? "sgsr" : "fsr1");
+             useCopy ? "copy" : (useSgsr ? "sgsr" : "fsr1"));
     }
     return true;
 }
@@ -3736,12 +3848,12 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
         {
             std::unique_lock<std::mutex> lock(ctx->fxJobMutex);
             ctx->fxJobCv.wait(lock, [&] {
-                return ctx->fxAsyncStop || !ctx->fxJobs.empty();
+                return ctx->fxAsyncStop.load(std::memory_order_acquire) || !ctx->fxJobs.empty();
             });
+            if (ctx->fxAsyncStop.load(std::memory_order_acquire)) {
+                break;
+            }
             if (ctx->fxJobs.empty()) {
-                if (ctx->fxAsyncStop) {
-                    break;
-                }
                 continue;
             }
             job = ctx->fxJobs.front();
@@ -3759,14 +3871,30 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
         const auto jobStart = std::chrono::steady_clock::now();
         const VkFence fence = ctx->fxFences[slot];
         bool fenceOk = fence != VK_NULL_HANDLE;
-        if (fenceOk) {
-            const VkResult waitRc =
-                vkWaitForFences(ctx->ownerDevice, 1, &fence, VK_TRUE, 1'000'000'000ULL);
-            if (waitRc != VK_SUCCESS) {
+        bool stopping = ctx->fxAsyncStop.load(std::memory_order_acquire);
+        if (fenceOk && !stopping) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            VkResult waitRc = VK_TIMEOUT;
+            while (!stopping) {
+                waitRc = vkWaitForFences(ctx->ownerDevice, 1, &fence, VK_TRUE, 10'000'000ULL);
+                if (waitRc == VK_SUCCESS || waitRc != VK_TIMEOUT) {
+                    break;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    break;
+                }
+                stopping = ctx->fxAsyncStop.load(std::memory_order_acquire);
+            }
+            if (stopping) {
+                // 停止中放弃在途 fence；调用方随后会等待 GPU idle 并销毁流。
+                fenceOk = false;
+            } else if (waitRc != VK_SUCCESS) {
                 LOGE("Frayxel async consumer: vkWaitForFences slot=%u failed res=%d", slot, waitRc);
                 ctx->fxDisabled.store(true, std::memory_order_release);
                 fenceOk = false;
             }
+        } else if (stopping) {
+            fenceOk = false;
         }
         if (fenceOk && job.staged && job.submittedOk && ctx->fxStream != nullptr) {
             int32_t retireRc = FXRT_OK;
@@ -3785,11 +3913,7 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                 ctx->fxDisabled.store(true, std::memory_order_release);
             }
         }
-        bool stopping = false;
-        {
-            std::lock_guard<std::mutex> lock(ctx->fxJobMutex);
-            stopping = ctx->fxAsyncStop;
-        }
+        stopping = stopping || ctx->fxAsyncStop.load(std::memory_order_acquire);
         const bool disabledNow = ctx->fxDisabled.load(std::memory_order_acquire);
         int enqueuedInterp = 0;
         if (fenceOk && !stopping && !disabledNow && job.validMask != 0U) {
@@ -3797,6 +3921,10 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
             const uint32_t generationCapacity = static_cast<uint32_t>(
                 std::clamp(ctx->fxMultiplier - 1, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
             for (uint32_t i = 0; i < multiplier - 1U && i < generationCapacity; ++i) {
+                if (ctx->fxAsyncStop.load(std::memory_order_acquire)) {
+                    stopping = true;
+                    break;
+                }
                 if ((job.validMask & (1U << i)) == 0U) {
                     continue;
                 }
@@ -3806,7 +3934,12 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                     slot == 0 ? ctx->fxOutViews[i] : ctx->fxAsyncOutViews[i];
                 int64_t upscaleWaitMs = -1;
                 if (!upscaleImageFromLocked(
-                        outImage, outView, false, job.logThisFrame, &upscaleWaitMs)) {
+                        outImage, outView, false, job.logThisFrame, &upscaleWaitMs,
+                        VK_NULL_HANDLE, &ctx->fxAsyncStop)) {
+                    if (ctx->fxAsyncStop.load(std::memory_order_acquire)) {
+                        stopping = true;
+                        break;
+                    }
                     continue;
                 }
                 if (enqueueAhbToPresenterLocked(
@@ -3862,7 +3995,7 @@ void startFrayxelAsyncConsumerLocked(ContextResources& resources) {
     {
         std::lock_guard<std::mutex> lock(resources.fxJobMutex);
         resources.fxJobs.clear();
-        resources.fxAsyncStop = false;
+        resources.fxAsyncStop.store(false, std::memory_order_release);
     }
     {
         std::lock_guard<std::mutex> lock(resources.fxSlotMutex);
@@ -3878,16 +4011,13 @@ void stopFrayxelAsyncConsumerLocked(ContextResources& resources) {
     if (!resources.fxAsyncThread.joinable()) {
         return;
     }
-    {
-        std::lock_guard<std::mutex> lock(resources.fxJobMutex);
-        resources.fxAsyncStop = true;
-    }
+    resources.fxAsyncStop.store(true, std::memory_order_release);
     resources.fxJobCv.notify_all();
     resources.fxAsyncThread.join();
     {
         std::lock_guard<std::mutex> lock(resources.fxJobMutex);
         resources.fxJobs.clear();
-        resources.fxAsyncStop = false;
+        resources.fxAsyncStop.store(false, std::memory_order_release);
     }
     {
         std::lock_guard<std::mutex> lock(resources.fxSlotMutex);
@@ -4405,11 +4535,15 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
 
     const uint32_t jobSlot = ctx.fxAsyncNextSlot % static_cast<uint32_t>(kFrayxelAsyncSlots);
     {
-        std::unique_lock<std::mutex> slotLock(ctx.fxSlotMutex);
-        if (!ctx.fxSlotCv.wait_for(slotLock, std::chrono::milliseconds(1000), [&] {
-                return !ctx.fxSlotInUse[jobSlot];
-            })) {
-            LOGW("Frayxel async: slot %u still busy after 1000ms; dropping this frame", jobSlot);
+        std::lock_guard<std::mutex> slotLock(ctx.fxSlotMutex);
+        if (ctx.fxSlotInUse[jobSlot]) {
+            // 不持 g_contextMutex 等待空槽：consumer 跟不上时直接丢帧，避免阻塞
+            // 解码线程和 UI/配置路径对 native 锁的访问。
+            static std::atomic<uint32_t> s_slotBusyDrops{0};
+            const uint32_t drops = s_slotBusyDrops.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (drops == 1 || (drops % 120) == 0) {
+                LOGW("Frayxel async: slot %u busy; dropped=%u frames", jobSlot, drops);
+            }
             return false;
         }
         ctx.fxSlotInUse[jobSlot] = true;
@@ -5238,6 +5372,13 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     if (g_context == nullptr || g_vk == nullptr) {
         return false;
     }
+    {
+        const uint64_t requestedReset = g_adaptiveResetRequest.load(std::memory_order_acquire);
+        if (requestedReset != g_adaptiveAppliedReset) {
+            g_adaptiveAppliedReset = requestedReset;
+            g_adaptive = AdaptiveFramegenState{};
+        }
+    }
     if (g_context->engine == kEngineFrayxel) {
         return dispatchFrayxelLocked(decoderImport, timestampNs, observedInputFps);
     }
@@ -5631,8 +5772,15 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     return true;
 }
 
-bool probeImportDecoderAhb(AHardwareBuffer* decoderAhb, int64_t timestampNs, float observedInputFps) {
+bool probeImportDecoderAhb(AHardwareBuffer* decoderAhb,
+                           int64_t timestampNs,
+                           float observedInputFps,
+                           int64_t sessionId) {
     if (decoderAhb == nullptr) {
+        return false;
+    }
+    if (sessionId >= 0 &&
+        sessionId != g_activeSessionId.load(std::memory_order_acquire)) {
         return false;
     }
     if (g_contextBootState.load(std::memory_order_acquire) != ContextBootState::kReady) {
@@ -5640,6 +5788,10 @@ bool probeImportDecoderAhb(AHardwareBuffer* decoderAhb, int64_t timestampNs, flo
     }
     const auto probeStart = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(g_contextMutex);
+    if (sessionId >= 0 &&
+        sessionId != g_activeSessionId.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (g_vk == nullptr || g_vk->device == VK_NULL_HANDLE) {
         return false;
     }

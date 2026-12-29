@@ -317,11 +317,12 @@ class FramegenInterceptor {
             height: Int,
             format: Int,
             timestampNs: Long,
-            observedInputFps: Float
+            observedInputFps: Float,
+            sessionId: Long
         ): Long
 
         @JvmStatic
-        external fun nativeResetFrameCounter()
+        external fun nativeResetFrameCounter(sessionId: Long)
 
         @JvmStatic
         fun getStats(): FramegenStats? {

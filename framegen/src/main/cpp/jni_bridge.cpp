@@ -95,7 +95,7 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativeOnFrameAvailable(
         JNIEnv *env, jclass /* clazz */,
         jobject jHwBuffer, jint width, jint height, jint format,
-        jlong timestampNs, jfloat observedInputFps) {
+        jlong timestampNs, jfloat observedInputFps, jlong sessionId) {
     if (jHwBuffer == nullptr) {
         LOGW("nativeOnFrameAvailable: null HardwareBuffer");
         return 0;
@@ -107,14 +107,18 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeOnFrameAvailable(
         return 0;
     }
 
-    (void)FramegenPipeline::ensureContextBootstrapped(ahb, width, height, format);
+    const int64_t session = static_cast<int64_t>(sessionId);
+    if (!FramegenPipeline::ensureContextBootstrapped(ahb, width, height, format, session)) {
+        return 0;
+    }
 
     const uint64_t n = g_frameCount.fetch_add(1, std::memory_order_relaxed) + 1;
 
     (void)FramegenPipeline::probeImportDecoderAhb(
         ahb,
         static_cast<int64_t>(timestampNs),
-        static_cast<float>(observedInputFps));
+        static_cast<float>(observedInputFps),
+        session);
 
     if (n == 1 || (n % 300) == 0) {
         AHardwareBuffer_Desc desc{};
@@ -134,10 +138,11 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeOnFrameAvailable(
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativeResetFrameCounter(
-        JNIEnv * /* env */, jclass /* clazz */) {
+        JNIEnv * /* env */, jclass /* clazz */, jlong sessionId) {
     const uint64_t prev = g_frameCount.exchange(0, std::memory_order_relaxed);
-    FramegenPipeline::reset();
-    LOGI("frame counter reset (was %llu)", (unsigned long long)prev);
+    FramegenPipeline::reset(static_cast<int64_t>(sessionId));
+    LOGI("frame counter reset (was %llu) session=%lld",
+         (unsigned long long)prev, (long long)sessionId);
 }
 
 extern "C" JNIEXPORT jlongArray JNICALL

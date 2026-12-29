@@ -9,6 +9,9 @@
 #include "rgba_sgsr_upscale.comp.spv.h"
 #include "rgba_sgsr_upscale16f.comp.spv.h"
 #include "rgba_sgsr_upscale10a2.comp.spv.h"
+#include "rgba_copy.comp.spv.h"
+#include "rgba_copy16f.comp.spv.h"
+#include "rgba_copy10a2.comp.spv.h"
 
 #include <algorithm>
 #include <cmath>
@@ -53,6 +56,16 @@ ShaderBlob sgsrShaderForOutputFormat(VkFormat format) {
         return { k_rgba_sgsr_upscale16f_spv, k_rgba_sgsr_upscale16f_spv_size, "rgba_sgsr_upscale16f" };
     }
     return { k_rgba_sgsr_upscale_spv, k_rgba_sgsr_upscale_spv_size, "rgba_sgsr_upscale" };
+}
+
+ShaderBlob copyShaderForOutputFormat(VkFormat format) {
+    if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+        return { k_rgba_copy10a2_spv, k_rgba_copy10a2_spv_size, "rgba_copy10a2" };
+    }
+    if (format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        return { k_rgba_copy16f_spv, k_rgba_copy16f_spv_size, "rgba_copy16f" };
+    }
+    return { k_rgba_copy_spv, k_rgba_copy_spv_size, "rgba_copy" };
 }
 
 EasuPushConstants buildEasuConstants(uint32_t srcWidth,
