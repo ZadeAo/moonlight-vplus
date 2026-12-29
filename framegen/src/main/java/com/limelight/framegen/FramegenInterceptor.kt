@@ -121,6 +121,16 @@ class FramegenInterceptor {
         }
 
         @JvmStatic
+        fun configureUpscaler(upscaler: String?) {
+            if (!isAvailable()) return
+            try {
+                nativeSetUpscaler(if (upscaler == "sgsr") 1 else 0)
+            } catch (t: Throwable) {
+                Log.w(TAG, "failed to configure framegen upscaler", t)
+            }
+        }
+
+        @JvmStatic
         fun configureHdrMode(mode: Int, fullRange: Boolean) {
             if (!isAvailable()) return
             try {
@@ -312,6 +322,9 @@ class FramegenInterceptor {
 
         @JvmStatic
         private external fun nativeSetEngineConfig(engine: Int, frayxelMultiplier: Int, frayxelMode: Int)
+
+        @JvmStatic
+        private external fun nativeSetUpscaler(upscaler: Int)
 
         @JvmStatic
         private external fun nativeSetHdrMode(mode: Int, fullRange: Boolean)

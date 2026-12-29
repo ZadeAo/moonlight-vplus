@@ -59,6 +59,8 @@ constexpr int32_t kEngineFrayxel = 1;
 constexpr int32_t kFrayxelModeStandard = 0;
 constexpr int32_t kFrayxelModeBalanced = 1;
 constexpr int32_t kFrayxelModePerformance = 2;
+constexpr int32_t kUpscalerFsr1 = 0;
+constexpr int32_t kUpscalerSgsr = 1;
 
 constexpr int32_t kDataspaceSrgbFull = static_cast<int32_t>(ADATASPACE_SRGB);
 constexpr int32_t kDataspaceBt2020HlgFull = static_cast<int32_t>(ADATASPACE_BT2020_HLG);
@@ -193,6 +195,7 @@ struct ContextResources {
     VkShaderModule presentShaderModule{VK_NULL_HANDLE};
     VkShaderModule upscaleShaderModule{VK_NULL_HANDLE};
     VkShaderModule upscaleRcasShaderModule{VK_NULL_HANDLE};
+    VkShaderModule sgsrShaderModule{VK_NULL_HANDLE};
 
     // 阶段 3.3a-iii.b.1：首帧到达后才创建的 ycbcr conversion + descriptor 套件 + compute pipeline。
     // conversion 绑 decoder externalFormat，所以必须延后到第一帧才能建。
@@ -214,9 +217,11 @@ struct ContextResources {
     VkPipelineLayout upscalePipelineLayout{VK_NULL_HANDLE};
     VkPipeline upscalePipeline{VK_NULL_HANDLE};
     VkPipeline upscaleRcasPipeline{VK_NULL_HANDLE};
+    VkPipeline sgsrPipeline{VK_NULL_HANDLE};
     VkDescriptorPool upscaleDsPool{VK_NULL_HANDLE};
     VkDescriptorSet upscaleDsSet{VK_NULL_HANDLE};
     VkDescriptorSet upscaleRcasDsSet{VK_NULL_HANDLE};
+    VkDescriptorSet sgsrDsSet{VK_NULL_HANDLE};
     VkCommandBuffer upscaleCmd{VK_NULL_HANDLE};
     VkFence upscaleFence{VK_NULL_HANDLE};
     uint32_t pingPongIndex{0};
@@ -330,6 +335,9 @@ struct ContextResources {
         if (upscaleRcasPipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(ownerDevice, upscaleRcasPipeline, nullptr);
         }
+        if (sgsrPipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(ownerDevice, sgsrPipeline, nullptr);
+        }
         if (pipelineLayout != VK_NULL_HANDLE) {
             vkDestroyPipelineLayout(ownerDevice, pipelineLayout, nullptr);
         }
@@ -362,6 +370,9 @@ struct ContextResources {
         }
         if (upscaleRcasShaderModule != VK_NULL_HANDLE) {
             vkDestroyShaderModule(ownerDevice, upscaleRcasShaderModule, nullptr);
+        }
+        if (sgsrShaderModule != VK_NULL_HANDLE) {
+            vkDestroyShaderModule(ownerDevice, sgsrShaderModule, nullptr);
         }
         if (input0View != VK_NULL_HANDLE) {
             vkDestroyImageView(ownerDevice, input0View, nullptr);
@@ -423,6 +434,7 @@ struct ContextResources {
 std::atomic<int32_t> g_framegenEngine{kEngineLsfg};
 std::atomic<int32_t> g_frayxelMultiplier{2};
 std::atomic<int32_t> g_frayxelMode{0};
+std::atomic<int32_t> g_upscaler{kUpscalerFsr1};
 std::atomic<ProbeState> g_probeState{ProbeState::kUninitialized};
 std::atomic<ContextBootState> g_contextBootState{ContextBootState::kUninitialized};
 std::atomic<bool> g_hdrEnabled{false};
@@ -1850,6 +1862,9 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
         const int32_t engine = g_framegenEngine.load(std::memory_order_acquire) == kEngineFrayxel
             ? kEngineFrayxel
             : kEngineLsfg;
+        // 超分算法在流启动前已确定：只创建所选算法需要的中间图、shader module 与管线。
+        const bool useSgsrUpscale =
+            g_upscaler.load(std::memory_order_acquire) == kUpscalerSgsr;
 
         if (engine == kEngineLsfg) {
             const auto extractStart = std::chrono::steady_clock::now();
@@ -2034,15 +2049,17 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
                 resources->lsfgOutputMemory = lsfgOut.memory;
                 resources->lsfgOutputView = lsfgOut.view;
             }
-            auto fsrIntermediate = createDeviceColorImage(
-                g_vk->device,
-                g_vk->memProps,
-                resources->presentWidth,
-                resources->presentHeight,
-                resources->vkFormat);
-            resources->fsrIntermediateImage = fsrIntermediate.image;
-            resources->fsrIntermediateMemory = fsrIntermediate.memory;
-            resources->fsrIntermediateView = fsrIntermediate.view;
+            if (!useSgsrUpscale) {
+                auto fsrIntermediate = createDeviceColorImage(
+                    g_vk->device,
+                    g_vk->memProps,
+                    resources->presentWidth,
+                    resources->presentHeight,
+                    resources->vkFormat);
+                resources->fsrIntermediateImage = fsrIntermediate.image;
+                resources->fsrIntermediateMemory = fsrIntermediate.memory;
+                resources->fsrIntermediateView = fsrIntermediate.view;
+            }
         }
         const auto ownedImportEnd = std::chrono::steady_clock::now();
         LOGI("stage3.2 bootstrap timing: importOwnedRgbaAhb=%lldms total=%lldms",
@@ -2088,21 +2105,36 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
                 }
             }
         }
-        {
-            const auto shader = FsrUpscaler::easuShaderForIntermediateFormat(resources->vkFormat);
-            VkShaderModuleCreateInfo smCi{
-                .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                .pNext = nullptr,
-                .flags = 0,
-                .codeSize = shader.size,
-                .pCode = shader.code,
-            };
-            if (vkCreateShaderModule(g_vk->device, &smCi, nullptr, &resources->upscaleShaderModule) != VK_SUCCESS) {
-                throw std::runtime_error(std::string("vkCreateShaderModule (") + shader.name + ") failed");
+        if (!useSgsrUpscale) {
+            {
+                const auto shader = FsrUpscaler::easuShaderForIntermediateFormat(resources->vkFormat);
+                VkShaderModuleCreateInfo smCi{
+                    .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .codeSize = shader.size,
+                    .pCode = shader.code,
+                };
+                if (vkCreateShaderModule(g_vk->device, &smCi, nullptr, &resources->upscaleShaderModule) != VK_SUCCESS) {
+                    throw std::runtime_error(std::string("vkCreateShaderModule (") + shader.name + ") failed");
+                }
             }
-        }
-        {
-            const auto shader = FsrUpscaler::rcasShaderForOutputFormat(resources->presentVkFormat);
+            {
+                const auto shader = FsrUpscaler::rcasShaderForOutputFormat(resources->presentVkFormat);
+                VkShaderModuleCreateInfo smCi{
+                    .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .codeSize = shader.size,
+                    .pCode = shader.code,
+                };
+                if (vkCreateShaderModule(g_vk->device, &smCi, nullptr,
+                                         &resources->upscaleRcasShaderModule) != VK_SUCCESS) {
+                    throw std::runtime_error(std::string("vkCreateShaderModule (") + shader.name + ") failed");
+                }
+            }
+        } else {
+            const auto shader = FsrUpscaler::sgsrShaderForOutputFormat(resources->presentVkFormat);
             VkShaderModuleCreateInfo smCi{
                 .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                 .pNext = nullptr,
@@ -2111,7 +2143,7 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
                 .pCode = shader.code,
             };
             if (vkCreateShaderModule(g_vk->device, &smCi, nullptr,
-                                     &resources->upscaleRcasShaderModule) != VK_SUCCESS) {
+                                     &resources->sgsrShaderModule) != VK_SUCCESS) {
                 throw std::runtime_error(std::string("vkCreateShaderModule (") + shader.name + ") failed");
             }
         }
@@ -2273,6 +2305,14 @@ void setEngineConfig(int32_t engine, int32_t frayxelMultiplier, int32_t frayxelM
         LOGI("setEngineConfig: engine=%d mult=%d mode=%d (prev engine=%d mult=%d mode=%d)",
              clampedEngine, clampedMultiplier, clampedMode,
              prevEngine, prevMultiplier, prevMode);
+    }
+}
+
+void setUpscaler(int32_t upscaler) {
+    const int32_t clamped = upscaler == kUpscalerSgsr ? kUpscalerSgsr : kUpscalerFsr1;
+    const int32_t prev = g_upscaler.exchange(clamped, std::memory_order_acq_rel);
+    if (prev != clamped) {
+        LOGI("setUpscaler: %d -> %d (effective on next bootstrap)", prev, clamped);
     }
 }
 
@@ -2685,24 +2725,33 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         }
         return true;
     };
-    if (!createUpscalePipeline(g_context->upscaleShaderModule,
-                               &g_context->upscalePipeline,
-                               "fsr-easu") ||
-        !createUpscalePipeline(g_context->upscaleRcasShaderModule,
-                               &g_context->upscaleRcasPipeline,
-                               "fsr-rcas")) {
+    const bool useSgsrUpscale =
+        g_upscaler.load(std::memory_order_acquire) == kUpscalerSgsr;
+    if (useSgsrUpscale) {
+        if (!createUpscalePipeline(g_context->sgsrShaderModule,
+                                   &g_context->sgsrPipeline,
+                                   "sgsr-upscale")) {
+            return false;
+        }
+    } else if (!createUpscalePipeline(g_context->upscaleShaderModule,
+                                      &g_context->upscalePipeline,
+                                      "fsr-easu") ||
+               !createUpscalePipeline(g_context->upscaleRcasShaderModule,
+                                      &g_context->upscaleRcasPipeline,
+                                      "fsr-rcas")) {
         return false;
     }
 
+    const uint32_t upscaleSetCount = useSgsrUpscale ? 1U : 2U;
     VkDescriptorPoolSize upscalePoolSizes[2]{
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, upscaleSetCount },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, upscaleSetCount },
     };
     VkDescriptorPoolCreateInfo upscaleDpCi{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
-        .maxSets = 2,
+        .maxSets = upscaleSetCount,
         .poolSizeCount = 2,
         .pPoolSizes = upscalePoolSizes,
     };
@@ -2719,15 +2768,19 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .pNext = nullptr,
         .descriptorPool = g_context->upscaleDsPool,
-        .descriptorSetCount = 2,
+        .descriptorSetCount = upscaleSetCount,
         .pSetLayouts = upscaleSetLayouts,
     };
     if (vkAllocateDescriptorSets(device, &upscaleDsAi, upscaleSets) != VK_SUCCESS) {
         LOGE("stage3.3u: vkAllocateDescriptorSets failed");
         return false;
     }
-    g_context->upscaleDsSet = upscaleSets[0];
-    g_context->upscaleRcasDsSet = upscaleSets[1];
+    if (useSgsrUpscale) {
+        g_context->sgsrDsSet = upscaleSets[0];
+    } else {
+        g_context->upscaleDsSet = upscaleSets[0];
+        g_context->upscaleRcasDsSet = upscaleSets[1];
+    }
 
     VkDescriptorImageInfo upscaleInfos[4]{
         { g_context->rgbaSampler, g_context->lsfgOutputView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
@@ -2737,24 +2790,44 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     };
     VkWriteDescriptorSet upscaleWrites[4]{};
     uint32_t upscaleWriteCount = 0;
-    for (uint32_t i = 0; i < 2; ++i) {
-        // Frayxel 引擎不 import lsfgOutputView；EASU 源图由 upscaleImageFromLocked 首次派发前写入。
-        if (i != 0 || g_context->lsfgOutputView != VK_NULL_HANDLE) {
+    if (useSgsrUpscale) {
+        // SGSR 单趟直出：binding 0 = 源图（运行时按中间帧重写），binding 1 = interpOutput。
+        if (g_context->lsfgOutputView != VK_NULL_HANDLE) {
             VkWriteDescriptorSet& srcWrite = upscaleWrites[upscaleWriteCount++];
             srcWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            srcWrite.dstSet = upscaleSets[i];
+            srcWrite.dstSet = upscaleSets[0];
             srcWrite.dstBinding = 0;
             srcWrite.descriptorCount = 1;
             srcWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            srcWrite.pImageInfo = &upscaleInfos[i * 2];
+            srcWrite.pImageInfo = &upscaleInfos[0];
         }
         VkWriteDescriptorSet& dstWrite = upscaleWrites[upscaleWriteCount++];
         dstWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        dstWrite.dstSet = upscaleSets[i];
+        dstWrite.dstSet = upscaleSets[0];
         dstWrite.dstBinding = 1;
         dstWrite.descriptorCount = 1;
         dstWrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        dstWrite.pImageInfo = &upscaleInfos[(i * 2) + 1];
+        dstWrite.pImageInfo = &upscaleInfos[3];
+    } else {
+        for (uint32_t i = 0; i < 2; ++i) {
+            // Frayxel 引擎不 import lsfgOutputView；EASU 源图由 upscaleImageFromLocked 首次派发前写入。
+            if (i != 0 || g_context->lsfgOutputView != VK_NULL_HANDLE) {
+                VkWriteDescriptorSet& srcWrite = upscaleWrites[upscaleWriteCount++];
+                srcWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                srcWrite.dstSet = upscaleSets[i];
+                srcWrite.dstBinding = 0;
+                srcWrite.descriptorCount = 1;
+                srcWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                srcWrite.pImageInfo = &upscaleInfos[i * 2];
+            }
+            VkWriteDescriptorSet& dstWrite = upscaleWrites[upscaleWriteCount++];
+            dstWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            dstWrite.dstSet = upscaleSets[i];
+            dstWrite.dstBinding = 1;
+            dstWrite.descriptorCount = 1;
+            dstWrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            dstWrite.pImageInfo = &upscaleInfos[(i * 2) + 1];
+        }
     }
     vkUpdateDescriptorSets(device, upscaleWriteCount, upscaleWrites, 0, nullptr);
 
@@ -2770,11 +2843,13 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
          g_context->hdrMode,
          static_cast<int>(g_context->hdrFullRange),
          static_cast<int>(cvtCi.chromaFilter));
-    LOGI("stage3.3u: rgba upscale pipeline ready src=%ux%u mid=%ux%u dst=%ux%u filter=fsr1-easu+rcas sharp=%.2f",
+    LOGI("stage3.3u: rgba upscale pipeline ready src=%ux%u mid=%ux%u dst=%ux%u filter=fsr1-easu+rcas sharp=%.2f sgsr=%d selected=%s",
          g_context->width, g_context->height,
          g_context->presentWidth, g_context->presentHeight,
          g_context->presentWidth, g_context->presentHeight,
-         static_cast<double>(FsrUpscaler::kDefaultRcasSharpnessStops));
+         static_cast<double>(FsrUpscaler::kDefaultRcasSharpnessStops),
+         static_cast<int>(g_context->sgsrPipeline != VK_NULL_HANDLE),
+         g_upscaler.load(std::memory_order_acquire) == kUpscalerSgsr ? "sgsr" : "fsr1");
     return true;
 }
 
@@ -3002,11 +3077,17 @@ bool upscaleImageFromLocked(VkImage srcImage,
         *outWaitMs = -1;
     }
     if (g_context == nullptr || g_vk == nullptr ||
-        srcImage == VK_NULL_HANDLE || srcView == VK_NULL_HANDLE ||
-        g_context->upscalePipeline == VK_NULL_HANDLE ||
-        g_context->upscaleRcasPipeline == VK_NULL_HANDLE ||
-        g_context->upscaleDsSet == VK_NULL_HANDLE ||
-        g_context->upscaleRcasDsSet == VK_NULL_HANDLE) {
+        srcImage == VK_NULL_HANDLE || srcView == VK_NULL_HANDLE) {
+        return false;
+    }
+    const bool useSgsr = g_upscaler.load(std::memory_order_acquire) == kUpscalerSgsr;
+    const bool upscaleObjectsReady = useSgsr
+        ? (g_context->sgsrPipeline != VK_NULL_HANDLE && g_context->sgsrDsSet != VK_NULL_HANDLE)
+        : (g_context->upscalePipeline != VK_NULL_HANDLE &&
+           g_context->upscaleRcasPipeline != VK_NULL_HANDLE &&
+           g_context->upscaleDsSet != VK_NULL_HANDLE &&
+           g_context->upscaleRcasDsSet != VK_NULL_HANDLE);
+    if (!upscaleObjectsReady) {
         return false;
     }
     if (!ensureUpscaleObjectsLocked()) {
@@ -3019,7 +3100,7 @@ bool upscaleImageFromLocked(VkImage srcImage,
     vkResetCommandBuffer(cmd, 0);
     vkResetFences(device, 1, &fence);
 
-    // 重新绑定 EASU 的源图：LSFG 固定写 lsfgOutputImage，Frayxel 每次取 validMask 里的中间帧。
+    // 重新绑定源图：LSFG 固定写 lsfgOutputImage，Frayxel 每次取 validMask 里的中间帧。
     VkDescriptorImageInfo srcInfo{
         .sampler = g_context->rgbaSampler,
         .imageView = srcView,
@@ -3028,7 +3109,7 @@ bool upscaleImageFromLocked(VkImage srcImage,
     VkWriteDescriptorSet srcWrite{
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         .pNext = nullptr,
-        .dstSet = g_context->upscaleDsSet,
+        .dstSet = useSgsr ? g_context->sgsrDsSet : g_context->upscaleDsSet,
         .dstBinding = 0,
         .dstArrayElement = 0,
         .descriptorCount = 1,
@@ -3060,25 +3141,25 @@ bool upscaleImageFromLocked(VkImage srcImage,
     barriers[0].image = srcImage;
     barriers[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-    barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barriers[1].srcAccessMask = 0;
-    barriers[1].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    barriers[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barriers[1].image = g_context->fsrIntermediateImage;
-    barriers[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-    barriers[2].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barriers[2].srcAccessMask = 0;
-    barriers[2].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    barriers[2].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    barriers[2].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    barriers[2].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barriers[2].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barriers[2].image = g_context->interpOutputImage;
-    barriers[2].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    uint32_t barrierCount = 1;
+    auto appendWriteBarrier = [&](VkImage image) {
+        VkImageMemoryBarrier& b = barriers[barrierCount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    };
+    if (!useSgsr) {
+        // FSR1 两趟：EASU 写 fsrIntermediate，RCAS 写 interpOutput。
+        appendWriteBarrier(g_context->fsrIntermediateImage);
+    }
+    // FSR1 的 RCAS 与 SGSR 单趟均写 interpOutput。
+    appendWriteBarrier(g_context->interpOutputImage);
 
     vkCmdPipelineBarrier(cmd,
                          externalSource ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
@@ -3087,51 +3168,69 @@ bool upscaleImageFromLocked(VkImage srcImage,
                          0,
                          0, nullptr,
                          0, nullptr,
-                         3, barriers);
+                         barrierCount, barriers);
 
-    const FsrUpscaler::EasuPushConstants easuConstants = FsrUpscaler::buildEasuConstants(
-        g_context->width,
-        g_context->height,
-        g_context->presentWidth,
-        g_context->presentHeight);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_context->upscalePipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                            g_context->upscalePipelineLayout, 0, 1, &g_context->upscaleDsSet,
-                            0, nullptr);
-    vkCmdPushConstants(cmd, g_context->upscalePipelineLayout,
-                       VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                       sizeof(easuConstants), &easuConstants);
     const uint32_t gx = FsrUpscaler::dispatchGroupCount(g_context->presentWidth);
     const uint32_t gy = FsrUpscaler::dispatchGroupCount(g_context->presentHeight);
-    vkCmdDispatch(cmd, gx, gy, 1);
+    if (useSgsr) {
+        const FsrUpscaler::SgsrPushConstants sgsrConstants = FsrUpscaler::buildSgsrConstants(
+            g_context->width,
+            g_context->height,
+            g_context->presentWidth,
+            g_context->presentHeight);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_context->sgsrPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                g_context->upscalePipelineLayout, 0, 1, &g_context->sgsrDsSet,
+                                0, nullptr);
+        vkCmdPushConstants(cmd, g_context->upscalePipelineLayout,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           sizeof(sgsrConstants), &sgsrConstants);
+        vkCmdDispatch(cmd,
+                      FsrUpscaler::sgsrDispatchGroupCount(g_context->presentWidth),
+                      FsrUpscaler::sgsrDispatchGroupCount(g_context->presentHeight), 1);
+    } else {
+        const FsrUpscaler::EasuPushConstants easuConstants = FsrUpscaler::buildEasuConstants(
+            g_context->width,
+            g_context->height,
+            g_context->presentWidth,
+            g_context->presentHeight);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_context->upscalePipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                g_context->upscalePipelineLayout, 0, 1, &g_context->upscaleDsSet,
+                                0, nullptr);
+        vkCmdPushConstants(cmd, g_context->upscalePipelineLayout,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           sizeof(easuConstants), &easuConstants);
+        vkCmdDispatch(cmd, gx, gy, 1);
 
-    VkImageMemoryBarrier rcasBarrier{};
-    rcasBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    rcasBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    rcasBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    rcasBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    rcasBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    rcasBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    rcasBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    rcasBarrier.image = g_context->fsrIntermediateImage;
-    rcasBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdPipelineBarrier(cmd,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0,
-                         0, nullptr,
-                         0, nullptr,
-                         1, &rcasBarrier);
+        VkImageMemoryBarrier rcasBarrier{};
+        rcasBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        rcasBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        rcasBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        rcasBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rcasBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        rcasBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        rcasBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        rcasBarrier.image = g_context->fsrIntermediateImage;
+        rcasBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0,
+                             0, nullptr,
+                             0, nullptr,
+                             1, &rcasBarrier);
 
-    const FsrUpscaler::RcasPushConstants rcasConstants = FsrUpscaler::buildRcasConstants();
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_context->upscaleRcasPipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                            g_context->upscalePipelineLayout, 0, 1,
-                            &g_context->upscaleRcasDsSet, 0, nullptr);
-    vkCmdPushConstants(cmd, g_context->upscalePipelineLayout,
-                       VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                       sizeof(rcasConstants), &rcasConstants);
-    vkCmdDispatch(cmd, gx, gy, 1);
+        const FsrUpscaler::RcasPushConstants rcasConstants = FsrUpscaler::buildRcasConstants();
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_context->upscaleRcasPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                g_context->upscalePipelineLayout, 0, 1,
+                                &g_context->upscaleRcasDsSet, 0, nullptr);
+        vkCmdPushConstants(cmd, g_context->upscalePipelineLayout,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           sizeof(rcasConstants), &rcasConstants);
+        vkCmdDispatch(cmd, gx, gy, 1);
+    }
 
     VkImageMemoryBarrier releaseBarrier{};
     releaseBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -3188,10 +3287,11 @@ bool upscaleImageFromLocked(VkImage srcImage,
         return false;
     }
     if (logThisFrame || waitMs >= 4) {
-        LOGI("stage3.3u: upscale ok wait=%lldms src=%ux%u dst=%ux%u",
+        LOGI("stage3.3u: upscale ok wait=%lldms src=%ux%u dst=%ux%u upscaler=%s",
              static_cast<long long>(waitMs),
              g_context->width, g_context->height,
-             g_context->presentWidth, g_context->presentHeight);
+             g_context->presentWidth, g_context->presentHeight,
+             useSgsr ? "sgsr" : "fsr1");
     }
     return true;
 }

@@ -205,6 +205,12 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeSetEngineConfig(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_framegen_FramegenInterceptor_nativeSetUpscaler(
+        JNIEnv * /*env*/, jclass /* clazz */, jint upscaler) {
+    FramegenPipeline::setUpscaler(static_cast<int32_t>(upscaler));
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativeSetHdrMode(
         JNIEnv * /*env*/, jclass /* clazz */, jint mode, jboolean fullRange) {
     FramegenPipeline::setHdrMode(

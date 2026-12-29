@@ -6,6 +6,9 @@
 #include "rgba_fsr_rcas.comp.spv.h"
 #include "rgba_fsr_rcas16f.comp.spv.h"
 #include "rgba_fsr_rcas10a2.comp.spv.h"
+#include "rgba_sgsr_upscale.comp.spv.h"
+#include "rgba_sgsr_upscale16f.comp.spv.h"
+#include "rgba_sgsr_upscale10a2.comp.spv.h"
 
 #include <algorithm>
 #include <cmath>
@@ -40,6 +43,16 @@ ShaderBlob rcasShaderForOutputFormat(VkFormat format) {
         return { k_rgba_fsr_rcas16f_spv, k_rgba_fsr_rcas16f_spv_size, "rgba_fsr_rcas16f" };
     }
     return { k_rgba_fsr_rcas_spv, k_rgba_fsr_rcas_spv_size, "rgba_fsr_rcas" };
+}
+
+ShaderBlob sgsrShaderForOutputFormat(VkFormat format) {
+    if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+        return { k_rgba_sgsr_upscale10a2_spv, k_rgba_sgsr_upscale10a2_spv_size, "rgba_sgsr_upscale10a2" };
+    }
+    if (format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        return { k_rgba_sgsr_upscale16f_spv, k_rgba_sgsr_upscale16f_spv_size, "rgba_sgsr_upscale16f" };
+    }
+    return { k_rgba_sgsr_upscale_spv, k_rgba_sgsr_upscale_spv_size, "rgba_sgsr_upscale" };
 }
 
 EasuPushConstants buildEasuConstants(uint32_t srcWidth,
@@ -80,6 +93,22 @@ RcasPushConstants buildRcasConstants(float sharpnessStops) {
     return c;
 }
 
+SgsrPushConstants buildSgsrConstants(uint32_t srcWidth,
+                                     uint32_t srcHeight,
+                                     uint32_t dstWidth,
+                                     uint32_t dstHeight) {
+    const float inputW = static_cast<float>(std::max(srcWidth, 1U));
+    const float inputH = static_cast<float>(std::max(srcHeight, 1U));
+    SgsrPushConstants c{};
+    c.viewportInfo[0] = floatBits(1.0F / inputW);
+    c.viewportInfo[1] = floatBits(1.0F / inputH);
+    c.viewportInfo[2] = floatBits(inputW);
+    c.viewportInfo[3] = floatBits(inputH);
+    c.dstWidth = dstWidth;
+    c.dstHeight = dstHeight;
+    return c;
+}
+
 VkPushConstantRange pushConstantRange() {
     return {
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -90,6 +119,10 @@ VkPushConstantRange pushConstantRange() {
 
 uint32_t dispatchGroupCount(uint32_t pixels) {
     return (pixels + (kWorkRegionDim - 1U)) / kWorkRegionDim;
+}
+
+uint32_t sgsrDispatchGroupCount(uint32_t pixels) {
+    return (pixels + (kSgsrWorkRegionDim - 1U)) / kSgsrWorkRegionDim;
 }
 
 } // namespace FramegenPipeline::FsrUpscaler

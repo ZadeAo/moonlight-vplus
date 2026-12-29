@@ -1824,6 +1824,10 @@
     <string name="summary_framegen_adaptive_enabled">网络丢帧或实际帧率不稳时，启用插帧补偿到接近当前目标帧率；不要求串流帧率设为 60 FPS。</string>
     <string name="title_framegen_quality_preset">插帧画质</string>
     <string name="summary_framegen_quality_preset">按串流分辨率比例缩放插帧渲染分辨率。</string>
+    <string name="title_framegen_upscaler">超分算法</string>
+    <string name="summary_framegen_upscaler">将生成帧放大到呈现分辨率时使用的算法。</string>
+    <string name="framegen_upscaler_fsr1">FSR 1.0（EASU + RCAS）</string>
+    <string name="framegen_upscaler_sgsr">SGSR 1（骁龙 GSR）</string>
     <string name="framegen_quality_performance">性能优先（25%，推荐）</string>
     <string name="framegen_quality_balanced">均衡（50%）</string>
     <string name="framegen_quality_clarity">清晰优先（75%）</string>

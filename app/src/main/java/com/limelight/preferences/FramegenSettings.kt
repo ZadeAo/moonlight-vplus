@@ -11,6 +11,7 @@ object FramegenSettings {
     const val PREF_FRAYXEL_MULTIPLIER = "list_framegen_frayxel_multiplier"
     const val PREF_FRAYXEL_MODE = "list_framegen_frayxel_mode"
     const val PREF_QUALITY_PRESET = "list_framegen_quality_preset"
+    const val PREF_UPSCALER = "list_framegen_upscaler"
     const val PREF_INTERNAL_WIDTH = "seekbar_framegen_internal_width"
     const val PREF_SLOW_THRESHOLD_MS = "seekbar_framegen_slow_threshold_ms"
     const val PREF_PRESENT_REAL_FIRST = "checkbox_framegen_present_real_first"
@@ -22,6 +23,9 @@ object FramegenSettings {
     const val FRAYXEL_MODE_STANDARD = "standard"
     const val FRAYXEL_MODE_BALANCED = "balanced"
     const val FRAYXEL_MODE_PERFORMANCE = "performance"
+
+    const val UPSCALER_FSR1 = "fsr1"
+    const val UPSCALER_SGSR = "sgsr"
 
     const val QUALITY_PERFORMANCE = "performance"
     const val QUALITY_BALANCED = "balanced"
@@ -74,6 +78,12 @@ object FramegenSettings {
             FRAYXEL_MODE_PERFORMANCE -> 2
             else -> 0
         }
+
+    /** Upscaler for generated frames: FSR 1.0 (EASU + RCAS) or SGSR 1. */
+    fun upscaler(prefs: SharedPreferences): String =
+        prefs.getString(PREF_UPSCALER, null)
+            ?.takeIf { it == UPSCALER_FSR1 || it == UPSCALER_SGSR }
+            ?: UPSCALER_FSR1
 
     fun resolveLosslessDllPath(prefs: SharedPreferences): String? {
         val path = prefs.getString(PREF_LOSSLESS_DLL_STAGED_PATH, null)

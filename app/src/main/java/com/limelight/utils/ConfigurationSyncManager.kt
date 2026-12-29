@@ -3477,6 +3477,7 @@ class ConfigurationSyncManager(private val context: Context) {
             "list_framegen_frayxel_multiplier",
             "list_framegen_frayxel_mode",
             "list_framegen_quality_preset",
+            "list_framegen_upscaler",
             "list_game_rumble_mode",
             "list_hdr_mode",
             "list_hevc_low_latency_mode",

@@ -1250,6 +1250,10 @@
     <string name="summary_framegen_adaptive_enabled">Генерация кадров при потерях пакетов и нестабильной доставке для удержания целевого FPS. Не требует установки 60 FPS.</string>
     <string name="title_framegen_quality_preset">Качество генерации</string>
     <string name="summary_framegen_quality_preset">Разрешение генерации относительно размера трансляции.</string>
+    <string name="title_framegen_upscaler">Апскейлер</string>
+    <string name="summary_framegen_upscaler">Алгоритм масштабирования сгенерированных кадров до разрешения вывода.</string>
+    <string name="framegen_upscaler_fsr1">FSR 1.0 (EASU + RCAS)</string>
+    <string name="framegen_upscaler_sgsr">SGSR 1 (Snapdragon GSR)</string>
     <string name="framegen_quality_performance">Скорость (25%, рекомендуется)</string>
     <string name="framegen_quality_balanced">Баланс (50%)</string>
     <string name="framegen_quality_clarity">Чёткость (75%)</string>

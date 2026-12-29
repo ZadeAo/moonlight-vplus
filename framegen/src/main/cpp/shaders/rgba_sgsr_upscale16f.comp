@@ -1,0 +1,4 @@
+#version 450
+
+#define SGSR_OUTPUT_FORMAT rgba16f
+#include "sgsr_upscale_common.glsl"

@@ -523,6 +523,10 @@
     <string name="summary_framegen_adaptive_enabled">網路丟幀或實際幀率不穩時，啟用插幀補償到接近目前目標幀率；不要求串流幀率設為 60 FPS。</string>
     <string name="title_framegen_quality_preset">插幀畫質</string>
     <string name="summary_framegen_quality_preset">按串流解析度比例縮放插幀渲染解析度。</string>
+    <string name="title_framegen_upscaler">超分演算法</string>
+    <string name="summary_framegen_upscaler">將生成幀放大到呈現解析度時使用的演算法。</string>
+    <string name="framegen_upscaler_fsr1">FSR 1.0（EASU + RCAS）</string>
+    <string name="framegen_upscaler_sgsr">SGSR 1（Snapdragon GSR）</string>
     <string name="framegen_quality_performance">性能優先（25%，推薦）</string>
     <string name="framegen_quality_balanced">均衡（50%）</string>
     <string name="framegen_quality_clarity">清晰優先（75%）</string>

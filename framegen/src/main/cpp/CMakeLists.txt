@@ -145,6 +145,9 @@ framegen_compile_shader(rgba_fsr_easu10a2)
 framegen_compile_shader(rgba_fsr_rcas)
 framegen_compile_shader(rgba_fsr_rcas16f)
 framegen_compile_shader(rgba_fsr_rcas10a2)
+framegen_compile_shader(rgba_sgsr_upscale)
+framegen_compile_shader(rgba_sgsr_upscale16f)
+framegen_compile_shader(rgba_sgsr_upscale10a2)
 
 target_include_directories(moonlight-framegen PRIVATE "${SHADER_GEN_DIR}")
 

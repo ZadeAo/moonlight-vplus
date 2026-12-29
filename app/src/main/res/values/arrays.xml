@@ -643,6 +643,14 @@
         <item>balanced</item>
         <item>performance</item>
     </string-array>
+    <string-array name="framegen_upscaler_names">
+        <item>@string/framegen_upscaler_fsr1</item>
+        <item>@string/framegen_upscaler_sgsr</item>
+    </string-array>
+    <string-array name="framegen_upscaler_values" translatable="false">
+        <item>fsr1</item>
+        <item>sgsr</item>
+    </string-array>
 
     <!-- Float Ball Gesture Actions -->
     <string-array name="float_ball_action_names">
