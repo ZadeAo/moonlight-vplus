@@ -162,6 +162,7 @@ struct VulkanContext {
 // 分属两个线程的提交与入队必须各自串行化。
 std::mutex g_queueSubmitMutex;
 std::mutex g_enqueueMutex;
+std::atomic<bool> g_gpuTimedOut{false};
 
 // 用“空提交 + fence”探测队列是否空闲，避免 vkDeviceWaitIdle/vkQueueWaitIdle
 // 在 GPU/驱动挂死时无限阻塞调用线程（共享 executor 或持 g_contextMutex 的线程）。
@@ -172,11 +173,15 @@ bool waitQueueIdleWithTimeout(VkDevice device,
     if (device == VK_NULL_HANDLE || queue == VK_NULL_HANDLE) {
         return true;
     }
+    if (g_gpuTimedOut.load(std::memory_order_acquire)) {
+        return false;
+    }
     VkFence fence = VK_NULL_HANDLE;
     VkFenceCreateInfo fenceCi{};
     fenceCi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     if (vkCreateFence(device, &fenceCi, nullptr, &fence) != VK_SUCCESS) {
         LOGW("%s: vkCreateFence failed; skipped GPU idle wait", reason);
+        g_gpuTimedOut.store(true, std::memory_order_release);
         return false;
     }
     VkSubmitInfo emptySi{};
@@ -187,17 +192,29 @@ bool waitQueueIdleWithTimeout(VkDevice device,
         submitRc = vkQueueSubmit(queue, 1, &emptySi, fence);
     }
     bool idle = false;
+    bool destroyFence = true;
     if (submitRc == VK_SUCCESS) {
         const VkResult waitRc = vkWaitForFences(device, 1, &fence, VK_TRUE, timeoutNs);
         idle = (waitRc == VK_SUCCESS);
         if (!idle) {
-            LOGE("%s: GPU idle wait timed out after %llums res=%d; treating GPU as stalled",
+            LOGW("%s: GPU idle wait timed out after %llums res=%d; treating GPU as stalled",
                  reason, static_cast<unsigned long long>(timeoutNs / 1'000'000ULL), waitRc);
+            g_gpuTimedOut.store(true, std::memory_order_release);
+            // fence 仍被未完成的队列提交引用，销毁会违反 Vulkan 生命周期规则；故意泄漏它。
+            destroyFence = false;
         }
     } else {
-        LOGE("%s: queue idle probe submit failed res=%d", reason, submitRc);
+        LOGE("%s: queue idle probe submit failed res=%d; treating GPU as stalled",
+             reason, submitRc);
+        // 提交失败（如 OOM/DEVICE_LOST）不代表此前提交已执行完，保守按停滞处理，
+        // 让后续清理统一走泄漏降级路径，避免销毁在途资源。
+        g_gpuTimedOut.store(true, std::memory_order_release);
     }
-    vkDestroyFence(device, fence, nullptr);
+    if (destroyFence) {
+        vkDestroyFence(device, fence, nullptr);
+    } else {
+        LOGW("%s: leaking pending fence to avoid destroying in-flight submission", reason);
+    }
     return idle;
 }
 
@@ -353,8 +370,26 @@ struct ContextResources {
         }
         if (ownerDevice != VK_NULL_HANDLE) {
             // 若消费线程曾因 fence 超时提前退出，销毁流/图像前需保证 GPU 已空闲。
-            waitQueueIdleWithTimeout(ownerDevice, ownerQueue, 1'000'000'000ULL,
-                                     "context destructor");
+            const bool idle = waitQueueIdleWithTimeout(ownerDevice, ownerQueue,
+                                                       1'000'000'000ULL,
+                                                       "context destructor");
+            if (!idle) {
+                LOGW("context destructor: GPU stalled; leaking context resources instead of "
+                     "destroying in-flight Vulkan/AHB handles");
+                // 释放 unique_ptr 的所有权（故意泄漏 AHB），避免成员析构回收仍在使用的资源。
+                input0.release();
+                input1.release();
+                realOutput.release();
+                realOutput1.release();
+                interpOutput.release();
+                for (auto& output : outputs) {
+                    output.release();
+                }
+                for (auto& import : decoderImports) {
+                    import.ahb.release();
+                }
+                return;
+            }
         }
         if (fxStream != nullptr && fxApi.destroy != nullptr) {
             if (ownerDevice != VK_NULL_HANDLE && ownerInstance != VK_NULL_HANDLE &&
@@ -1797,8 +1832,16 @@ void destroyFrayxelStreamLocked(ContextResources& resources) {
     if (resources.fxStream != nullptr && resources.fxApi.destroy != nullptr) {
         if (resources.ownerDevice != VK_NULL_HANDLE) {
             // 消费线程可能因 fence 超时/retire 失败提前退出，销毁流内部资源前先等 GPU 空闲。
-            waitQueueIdleWithTimeout(resources.ownerDevice, resources.ownerQueue,
-                                     1'000'000'000ULL, "destroy frayxel stream");
+            const bool idle = waitQueueIdleWithTimeout(resources.ownerDevice,
+                                                       resources.ownerQueue,
+                                                       1'000'000'000ULL,
+                                                       "destroy frayxel stream");
+            if (!idle) {
+                LOGW("destroy frayxel stream: GPU stalled; leaking stream");
+                resources.fxStream = nullptr;
+                resources.fxApiReady = false;
+                return;
+            }
         }
         if (resources.ownerDevice != VK_NULL_HANDLE && resources.ownerInstance != VK_NULL_HANDLE &&
             resources.ownerGipa != nullptr) {
@@ -1835,6 +1878,29 @@ void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
             : (g_vk != nullptr ? g_vk->queue : VK_NULL_HANDLE);
         waitQueueIdleWithTimeout(device, queue, 1'000'000'000ULL,
                                  "release frayxel async extras");
+    }
+    if (g_gpuTimedOut.load(std::memory_order_acquire)) {
+        LOGW("release frayxel async extras: GPU stalled; leaking async extras");
+        resources.realOutput1View = VK_NULL_HANDLE;
+        resources.realOutput1Image = VK_NULL_HANDLE;
+        resources.realOutput1Memory = VK_NULL_HANDLE;
+        resources.input1View = VK_NULL_HANDLE;
+        resources.input1Image = VK_NULL_HANDLE;
+        resources.input1Memory = VK_NULL_HANDLE;
+        for (int i = 0; i < FX_MAX_OUTPUTS; ++i) {
+            resources.fxAsyncOutViews[i] = VK_NULL_HANDLE;
+            resources.fxAsyncOutImages[i] = VK_NULL_HANDLE;
+            resources.fxAsyncOutMemories[i] = VK_NULL_HANDLE;
+        }
+        for (auto& cmd : resources.fxAsyncCmds) {
+            cmd = VK_NULL_HANDLE;
+        }
+        resources.dsSets[1] = VK_NULL_HANDLE;
+        resources.dsSets[3] = VK_NULL_HANDLE;
+        resources.input1.release();
+        resources.realOutput1.release();
+        resources.fxAsyncEnabled = false;
+        return;
     }
     if (device != VK_NULL_HANDLE) {
         if (resources.realOutput1View != VK_NULL_HANDLE) {
@@ -2159,6 +2225,7 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         if (g_vk == nullptr) {
             const auto t0 = std::chrono::steady_clock::now();
             g_vk = buildVulkanContext();
+            g_gpuTimedOut.store(false, std::memory_order_release);
             const auto t1 = std::chrono::steady_clock::now();
             LOGI("stage3.2 bootstrap timing: buildVulkan=%lldms total=%lldms",
                  static_cast<long long>(elapsedMs(t0, t1)),
@@ -2561,11 +2628,17 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
             LSFG_3_1::finalize();
         }
         g_context.reset();
+        bool vkIdle = true;
         if (g_vk != nullptr && g_vk->device != VK_NULL_HANDLE) {
-            waitQueueIdleWithTimeout(g_vk->device, g_vk->queue, 1'000'000'000ULL,
-                                     "bootstrap cleanup");
+            vkIdle = waitQueueIdleWithTimeout(g_vk->device, g_vk->queue,
+                                              1'000'000'000ULL, "bootstrap cleanup");
         }
-        g_vk.reset();
+        if (vkIdle) {
+            g_vk.reset();
+        } else {
+            LOGW("bootstrap cleanup: GPU stalled; leaking Vulkan device");
+            g_vk.release();
+        }
         g_contextBootState.store(ContextBootState::kFailed, std::memory_order_release);
         return false;
     }
@@ -2656,11 +2729,17 @@ void reset(int64_t sessionId) {
         LSFG_3_1::finalize();
     }
     g_context.reset();
+    bool vkIdle = true;
     if (g_vk != nullptr && g_vk->device != VK_NULL_HANDLE) {
-        waitQueueIdleWithTimeout(g_vk->device, g_vk->queue, 1'000'000'000ULL,
-                                 "reset");
+        vkIdle = waitQueueIdleWithTimeout(g_vk->device, g_vk->queue,
+                                          1'000'000'000ULL, "reset");
     }
-    g_vk.reset();
+    if (vkIdle) {
+        g_vk.reset();
+    } else {
+        LOGW("reset: GPU stalled; leaking Vulkan device");
+        g_vk.release();
+    }
     g_probeState.store(ProbeState::kUninitialized, std::memory_order_release);
     g_contextBootState.store(ContextBootState::kUninitialized, std::memory_order_release);
     g_adaptive = AdaptiveFramegenState{};
@@ -3410,6 +3489,8 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
         g_outputWindowConfiguredFormat = windowFormat;
         g_outputWindowConfiguredDataspace = windowDataspace;
         g_outputWindowBuffersRequested = false;
+        // 窗口几何刚变化时允许同一 fps 的 frame-rate hint 重试一次。
+        g_outputWindowHintAttemptedFps = 0;
         applyOutputWindowHintsLocked(true);
         LOGI("stage3.3c: configured async output window %dx%d fmt=%d dataspace=%d bpp=%u (src=%dx%d stride=%d px)",
              displayW, displayH, windowFormat, windowDataspace, bytesPerPixel, srcW, srcH, srcStridePx);
