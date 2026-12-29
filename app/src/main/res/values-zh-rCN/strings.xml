@@ -1827,7 +1827,7 @@
     <string name="title_framegen_quality_preset">插帧画质</string>
     <string name="summary_framegen_quality_preset">按串流分辨率比例缩放插帧渲染分辨率。</string>
     <string name="title_framegen_output_scale">画质增强</string>
-    <string name="summary_framegen_output_scale">将最终提交给 SurfaceView 的画面按比例放大到串流分辨率以上，100% 表示不增强。比例越高越清晰，但会增加 GPU 负载与显存占用；下次串流时生效。</string>
+    <string name="summary_framegen_output_scale">将最终提交给 SurfaceView 的画面按比例放大到串流分辨率以上，100%% 表示不增强。比例越高越清晰，但会增加 GPU 负载与显存占用；下次串流时生效。</string>
     <string name="title_framegen_upscaler">超分算法</string>
     <string name="summary_framegen_upscaler">将生成帧放大到呈现分辨率时使用的算法。</string>
     <string name="framegen_upscaler_fsr1">FSR 1.0（EASU + RCAS）</string>

@@ -1253,7 +1253,7 @@
     <string name="title_framegen_quality_preset">Качество генерации</string>
     <string name="summary_framegen_quality_preset">Разрешение генерации относительно размера трансляции.</string>
     <string name="title_framegen_output_scale">Улучшение качества</string>
-    <string name="summary_framegen_output_scale">Масштабирует итоговые кадры для SurfaceView выше разрешения трансляции; 100% — без улучшения. Выше — резче, но больше нагрузка на GPU и память. Применяется со следующей трансляции.</string>
+    <string name="summary_framegen_output_scale">Масштабирует итоговые кадры для SurfaceView выше разрешения трансляции; 100%% — без улучшения. Выше — резче, но больше нагрузка на GPU и память. Применяется со следующей трансляции.</string>
     <string name="title_framegen_upscaler">Апскейлер</string>
     <string name="summary_framegen_upscaler">Алгоритм масштабирования сгенерированных кадров до разрешения вывода.</string>
     <string name="framegen_upscaler_fsr1">FSR 1.0 (EASU + RCAS)</string>
