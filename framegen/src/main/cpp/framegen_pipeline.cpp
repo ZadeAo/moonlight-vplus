@@ -163,6 +163,44 @@ struct VulkanContext {
 std::mutex g_queueSubmitMutex;
 std::mutex g_enqueueMutex;
 
+// 用“空提交 + fence”探测队列是否空闲，避免 vkDeviceWaitIdle/vkQueueWaitIdle
+// 在 GPU/驱动挂死时无限阻塞调用线程（共享 executor 或持 g_contextMutex 的线程）。
+bool waitQueueIdleWithTimeout(VkDevice device,
+                              VkQueue queue,
+                              uint64_t timeoutNs,
+                              const char* reason) {
+    if (device == VK_NULL_HANDLE || queue == VK_NULL_HANDLE) {
+        return true;
+    }
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fenceCi{};
+    fenceCi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateFence(device, &fenceCi, nullptr, &fence) != VK_SUCCESS) {
+        LOGW("%s: vkCreateFence failed; skipped GPU idle wait", reason);
+        return false;
+    }
+    VkSubmitInfo emptySi{};
+    emptySi.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    VkResult submitRc = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+        submitRc = vkQueueSubmit(queue, 1, &emptySi, fence);
+    }
+    bool idle = false;
+    if (submitRc == VK_SUCCESS) {
+        const VkResult waitRc = vkWaitForFences(device, 1, &fence, VK_TRUE, timeoutNs);
+        idle = (waitRc == VK_SUCCESS);
+        if (!idle) {
+            LOGE("%s: GPU idle wait timed out after %llums res=%d; treating GPU as stalled",
+                 reason, static_cast<unsigned long long>(timeoutNs / 1'000'000ULL), waitRc);
+        }
+    } else {
+        LOGE("%s: queue idle probe submit failed res=%d", reason, submitRc);
+    }
+    vkDestroyFence(device, fence, nullptr);
+    return idle;
+}
+
 struct ContextResources {
     AhbPtr input0;
     AhbPtr input1;
@@ -191,6 +229,7 @@ struct ContextResources {
     // 阶段 3.3a-iii.a：owned input AHB import 后的 VkImage / memory / view。
     // 这些资源跟 AHB 绑定，整个 framegen 生命周期内不变。
     VkDevice ownerDevice{VK_NULL_HANDLE};
+    VkQueue ownerQueue{VK_NULL_HANDLE};
     VkCommandPool ownerCmdPool{VK_NULL_HANDLE};
     VkImage input0Image{VK_NULL_HANDLE};
     VkDeviceMemory input0Memory{VK_NULL_HANDLE};
@@ -314,8 +353,8 @@ struct ContextResources {
         }
         if (ownerDevice != VK_NULL_HANDLE) {
             // 若消费线程曾因 fence 超时提前退出，销毁流/图像前需保证 GPU 已空闲。
-            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
-            vkDeviceWaitIdle(ownerDevice);
+            waitQueueIdleWithTimeout(ownerDevice, ownerQueue, 1'000'000'000ULL,
+                                     "context destructor");
         }
         if (fxStream != nullptr && fxApi.destroy != nullptr) {
             if (ownerDevice != VK_NULL_HANDLE && ownerInstance != VK_NULL_HANDLE &&
@@ -645,6 +684,13 @@ constexpr bool kPreferHdrRgb10Present = true;
 int64_t elapsedMs(std::chrono::steady_clock::time_point start,
                   std::chrono::steady_clock::time_point end) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+}
+
+// 慢帧日志限频：重负载下避免每帧刷多条日志反过来占用 CPU/logd。
+bool shouldLogSlowEvent() {
+    static std::atomic<uint64_t> s_slowEventCount{0};
+    const uint64_t count = s_slowEventCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    return count == 1 || (count % 60) == 0;
 }
 
 std::chrono::nanoseconds presenterIntervalForTarget(int32_t targetFps) {
@@ -1015,7 +1061,7 @@ void presentFrameToWindow(PresentFrame frame, uint64_t epoch) {
 
     const uint64_t presentCount = g_presentCount.fetch_add(1, std::memory_order_relaxed) + 1;
     const bool logSample = (presentCount == 1 || (presentCount % 120) == 0);
-    if (logSample || totalMs >= kSlowPresentMs) {
+    if (logSample || (totalMs >= kSlowPresentMs && shouldLogSlowEvent())) {
         LOGI("stage3.3c: presenter timing tag=%s count=%llu src=%llu/%u total=%lldms "
              "winLock=%lldms copy=%lldms post=%lldms src=%dx%d display=%dx%d dst=%dx%d/stride=%d",
              frame.tag.c_str(),
@@ -1751,8 +1797,8 @@ void destroyFrayxelStreamLocked(ContextResources& resources) {
     if (resources.fxStream != nullptr && resources.fxApi.destroy != nullptr) {
         if (resources.ownerDevice != VK_NULL_HANDLE) {
             // 消费线程可能因 fence 超时/retire 失败提前退出，销毁流内部资源前先等 GPU 空闲。
-            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
-            vkDeviceWaitIdle(resources.ownerDevice);
+            waitQueueIdleWithTimeout(resources.ownerDevice, resources.ownerQueue,
+                                     1'000'000'000ULL, "destroy frayxel stream");
         }
         if (resources.ownerDevice != VK_NULL_HANDLE && resources.ownerInstance != VK_NULL_HANDLE &&
             resources.ownerGipa != nullptr) {
@@ -1784,8 +1830,11 @@ void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
     } else if (device != VK_NULL_HANDLE) {
         // 消费线程可能因 fence 等待超时/retire 失败提前退出，GPU 上仍可能有引用这些
         // 资源的在途命令；销毁前先等待设备空闲，避免 use-after-free。
-        std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
-        vkDeviceWaitIdle(device);
+        VkQueue queue = resources.ownerQueue != VK_NULL_HANDLE
+            ? resources.ownerQueue
+            : (g_vk != nullptr ? g_vk->queue : VK_NULL_HANDLE);
+        waitQueueIdleWithTimeout(device, queue, 1'000'000'000ULL,
+                                 "release frayxel async extras");
     }
     if (device != VK_NULL_HANDLE) {
         if (resources.realOutput1View != VK_NULL_HANDLE) {
@@ -2287,6 +2336,7 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         // 这样后面 compute shader 可以把 YUV decoder 帧解码写到这些 VkImage 上，LSFG 通过 AHB
         // 共享自动看到内容。output AHB 暂不在我们这边 import，由 LSFG 内部 device 持有。
         resources->ownerDevice = g_vk->device;
+        resources->ownerQueue = g_vk->queue;
         resources->ownerInstance = g_vk->instance;
         resources->ownerGipa = g_vk->instanceProcAddr;
         resources->ownerGdpa = g_vk->deviceProcAddr;
@@ -2512,7 +2562,8 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         }
         g_context.reset();
         if (g_vk != nullptr && g_vk->device != VK_NULL_HANDLE) {
-            vkDeviceWaitIdle(g_vk->device);
+            waitQueueIdleWithTimeout(g_vk->device, g_vk->queue, 1'000'000'000ULL,
+                                     "bootstrap cleanup");
         }
         g_vk.reset();
         g_contextBootState.store(ContextBootState::kFailed, std::memory_order_release);
@@ -2606,7 +2657,8 @@ void reset(int64_t sessionId) {
     }
     g_context.reset();
     if (g_vk != nullptr && g_vk->device != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(g_vk->device);
+        waitQueueIdleWithTimeout(g_vk->device, g_vk->queue, 1'000'000'000ULL,
+                                 "reset");
     }
     g_vk.reset();
     g_probeState.store(ProbeState::kUninitialized, std::memory_order_release);
@@ -3439,7 +3491,7 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
 
     const int64_t totalMs = elapsedMs(totalStart, std::chrono::steady_clock::now());
     const bool logSample = (enqueued == 1 || (enqueued % 120) == 0);
-    if (logSample || totalMs >= 4) {
+    if (logSample || (totalMs >= 4 && shouldLogSlowEvent())) {
         LOGI("stage3.3c: enqueue timing tag=%s count=%llu src=%llu/%u total=%lldms "
              "ahbLock=%lldms copy=%lldms depth=%zu src=%dx%d/stride=%d display=%dx%d",
              tag,
@@ -3789,7 +3841,7 @@ bool upscaleImageFromLocked(VkImage srcImage,
             }
         }
         if (cancelFlag->load(std::memory_order_acquire)) {
-            // 停止请求：放弃等待，交由上下文销毁时的 vkDeviceWaitIdle 兜底。
+            // 停止请求：放弃等待，交由上下文销毁时的有界 GPU idle 等待兜底。
             if (outWaitMs != nullptr) {
                 *outWaitMs = elapsedMs(t0, std::chrono::steady_clock::now());
             }
@@ -3803,13 +3855,11 @@ bool upscaleImageFromLocked(VkImage srcImage,
     }
     if (wres != VK_SUCCESS) {
         LOGE("stage3.3u: vkWaitForFences res=%d", wres);
-        {
-            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
-            vkQueueWaitIdle(g_vk->queue);
-        }
+        waitQueueIdleWithTimeout(device, g_vk->queue, 500'000'000ULL,
+                                 "upscale wait-fence failure");
         return false;
     }
-    if (logThisFrame || waitMs >= 4) {
+    if (logThisFrame || (waitMs >= 4 && shouldLogSlowEvent())) {
         LOGI("stage3.3u: upscale ok wait=%lldms src=%ux%u dst=%ux%u upscaler=%s",
              static_cast<long long>(waitMs),
              g_context->width, g_context->height,
@@ -3969,7 +4019,7 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
         ctx->fxSlotCv.notify_one();
         jobsProcessed += 1;
         const int64_t totalMs = elapsedMs(jobStart, std::chrono::steady_clock::now());
-        if (job.logThisFrame || totalMs >= kSlowFrameMs) {
+        if (job.logThisFrame || (totalMs >= kSlowFrameMs && shouldLogSlowEvent())) {
             LOGI("Frayxel async consumer job#%llu slot=%u total=%lldms mask=%#x mult=%u "
                  "interp=%d bypass=%d disabled=%d stopping=%d",
                  static_cast<unsigned long long>(jobsProcessed), slot,
@@ -4500,10 +4550,8 @@ bool dispatchRealOnlyLocked(DecoderAhbImport& decoderImport, const char* tag) {
     }
     if (vkWaitForFences(device, 1, &fence, VK_TRUE, 1'000'000'000ULL) != VK_SUCCESS) {
         LOGE("Frayxel fallback: vkWaitForFences failed");
-        {
-            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
-            vkQueueWaitIdle(g_vk->queue);
-        }
+        waitQueueIdleWithTimeout(device, g_vk->queue, 500'000'000ULL,
+                                 "real-only fallback wait-fence failure");
         return false;
     }
     decoderImport.layoutInitialized = true;
@@ -4856,7 +4904,7 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
     ctx.fxJobCv.notify_one();
 
     const int64_t totalMs = elapsedMs(frameStart, std::chrono::steady_clock::now());
-    if (logThisFrame || totalMs >= kSlowFrameMs) {
+    if (logThisFrame || (totalMs >= kSlowFrameMs && shouldLogSlowEvent())) {
         size_t queueDepth = 0;
         {
             std::lock_guard<std::mutex> lock(ctx.fxJobMutex);
@@ -5272,10 +5320,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     const int64_t waitFenceMs = elapsedMs(waitStart, waitEnd);
     if (waitRc != VK_SUCCESS) {
         LOGE("Frayxel: vkWaitForFences failed res=%d", waitRc);
-        {
-            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
-            vkQueueWaitIdle(g_vk->queue);
-        }
+        waitQueueIdleWithTimeout(device, g_vk->queue, 500'000'000ULL,
+                                 "frayxel sync wait-fence failure");
         ctx.fxDisabled.store(true, std::memory_order_release);
         return false;
     }
@@ -5351,7 +5397,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     }
 
     const int64_t totalMs = elapsedMs(frameStart, std::chrono::steady_clock::now());
-    if (logThisFrame || totalMs >= kSlowFrameMs) {
+    if (logThisFrame || (totalMs >= kSlowFrameMs && shouldLogSlowEvent())) {
         LOGI("Frayxel dispatch count=%llu total=%lldms fence=%lldms mult=%u mask=%#x valid=%#x "
              "interp=%d bypass=%d disabled=%d mode=%d",
              static_cast<unsigned long long>(ctx.dispatchCount),
@@ -5630,10 +5676,8 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     waitFenceMs = elapsedMs(t0, t1);
     if (wres != VK_SUCCESS) {
         LOGE("stage3.3a-iii.b.2: vkWaitForFences res=%d", wres);
-        {
-            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
-            vkQueueWaitIdle(g_vk->queue);
-        }
+        waitQueueIdleWithTimeout(device, g_vk->queue, 500'000'000ULL,
+                                 "lsfg dispatch wait-fence failure");
         return false;
     }
 
@@ -5668,7 +5712,7 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
             LOGI("stage3.3c: enqueue tag=real-bypass elapsed=%lldms",
                  static_cast<long long>(enqueueMs));
         }
-        if (logThisFrame || totalMs >= kSlowFrameMs) {
+        if (logThisFrame || (totalMs >= kSlowFrameMs && shouldLogSlowEvent())) {
             LOGI("stage3.3e: dispatch total count=%llu bypass=1 total=%lldms "
                  "fence=%lldms enqueue=%lldms inputEma=%.1f",
                  static_cast<unsigned long long>(g_context->dispatchCount),
@@ -5752,7 +5796,7 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
              enqueueTag,
              static_cast<long long>(enqueueMs));
     }
-    if (logThisFrame || totalMs >= kSlowFrameMs) {
+    if (logThisFrame || (totalMs >= kSlowFrameMs && shouldLogSlowEvent())) {
         LOGI("stage3.3e: dispatch total count=%llu bypass=0 validInterp=%d showInterp=%d cadenceBreak=%d "
              "interpSuppress=%u total=%lldms "
              "fence=%lldms lsfgPresent=%lldms lsfgWaitIdle=%lldms upscale=%lldms enqueue=%lldms inputEma=%.1f",
@@ -5813,7 +5857,7 @@ bool probeImportDecoderAhb(AHardwareBuffer* decoderAhb,
             timestampNs,
             observedInputFps);
         const int64_t totalMs = elapsedMs(probeStart, std::chrono::steady_clock::now());
-        if (logImport || totalMs >= kSlowFrameMs) {
+        if (logImport || (totalMs >= kSlowFrameMs && shouldLogSlowEvent())) {
             LOGI("stage3.3e: pipeline total source=cache-hit count=%llu total=%lldms dispatchOk=%d cache=%zu",
                  static_cast<unsigned long long>(s_importCount),
                  static_cast<long long>(totalMs),
@@ -5868,7 +5912,7 @@ bool probeImportDecoderAhb(AHardwareBuffer* decoderAhb,
         timestampNs,
         observedInputFps);
     const int64_t totalMs = elapsedMs(probeStart, std::chrono::steady_clock::now());
-    if (logImport || totalMs >= kSlowFrameMs) {
+    if (logImport || (totalMs >= kSlowFrameMs && shouldLogSlowEvent())) {
         LOGI("stage3.3e: pipeline total source=cache-miss count=%llu total=%lldms import=%lldms dispatchOk=%d cache=%zu",
              static_cast<unsigned long long>(s_importCount),
              static_cast<long long>(totalMs),
