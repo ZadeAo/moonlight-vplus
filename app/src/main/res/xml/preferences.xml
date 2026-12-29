@@ -326,6 +326,13 @@
             android:entryValues="@array/framegen_quality_preset_values"
             android:defaultValue="performance" />
         <ListPreference
+            android:key="list_framegen_output_scale"
+            android:title="@string/title_framegen_output_scale"
+            android:summary="@string/summary_framegen_output_scale"
+            android:entries="@array/framegen_output_scale_names"
+            android:entryValues="@array/framegen_output_scale_values"
+            android:defaultValue="100" />
+        <ListPreference
             android:key="list_framegen_upscaler"
             android:title="@string/title_framegen_upscaler"
             android:summary="@string/summary_framegen_upscaler"

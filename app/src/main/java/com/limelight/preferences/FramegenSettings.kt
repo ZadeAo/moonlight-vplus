@@ -13,6 +13,7 @@ object FramegenSettings {
     const val PREF_FRAYXEL_ASYNC = "checkbox_framegen_frayxel_async"
     const val PREF_QUALITY_PRESET = "list_framegen_quality_preset"
     const val PREF_UPSCALER = "list_framegen_upscaler"
+    const val PREF_OUTPUT_SCALE = "list_framegen_output_scale"
     const val PREF_INTERNAL_WIDTH = "seekbar_framegen_internal_width"
     const val PREF_SLOW_THRESHOLD_MS = "seekbar_framegen_slow_threshold_ms"
     const val PREF_PRESENT_REAL_FIRST = "checkbox_framegen_present_real_first"
@@ -38,6 +39,12 @@ object FramegenSettings {
     const val MIN_FRAYXEL_MULTIPLIER = 2
     const val MAX_FRAYXEL_MULTIPLIER = 6
     const val DEFAULT_INTERNAL_WIDTH = 864
+    const val OUTPUT_SCALE_100 = 100
+    const val OUTPUT_SCALE_125 = 125
+    const val OUTPUT_SCALE_150 = 150
+    const val OUTPUT_SCALE_175 = 175
+    const val OUTPUT_SCALE_200 = 200
+    const val DEFAULT_OUTPUT_SCALE_PERCENT = OUTPUT_SCALE_100
     const val DEFAULT_SLOW_THRESHOLD_MS = 18
     const val DEFAULT_PRESENT_QUEUE_MAX = 2
     const val MAX_CAPTURE_PIXELS = 2560 * 2560
@@ -89,6 +96,19 @@ object FramegenSettings {
         prefs.getString(PREF_UPSCALER, null)
             ?.takeIf { it == UPSCALER_FSR1 || it == UPSCALER_SGSR }
             ?: UPSCALER_FSR1
+
+    /** 画质增强：最终提交给 SurfaceView 前的输出分辨率相对串流分辨率的百分比。 */
+    fun outputScalePercent(prefs: SharedPreferences): Int =
+        prefs.getString(PREF_OUTPUT_SCALE, null)
+            ?.toIntOrNull()
+            ?.takeIf {
+                it == OUTPUT_SCALE_100 ||
+                    it == OUTPUT_SCALE_125 ||
+                    it == OUTPUT_SCALE_150 ||
+                    it == OUTPUT_SCALE_175 ||
+                    it == OUTPUT_SCALE_200
+            }
+            ?: DEFAULT_OUTPUT_SCALE_PERCENT
 
     fun resolveLosslessDllPath(prefs: SharedPreferences): String? {
         val path = prefs.getString(PREF_LOSSLESS_DLL_STAGED_PATH, null)

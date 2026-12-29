@@ -1252,6 +1252,8 @@
     <string name="summary_framegen_adaptive_enabled">Генерация кадров при потерях пакетов и нестабильной доставке для удержания целевого FPS. Не требует установки 60 FPS.</string>
     <string name="title_framegen_quality_preset">Качество генерации</string>
     <string name="summary_framegen_quality_preset">Разрешение генерации относительно размера трансляции.</string>
+    <string name="title_framegen_output_scale">Улучшение качества</string>
+    <string name="summary_framegen_output_scale">Масштабирует итоговые кадры для SurfaceView выше разрешения трансляции; 100% — без улучшения. Выше — резче, но больше нагрузка на GPU и память. Применяется со следующей трансляции.</string>
     <string name="title_framegen_upscaler">Апскейлер</string>
     <string name="summary_framegen_upscaler">Алгоритм масштабирования сгенерированных кадров до разрешения вывода.</string>
     <string name="framegen_upscaler_fsr1">FSR 1.0 (EASU + RCAS)</string>
@@ -1293,6 +1295,11 @@
     <string name="framegen_quality_clarity">Чёткость (75%)</string>
     <string name="framegen_quality_original">Оригинал (100%)</string>
     <string name="framegen_quality_custom">Пользовательский</string>
+    <string name="framegen_output_scale_100">100%</string>
+    <string name="framegen_output_scale_125">125%</string>
+    <string name="framegen_output_scale_150">150%</string>
+    <string name="framegen_output_scale_175">175%</string>
+    <string name="framegen_output_scale_200">200%</string>
     <string name="title_framegen_selftest">Проверить поддержку</string>
     <string name="summary_framegen_selftest">Если генерация не включается или изображение искажено.</string>
     <string name="title_framegen_pick_lossless_dll">Импорт движка генерации</string>

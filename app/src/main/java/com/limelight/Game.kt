@@ -3639,6 +3639,7 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             config.frayxelAsync
         )
         FramegenInterceptor.configureUpscaler(config.upscaler)
+        FramegenInterceptor.configureOutputScale(config.outputScalePercent)
         config.losslessDllPath?.let { FramegenInterceptor.configureLosslessDllPath(it) }
         FramegenInterceptor.configureHdrMode(config.inputHdrMode, config.inputHdrFullRange)
         FramegenInterceptor.configureOutputFrameRate(config.presentationFps)

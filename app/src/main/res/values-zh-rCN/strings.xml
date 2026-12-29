@@ -1826,6 +1826,8 @@
     <string name="summary_framegen_adaptive_enabled">网络丢帧或实际帧率不稳时，启用插帧补偿到接近当前目标帧率；不要求串流帧率设为 60 FPS。</string>
     <string name="title_framegen_quality_preset">插帧画质</string>
     <string name="summary_framegen_quality_preset">按串流分辨率比例缩放插帧渲染分辨率。</string>
+    <string name="title_framegen_output_scale">画质增强</string>
+    <string name="summary_framegen_output_scale">将最终提交给 SurfaceView 的画面按比例放大到串流分辨率以上，100% 表示不增强。比例越高越清晰，但会增加 GPU 负载与显存占用；下次串流时生效。</string>
     <string name="title_framegen_upscaler">超分算法</string>
     <string name="summary_framegen_upscaler">将生成帧放大到呈现分辨率时使用的算法。</string>
     <string name="framegen_upscaler_fsr1">FSR 1.0（EASU + RCAS）</string>
@@ -1867,6 +1869,11 @@
     <string name="framegen_quality_clarity">清晰优先（75%）</string>
     <string name="framegen_quality_original">原画（100%）</string>
     <string name="framegen_quality_custom">自定义</string>
+    <string name="framegen_output_scale_100">100%</string>
+    <string name="framegen_output_scale_125">125%</string>
+    <string name="framegen_output_scale_150">150%</string>
+    <string name="framegen_output_scale_175">175%</string>
+    <string name="framegen_output_scale_200">200%</string>
     <string name="title_framegen_selftest">检查设备支持</string>
     <string name="summary_framegen_selftest">插帧无法启用或画面异常时使用。</string>
     <string name="title_framegen_pick_lossless_dll">导入插帧引擎文件</string>

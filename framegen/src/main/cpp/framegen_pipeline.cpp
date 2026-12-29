@@ -270,6 +270,17 @@ struct ContextResources {
     VkDeviceMemory fsrIntermediateMemory{VK_NULL_HANDLE};
     VkImageView fsrIntermediateView{VK_NULL_HANDLE};
 
+    // 画质增强：原始帧先按串流分辨率转成 RGBA，再经所选超分算法放大到 present 尺寸。
+    uint32_t streamWidth{0};
+    uint32_t streamHeight{0};
+    bool realUpscaleEnabled{false};
+    VkImage realSourceImages[kFrayxelAsyncSlots]{};
+    VkDeviceMemory realSourceMemories[kFrayxelAsyncSlots]{};
+    VkImageView realSourceViews[kFrayxelAsyncSlots]{};
+    VkDescriptorSet realEasuDsSets[kFrayxelAsyncSlots]{};
+    VkDescriptorSet realRcasDsSets[kFrayxelAsyncSlots]{};
+    VkDescriptorSet realSgsrDsSets[kFrayxelAsyncSlots]{};
+
     // 阶段 3.3a-iii.a：YUV→RGBA compute pipeline（不含 ycbcr conversion；
     // conversion 与 decoder external format 绑定，要等首帧到达后才在 3.3a-iii.b 创建）。
     VkShaderModule shaderModule{VK_NULL_HANDLE};
@@ -549,6 +560,11 @@ struct ContextResources {
         if (fsrIntermediateView != VK_NULL_HANDLE) {
             vkDestroyImageView(ownerDevice, fsrIntermediateView, nullptr);
         }
+        for (int i = 0; i < kFrayxelAsyncSlots; ++i) {
+            if (realSourceViews[i] != VK_NULL_HANDLE) {
+                vkDestroyImageView(ownerDevice, realSourceViews[i], nullptr);
+            }
+        }
         if (input0Image != VK_NULL_HANDLE) {
             vkDestroyImage(ownerDevice, input0Image, nullptr);
         }
@@ -570,6 +586,11 @@ struct ContextResources {
         if (fsrIntermediateImage != VK_NULL_HANDLE) {
             vkDestroyImage(ownerDevice, fsrIntermediateImage, nullptr);
         }
+        for (int i = 0; i < kFrayxelAsyncSlots; ++i) {
+            if (realSourceImages[i] != VK_NULL_HANDLE) {
+                vkDestroyImage(ownerDevice, realSourceImages[i], nullptr);
+            }
+        }
         if (input0Memory != VK_NULL_HANDLE) {
             vkFreeMemory(ownerDevice, input0Memory, nullptr);
         }
@@ -590,6 +611,11 @@ struct ContextResources {
         }
         if (fsrIntermediateMemory != VK_NULL_HANDLE) {
             vkFreeMemory(ownerDevice, fsrIntermediateMemory, nullptr);
+        }
+        for (int i = 0; i < kFrayxelAsyncSlots; ++i) {
+            if (realSourceMemories[i] != VK_NULL_HANDLE) {
+                vkFreeMemory(ownerDevice, realSourceMemories[i], nullptr);
+            }
         }
     }
 };
@@ -678,6 +704,7 @@ struct YuvToRgbaPushConstants {
 
 std::atomic<int32_t> g_outputFrameRate{0};
 std::atomic<int32_t> g_internalFramegenWidth{864};
+std::atomic<int32_t> g_outputScalePercent{100};
 std::atomic<int32_t> g_presentMode{0};
 std::atomic<int32_t> g_slowLsfgThresholdMs{18};
 std::atomic<bool> g_allowHighInputBypass{false};
@@ -1260,6 +1287,16 @@ VkExtent2D chooseFramegenExtent(uint32_t streamWidth,
     }
 
     return extent;
+}
+
+// 画质增强：把最终提交给 SurfaceView 的呈现分辨率按串流分辨率比例放大。
+uint32_t scaleOutputDimension(uint32_t value, int32_t scalePercent) {
+    if (value == 0 || scalePercent <= 100) {
+        return value;
+    }
+    const uint64_t scaled =
+        (static_cast<uint64_t>(value) * static_cast<uint64_t>(scalePercent) + 50ULL) / 100ULL;
+    return std::max<uint32_t>(2U, alignDown(static_cast<uint32_t>(scaled), 2U));
 }
 
 AhbPtr allocateOwnedColorAhb(uint32_t width, uint32_t height, uint32_t ahbFormat) {
@@ -2213,14 +2250,15 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         const uint32_t ctxHeight = fgExtent.height;
         const auto bootStart = std::chrono::steady_clock::now();
 
-        LOGI("stage3.2 bootstrap start: owned RGBA AHB context %ux%u stream=%ux%u decoder=%ux%u fmt=0x%x usage=0x%llx target=%d internalWidth=%d",
+        LOGI("stage3.2 bootstrap start: owned RGBA AHB context %ux%u stream=%ux%u decoder=%ux%u fmt=0x%x usage=0x%llx target=%d internalWidth=%d outputScale=%d",
              ctxWidth, ctxHeight,
              streamWidth, streamHeight,
              decoderDesc.width, decoderDesc.height,
              decoderDesc.format,
              static_cast<unsigned long long>(decoderDesc.usage),
              g_outputFrameRate.load(std::memory_order_acquire),
-             g_internalFramegenWidth.load(std::memory_order_acquire));
+             g_internalFramegenWidth.load(std::memory_order_acquire),
+             g_outputScalePercent.load(std::memory_order_acquire));
 
         if (g_vk == nullptr) {
             const auto t0 = std::chrono::steady_clock::now();
@@ -2260,8 +2298,14 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         resources->fxAsyncEnabled = asyncRequested;
         resources->width = ctxWidth;
         resources->height = ctxHeight;
-        resources->presentWidth = streamWidth;
-        resources->presentHeight = streamHeight;
+        resources->streamWidth = streamWidth;
+        resources->streamHeight = streamHeight;
+        const int32_t outputScalePercent = g_outputScalePercent.load(std::memory_order_acquire);
+        resources->presentWidth = scaleOutputDimension(streamWidth, outputScalePercent);
+        resources->presentHeight = scaleOutputDimension(streamHeight, outputScalePercent);
+        resources->realUpscaleEnabled =
+            resources->presentWidth != resources->streamWidth ||
+            resources->presentHeight != resources->streamHeight;
         const int32_t hdrMode = g_hdrMode.load(std::memory_order_acquire);
         const bool hdrFullRange = g_hdrFullRange.load(std::memory_order_acquire);
         resources->hdrMode = hdrMode;
@@ -2481,6 +2525,23 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
                 resources->fsrIntermediateImage = fsrIntermediate.image;
                 resources->fsrIntermediateMemory = fsrIntermediate.memory;
                 resources->fsrIntermediateView = fsrIntermediate.view;
+            }
+            if (resources->realUpscaleEnabled) {
+                const int realSourceSlotCount =
+                    (engine == kEngineFrayxel && resources->fxAsyncEnabled)
+                        ? kFrayxelAsyncSlots
+                        : 1;
+                for (int s = 0; s < realSourceSlotCount; ++s) {
+                    const auto realSrc = createDeviceColorImage(
+                        g_vk->device,
+                        g_vk->memProps,
+                        resources->streamWidth,
+                        resources->streamHeight,
+                        resources->vkFormat);
+                    resources->realSourceImages[s] = realSrc.image;
+                    resources->realSourceMemories[s] = realSrc.memory;
+                    resources->realSourceViews[s] = realSrc.view;
+                }
             }
         }
         const auto ownedImportEnd = std::chrono::steady_clock::now();
@@ -2792,6 +2853,15 @@ void setUpscaler(int32_t upscaler) {
     }
 }
 
+void setOutputScalePercent(int32_t percent) {
+    const int32_t clamped = std::clamp(percent, 100, 200);
+    const int32_t prev = g_outputScalePercent.exchange(clamped, std::memory_order_acq_rel);
+    if (prev != clamped) {
+        LOGI("setOutputScalePercent: %d%% -> %d%% (effective on next bootstrap)",
+             prev, clamped);
+    }
+}
+
 void setHdrMode(int32_t mode, bool fullRange) {
     const int32_t clampedMode =
         mode == kHdrModeHlg ? kHdrModeHlg :
@@ -2943,6 +3013,11 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         g_context->upscaleRcasDsSet = VK_NULL_HANDLE;
         g_context->sgsrDsSet = VK_NULL_HANDLE;
         g_context->copyDsSet = VK_NULL_HANDLE;
+        for (int i = 0; i < kFrayxelAsyncSlots; ++i) {
+            g_context->realEasuDsSets[i] = VK_NULL_HANDLE;
+            g_context->realRcasDsSets[i] = VK_NULL_HANDLE;
+            g_context->realSgsrDsSets[i] = VK_NULL_HANDLE;
+        }
         destroyPipeline(g_context->upscalePipeline);
         destroyPipeline(g_context->upscaleRcasPipeline);
         destroyPipeline(g_context->sgsrPipeline);
@@ -3185,11 +3260,17 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         g_context->dsSets[3] = VK_NULL_HANDLE;
     }
 
+    const VkImageView realYuvDstView0 = g_context->realUpscaleEnabled
+        ? g_context->realSourceViews[0]
+        : g_context->realOutputView;
+    const VkImageView realYuvDstView1 = g_context->realUpscaleEnabled
+        ? g_context->realSourceViews[1]
+        : g_context->realOutput1View;
     VkDescriptorImageInfo dstInfos[4]{
         { VK_NULL_HANDLE, g_context->input0View, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, g_context->input1View, VK_IMAGE_LAYOUT_GENERAL },
-        { VK_NULL_HANDLE, g_context->realOutputView, VK_IMAGE_LAYOUT_GENERAL },
-        { VK_NULL_HANDLE, g_context->realOutput1View, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, realYuvDstView0, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, realYuvDstView1, VK_IMAGE_LAYOUT_GENERAL },
     };
     VkWriteDescriptorSet preWrites[4]{};
     uint32_t preWriteCount = 0;
@@ -3318,7 +3399,11 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
 
     const uint32_t upscaleSetCount = useSgsrUpscale ? 1U : 2U;
     const bool useCopyPipeline = g_context->copyPipeline != VK_NULL_HANDLE;
-    const uint32_t totalUpscaleSetCount = upscaleSetCount + (useCopyPipeline ? 1U : 0U);
+    const uint32_t realUpscaleSlotCount =
+        g_context->realUpscaleEnabled ? (asyncFx ? 2U : 1U) : 0U;
+    const uint32_t realUpscaleSetCount = realUpscaleSlotCount * (useSgsrUpscale ? 1U : 2U);
+    const uint32_t totalUpscaleSetCount =
+        upscaleSetCount + (useCopyPipeline ? 1U : 0U) + realUpscaleSetCount;
     VkDescriptorPoolSize upscalePoolSizes[2]{
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, totalUpscaleSetCount },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, totalUpscaleSetCount },
@@ -3335,12 +3420,11 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         LOGE("stage3.3u: vkCreateDescriptorPool failed");
         return rollbackPipelineCreationLocked();
     }
-    VkDescriptorSetLayout upscaleSetLayouts[3]{
-        g_context->upscaleDsLayout,
-        g_context->upscaleDsLayout,
-        g_context->upscaleDsLayout,
-    };
-    VkDescriptorSet upscaleSets[3]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSetLayout upscaleSetLayouts[8]{};
+    for (uint32_t i = 0; i < totalUpscaleSetCount; ++i) {
+        upscaleSetLayouts[i] = g_context->upscaleDsLayout;
+    }
+    VkDescriptorSet upscaleSets[8]{};
     VkDescriptorSetAllocateInfo upscaleDsAi{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .pNext = nullptr,
@@ -3358,8 +3442,17 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         g_context->upscaleDsSet = upscaleSets[0];
         g_context->upscaleRcasDsSet = upscaleSets[1];
     }
+    const uint32_t realSetBase = upscaleSetCount + (useCopyPipeline ? 1U : 0U);
     if (useCopyPipeline) {
         g_context->copyDsSet = upscaleSets[upscaleSetCount];
+    }
+    for (uint32_t s = 0; s < realUpscaleSlotCount; ++s) {
+        if (useSgsrUpscale) {
+            g_context->realSgsrDsSets[s] = upscaleSets[realSetBase + s];
+        } else {
+            g_context->realEasuDsSets[s] = upscaleSets[realSetBase + (s * 2U)];
+            g_context->realRcasDsSets[s] = upscaleSets[realSetBase + (s * 2U) + 1U];
+        }
     }
 
     VkDescriptorImageInfo upscaleInfos[4]{
@@ -3419,6 +3512,63 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         dstWrite.pImageInfo = &upscaleInfos[3];
     }
     vkUpdateDescriptorSets(device, upscaleWriteCount, upscaleWrites, 0, nullptr);
+
+    if (realUpscaleSetCount > 0U) {
+        VkDescriptorImageInfo realSrcInfos[2]{};
+        VkDescriptorImageInfo realDstInfos[2]{};
+        for (uint32_t s = 0; s < realUpscaleSlotCount; ++s) {
+            realSrcInfos[s] = {
+                g_context->rgbaSampler,
+                g_context->realSourceViews[s],
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            realDstInfos[s] = {
+                VK_NULL_HANDLE,
+                s == 0 ? g_context->realOutputView : g_context->realOutput1View,
+                VK_IMAGE_LAYOUT_GENERAL,
+            };
+        }
+        VkDescriptorImageInfo fsrMidDst{
+            VK_NULL_HANDLE, g_context->fsrIntermediateView, VK_IMAGE_LAYOUT_GENERAL,
+        };
+        VkDescriptorImageInfo fsrMidSrc{
+            g_context->rgbaSampler,
+            g_context->fsrIntermediateView,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        VkWriteDescriptorSet realWrites[8]{};
+        uint32_t realWriteCount = 0;
+        auto pushRealWrite = [&](VkDescriptorSet set,
+                                 uint32_t binding,
+                                 VkDescriptorType type,
+                                 const VkDescriptorImageInfo* info) {
+            VkWriteDescriptorSet& w = realWrites[realWriteCount++];
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = set;
+            w.dstBinding = binding;
+            w.descriptorCount = 1;
+            w.descriptorType = type;
+            w.pImageInfo = info;
+        };
+        for (uint32_t s = 0; s < realUpscaleSlotCount; ++s) {
+            if (useSgsrUpscale) {
+                pushRealWrite(g_context->realSgsrDsSets[s], 0,
+                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &realSrcInfos[s]);
+                pushRealWrite(g_context->realSgsrDsSets[s], 1,
+                              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &realDstInfos[s]);
+            } else {
+                pushRealWrite(g_context->realEasuDsSets[s], 0,
+                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &realSrcInfos[s]);
+                pushRealWrite(g_context->realEasuDsSets[s], 1,
+                              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &fsrMidDst);
+                pushRealWrite(g_context->realRcasDsSets[s], 0,
+                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &fsrMidSrc);
+                pushRealWrite(g_context->realRcasDsSets[s], 1,
+                              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &realDstInfos[s]);
+            }
+        }
+        vkUpdateDescriptorSets(device, realWriteCount, realWrites, 0, nullptr);
+    }
 
     g_context->boundExternalFormat = fp.externalFormat;
     LOGI("stage3.3a-iii.b.1: ycbcr conversion + sampler + pipeline ready "
@@ -3667,79 +3817,68 @@ bool ensureUpscaleObjectsLocked() {
     return true;
 }
 
-bool upscaleImageFromLocked(VkImage srcImage,
-                            VkImageView srcView,
-                            bool externalSource,
-                            bool logThisFrame,
-                            int64_t* outWaitMs,
-                            VkCommandBuffer sharedCmd = VK_NULL_HANDLE,
-                            const std::atomic<bool>* cancelFlag = nullptr) {
-    if (outWaitMs != nullptr) {
-        *outWaitMs = -1;
-    }
-    if (g_context == nullptr || g_vk == nullptr ||
-        srcImage == VK_NULL_HANDLE || srcView == VK_NULL_HANDLE) {
+struct UpscaleDescriptorSets {
+    VkDescriptorSet easu{VK_NULL_HANDLE};
+    VkDescriptorSet rcas{VK_NULL_HANDLE};
+    VkDescriptorSet sgsr{VK_NULL_HANDLE};
+    VkDescriptorSet copy{VK_NULL_HANDLE};
+};
+
+bool recordUpscaleImageLocked(VkCommandBuffer cmd,
+                              VkImage srcImage,
+                              VkImageView srcView,
+                              VkImage dstImage,
+                              uint32_t srcWidth,
+                              uint32_t srcHeight,
+                              uint32_t dstWidth,
+                              uint32_t dstHeight,
+                              bool externalSource,
+                              const UpscaleDescriptorSets& sets,
+                              bool updateSourceBinding) {
+    if (g_context == nullptr || g_vk == nullptr || cmd == VK_NULL_HANDLE ||
+        srcImage == VK_NULL_HANDLE || srcView == VK_NULL_HANDLE ||
+        dstImage == VK_NULL_HANDLE) {
         return false;
     }
-    const bool fused = sharedCmd != VK_NULL_HANDLE;
     const bool useSgsr = g_upscaler.load(std::memory_order_acquire) == kUpscalerSgsr;
     const bool useCopy =
-        g_context->width == g_context->presentWidth &&
-        g_context->height == g_context->presentHeight &&
-        g_context->vkFormat == g_context->presentVkFormat &&
+        sets.copy != VK_NULL_HANDLE &&
         g_context->copyPipeline != VK_NULL_HANDLE &&
-        g_context->copyDsSet != VK_NULL_HANDLE;
+        g_context->vkFormat == g_context->presentVkFormat &&
+        srcWidth == dstWidth &&
+        srcHeight == dstHeight;
     const bool upscaleObjectsReady = useSgsr
-        ? (g_context->sgsrPipeline != VK_NULL_HANDLE && g_context->sgsrDsSet != VK_NULL_HANDLE)
+        ? (g_context->sgsrPipeline != VK_NULL_HANDLE && sets.sgsr != VK_NULL_HANDLE)
         : (g_context->upscalePipeline != VK_NULL_HANDLE &&
            g_context->upscaleRcasPipeline != VK_NULL_HANDLE &&
-           g_context->upscaleDsSet != VK_NULL_HANDLE &&
-           g_context->upscaleRcasDsSet != VK_NULL_HANDLE);
+           sets.easu != VK_NULL_HANDLE &&
+           sets.rcas != VK_NULL_HANDLE);
     if (!upscaleObjectsReady) {
-        return false;
-    }
-    if (!fused && !ensureUpscaleObjectsLocked()) {
         return false;
     }
 
     VkDevice device = g_vk->device;
-    VkCommandBuffer cmd = fused ? sharedCmd : g_context->upscaleCmd;
-    VkFence fence = g_context->upscaleFence;
-    if (!fused) {
-        vkResetCommandBuffer(cmd, 0);
-        vkResetFences(device, 1, &fence);
-    }
-
-    // 重新绑定源图：LSFG 固定写 lsfgOutputImage，Frayxel 每次取 validMask 里的中间帧。
-    VkDescriptorImageInfo srcInfo{
-        .sampler = g_context->rgbaSampler,
-        .imageView = srcView,
-        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    };
-    VkWriteDescriptorSet srcWrite{
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .pNext = nullptr,
-        .dstSet = useCopy
-            ? g_context->copyDsSet
-            : (useSgsr ? g_context->sgsrDsSet : g_context->upscaleDsSet),
-        .dstBinding = 0,
-        .dstArrayElement = 0,
-        .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        .pImageInfo = &srcInfo,
-        .pBufferInfo = nullptr,
-        .pTexelBufferView = nullptr,
-    };
-    vkUpdateDescriptorSets(device, 1, &srcWrite, 0, nullptr);
-
-    if (!fused) {
-        VkCommandBufferBeginInfo cmdBi{
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            .pNext = nullptr,
-            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            .pInheritanceInfo = nullptr,
+    if (updateSourceBinding) {
+        VkDescriptorImageInfo srcInfo{
+            .sampler = g_context->rgbaSampler,
+            .imageView = srcView,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
-        vkBeginCommandBuffer(cmd, &cmdBi);
+        VkWriteDescriptorSet srcWrite{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .pNext = nullptr,
+            .dstSet = useCopy
+                ? sets.copy
+                : (useSgsr ? sets.sgsr : sets.easu),
+            .dstBinding = 0,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &srcInfo,
+            .pBufferInfo = nullptr,
+            .pTexelBufferView = nullptr,
+        };
+        vkUpdateDescriptorSets(device, 1, &srcWrite, 0, nullptr);
     }
 
     VkImageMemoryBarrier barriers[3]{};
@@ -3769,11 +3908,10 @@ bool upscaleImageFromLocked(VkImage srcImage,
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     };
     if (!useCopy && !useSgsr) {
-        // FSR1 两趟：EASU 写 fsrIntermediate，RCAS 写 interpOutput。
+        // FSR1 两趟：EASU 写 fsrIntermediate，RCAS 写目标图。
         appendWriteBarrier(g_context->fsrIntermediateImage);
     }
-    // FSR1 的 RCAS 与 SGSR 单趟均写 interpOutput。
-    appendWriteBarrier(g_context->interpOutputImage);
+    appendWriteBarrier(dstImage);
 
     vkCmdPipelineBarrier(cmd,
                          externalSource ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
@@ -3784,42 +3922,36 @@ bool upscaleImageFromLocked(VkImage srcImage,
                          0, nullptr,
                          barrierCount, barriers);
 
-    const uint32_t gx = FsrUpscaler::dispatchGroupCount(g_context->presentWidth);
-    const uint32_t gy = FsrUpscaler::dispatchGroupCount(g_context->presentHeight);
+    const uint32_t gx = FsrUpscaler::dispatchGroupCount(dstWidth);
+    const uint32_t gy = FsrUpscaler::dispatchGroupCount(dstHeight);
     if (useCopy) {
         // 原画 1:1 且格式一致：只做一次直拷，跳过 EASU + RCAS 两趟全屏 pass。
-        const uint32_t copyGx = (g_context->presentWidth + 15U) / 16U;
-        const uint32_t copyGy = (g_context->presentHeight + 15U) / 16U;
+        const uint32_t copyGx = (dstWidth + 15U) / 16U;
+        const uint32_t copyGy = (dstHeight + 15U) / 16U;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_context->copyPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 g_context->upscalePipelineLayout, 0, 1,
-                                &g_context->copyDsSet, 0, nullptr);
+                                &sets.copy, 0, nullptr);
         vkCmdDispatch(cmd, copyGx, copyGy, 1);
     } else if (useSgsr) {
         const FsrUpscaler::SgsrPushConstants sgsrConstants = FsrUpscaler::buildSgsrConstants(
-            g_context->width,
-            g_context->height,
-            g_context->presentWidth,
-            g_context->presentHeight);
+            srcWidth, srcHeight, dstWidth, dstHeight);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_context->sgsrPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                g_context->upscalePipelineLayout, 0, 1, &g_context->sgsrDsSet,
+                                g_context->upscalePipelineLayout, 0, 1, &sets.sgsr,
                                 0, nullptr);
         vkCmdPushConstants(cmd, g_context->upscalePipelineLayout,
                            VK_SHADER_STAGE_COMPUTE_BIT, 0,
                            sizeof(sgsrConstants), &sgsrConstants);
         vkCmdDispatch(cmd,
-                      FsrUpscaler::sgsrDispatchGroupCount(g_context->presentWidth),
-                      FsrUpscaler::sgsrDispatchGroupCount(g_context->presentHeight), 1);
+                      FsrUpscaler::sgsrDispatchGroupCount(dstWidth),
+                      FsrUpscaler::sgsrDispatchGroupCount(dstHeight), 1);
     } else {
         const FsrUpscaler::EasuPushConstants easuConstants = FsrUpscaler::buildEasuConstants(
-            g_context->width,
-            g_context->height,
-            g_context->presentWidth,
-            g_context->presentHeight);
+            srcWidth, srcHeight, dstWidth, dstHeight);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_context->upscalePipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                g_context->upscalePipelineLayout, 0, 1, &g_context->upscaleDsSet,
+                                g_context->upscalePipelineLayout, 0, 1, &sets.easu,
                                 0, nullptr);
         vkCmdPushConstants(cmd, g_context->upscalePipelineLayout,
                            VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -3848,7 +3980,7 @@ bool upscaleImageFromLocked(VkImage srcImage,
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_context->upscaleRcasPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 g_context->upscalePipelineLayout, 0, 1,
-                                &g_context->upscaleRcasDsSet, 0, nullptr);
+                                &sets.rcas, 0, nullptr);
         vkCmdPushConstants(cmd, g_context->upscalePipelineLayout,
                            VK_SHADER_STAGE_COMPUTE_BIT, 0,
                            sizeof(rcasConstants), &rcasConstants);
@@ -3874,6 +4006,113 @@ bool upscaleImageFromLocked(VkImage srcImage,
                          0, nullptr,
                          0, nullptr,
                          1, &releaseBarrier);
+    return true;
+}
+
+// 画质增强：把原始帧（串流分辨率 RGBA 源图）经所选超分算法放大到 present 目标尺寸。
+bool recordRealFrameUpscaleLocked(VkCommandBuffer cmd, uint32_t slot) {
+    if (g_context == nullptr || !g_context->realUpscaleEnabled) {
+        return true;
+    }
+    if (slot >= static_cast<uint32_t>(kFrayxelAsyncSlots) ||
+        g_context->realSourceImages[slot] == VK_NULL_HANDLE ||
+        g_context->realSourceViews[slot] == VK_NULL_HANDLE) {
+        return false;
+    }
+    const VkImage dstImage =
+        slot == 0 ? g_context->realOutputImage : g_context->realOutput1Image;
+    const UpscaleDescriptorSets sets{
+        g_context->realEasuDsSets[slot],
+        g_context->realRcasDsSets[slot],
+        g_context->realSgsrDsSets[slot],
+        VK_NULL_HANDLE,
+    };
+    return recordUpscaleImageLocked(cmd,
+                                    g_context->realSourceImages[slot],
+                                    g_context->realSourceViews[slot],
+                                    dstImage,
+                                    g_context->streamWidth,
+                                    g_context->streamHeight,
+                                    g_context->presentWidth,
+                                    g_context->presentHeight,
+                                    false,
+                                    sets,
+                                    false);
+}
+
+bool upscaleImageFromLocked(VkImage srcImage,
+                            VkImageView srcView,
+                            bool externalSource,
+                            bool logThisFrame,
+                            int64_t* outWaitMs,
+                            VkCommandBuffer sharedCmd = VK_NULL_HANDLE,
+                            const std::atomic<bool>* cancelFlag = nullptr) {
+    if (outWaitMs != nullptr) {
+        *outWaitMs = -1;
+    }
+    if (g_context == nullptr || g_vk == nullptr ||
+        srcImage == VK_NULL_HANDLE || srcView == VK_NULL_HANDLE) {
+        return false;
+    }
+    const bool fused = sharedCmd != VK_NULL_HANDLE;
+    const bool useSgsr = g_upscaler.load(std::memory_order_acquire) == kUpscalerSgsr;
+    const UpscaleDescriptorSets sets{
+        g_context->upscaleDsSet,
+        g_context->upscaleRcasDsSet,
+        g_context->sgsrDsSet,
+        g_context->copyDsSet,
+    };
+    const bool useCopy =
+        sets.copy != VK_NULL_HANDLE &&
+        g_context->copyPipeline != VK_NULL_HANDLE &&
+        g_context->vkFormat == g_context->presentVkFormat &&
+        g_context->width == g_context->presentWidth &&
+        g_context->height == g_context->presentHeight;
+    const bool upscaleObjectsReady = useSgsr
+        ? (g_context->sgsrPipeline != VK_NULL_HANDLE && sets.sgsr != VK_NULL_HANDLE)
+        : (g_context->upscalePipeline != VK_NULL_HANDLE &&
+           g_context->upscaleRcasPipeline != VK_NULL_HANDLE &&
+           sets.easu != VK_NULL_HANDLE &&
+           sets.rcas != VK_NULL_HANDLE);
+    if (!upscaleObjectsReady) {
+        return false;
+    }
+    if (!fused && !ensureUpscaleObjectsLocked()) {
+        return false;
+    }
+
+    VkDevice device = g_vk->device;
+    VkCommandBuffer cmd = fused ? sharedCmd : g_context->upscaleCmd;
+    VkFence fence = g_context->upscaleFence;
+    if (!fused) {
+        vkResetCommandBuffer(cmd, 0);
+        vkResetFences(device, 1, &fence);
+        VkCommandBufferBeginInfo cmdBi{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .pNext = nullptr,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            .pInheritanceInfo = nullptr,
+        };
+        vkBeginCommandBuffer(cmd, &cmdBi);
+    }
+
+    if (!recordUpscaleImageLocked(cmd,
+                                  srcImage,
+                                  srcView,
+                                  g_context->interpOutputImage,
+                                  g_context->width,
+                                  g_context->height,
+                                  g_context->presentWidth,
+                                  g_context->presentHeight,
+                                  externalSource,
+                                  sets,
+                                  true)) {
+        LOGE("stage3.3u: record upscale failed");
+        if (!fused) {
+            vkEndCommandBuffer(cmd);
+        }
+        return false;
+    }
 
     if (fused) {
         // 已并入调用方的命令缓冲区（Frayxel + 首张中间帧上采样共用一次 submit/wait）。
@@ -3946,6 +4185,127 @@ bool upscaleImageFromLocked(VkImage srcImage,
              g_context->width, g_context->height,
              g_context->presentWidth, g_context->presentHeight,
              useCopy ? "copy" : (useSgsr ? "sgsr" : "fsr1"));
+    }
+    return true;
+}
+
+// 异步双槽模式下真实帧由消费线程在等待 slot fence 后顺序上采样，
+// 避免与另一端仍独立的中间帧上采样并发共用 fsrIntermediate/upscaleCmd。
+bool upscaleRealFrameAsyncLocked(ContextResources& ctx,
+                                 uint32_t slot,
+                                 int64_t* outWaitMs,
+                                 const std::atomic<bool>* cancelFlag) {
+    if (outWaitMs != nullptr) {
+        *outWaitMs = -1;
+    }
+    if (!ctx.realUpscaleEnabled) {
+        return true;
+    }
+    if (g_context == nullptr || g_vk == nullptr || g_context.get() != &ctx ||
+        slot >= static_cast<uint32_t>(kFrayxelAsyncSlots) ||
+        ctx.realSourceImages[slot] == VK_NULL_HANDLE ||
+        ctx.realSourceViews[slot] == VK_NULL_HANDLE) {
+        return false;
+    }
+    const VkImage dstImage =
+        slot == 0 ? ctx.realOutputImage : ctx.realOutput1Image;
+    if (dstImage == VK_NULL_HANDLE || !ensureUpscaleObjectsLocked()) {
+        return false;
+    }
+    const UpscaleDescriptorSets sets{
+        ctx.realEasuDsSets[slot],
+        ctx.realRcasDsSets[slot],
+        ctx.realSgsrDsSets[slot],
+        VK_NULL_HANDLE,
+    };
+    VkDevice device = g_vk->device;
+    VkCommandBuffer cmd = ctx.upscaleCmd;
+    VkFence fence = ctx.upscaleFence;
+    vkResetCommandBuffer(cmd, 0);
+    vkResetFences(device, 1, &fence);
+    VkCommandBufferBeginInfo cmdBi{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .pNext = nullptr,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        .pInheritanceInfo = nullptr,
+    };
+    vkBeginCommandBuffer(cmd, &cmdBi);
+    if (!recordUpscaleImageLocked(cmd,
+                                  ctx.realSourceImages[slot],
+                                  ctx.realSourceViews[slot],
+                                  dstImage,
+                                  ctx.streamWidth,
+                                  ctx.streamHeight,
+                                  ctx.presentWidth,
+                                  ctx.presentHeight,
+                                  false,
+                                  sets,
+                                  false)) {
+        LOGE("Frayxel async: real frame upscale record failed slot=%u", slot);
+        vkEndCommandBuffer(cmd);
+        return false;
+    }
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+        LOGE("Frayxel async: real frame upscale end failed slot=%u", slot);
+        return false;
+    }
+    VkSubmitInfo si{
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = nullptr,
+        .waitSemaphoreCount = 0,
+        .pWaitSemaphores = nullptr,
+        .pWaitDstStageMask = nullptr,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd,
+        .signalSemaphoreCount = 0,
+        .pSignalSemaphores = nullptr,
+    };
+    VkResult sres = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+        sres = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+    }
+    if (sres != VK_SUCCESS) {
+        LOGE("Frayxel async: real frame upscale submit failed res=%d", sres);
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    VkResult wres = VK_TIMEOUT;
+    if (cancelFlag == nullptr) {
+        wres = vkWaitForFences(device, 1, &fence, VK_TRUE, 1'000'000'000ULL);
+    } else {
+        const auto deadline = t0 + std::chrono::seconds(1);
+        while (!cancelFlag->load(std::memory_order_acquire)) {
+            wres = vkWaitForFences(device, 1, &fence, VK_TRUE, 10'000'000ULL);
+            if (wres == VK_SUCCESS || wres != VK_TIMEOUT) {
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+        }
+        if (cancelFlag->load(std::memory_order_acquire)) {
+            if (outWaitMs != nullptr) {
+                *outWaitMs = elapsedMs(t0, std::chrono::steady_clock::now());
+            }
+            return false;
+        }
+    }
+    const int64_t waitMs = elapsedMs(t0, std::chrono::steady_clock::now());
+    if (outWaitMs != nullptr) {
+        *outWaitMs = waitMs;
+    }
+    if (wres != VK_SUCCESS) {
+        LOGE("Frayxel async: real frame upscale wait failed res=%d", wres);
+        waitQueueIdleWithTimeout(device, g_vk->queue, 500'000'000ULL,
+                                 "real-frame async upscale wait-fence failure");
+        return false;
+    }
+    if (waitMs >= 4 && shouldLogSlowEvent()) {
+        LOGI("stage3.3u: real-frame async upscale ok slot=%u wait=%lldms src=%ux%u dst=%ux%u",
+             slot, static_cast<long long>(waitMs),
+             ctx.streamWidth, ctx.streamHeight,
+             ctx.presentWidth, ctx.presentHeight);
     }
     return true;
 }
@@ -4080,7 +4440,20 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                 }
             }
         }
-        if (fenceOk && !stopping) {
+        bool realFrameReady = true;
+        if (ctx->realUpscaleEnabled && fenceOk && !stopping) {
+            int64_t realUpscaleWaitMs = -1;
+            realFrameReady = upscaleRealFrameAsyncLocked(
+                *ctx, slot, &realUpscaleWaitMs, &ctx->fxAsyncStop);
+            if (!realFrameReady) {
+                if (ctx->fxAsyncStop.load(std::memory_order_acquire)) {
+                    stopping = true;
+                } else {
+                    LOGE("Frayxel async consumer: real frame upscale failed slot=%u", slot);
+                }
+            }
+        }
+        if (fenceOk && !stopping && realFrameReady) {
             AHardwareBuffer* realAhb =
                 slot == 0 ? ctx->realOutput.get() : ctx->realOutput1.get();
             if (realAhb != nullptr) {
@@ -4510,7 +4883,9 @@ bool dispatchRealOnlyLocked(DecoderAhbImport& decoderImport, const char* tag) {
         LOGW("Frayxel async disabled: drained consumer before real-only fallback");
     }
     if (ctx.pipeline == VK_NULL_HANDLE || ctx.dsSets[2] == VK_NULL_HANDLE ||
-        ctx.realOutputImage == VK_NULL_HANDLE) {
+        ctx.realOutputImage == VK_NULL_HANDLE ||
+        (ctx.realUpscaleEnabled &&
+         (ctx.realSourceImages[0] == VK_NULL_HANDLE || ctx.realOutputView == VK_NULL_HANDLE))) {
         return false;
     }
     if (!ensureDispatchObjectsLocked()) {
@@ -4570,14 +4945,14 @@ bool dispatchRealOnlyLocked(DecoderAhbImport& decoderImport, const char* tag) {
     barriers[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
     barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barriers[1].image = ctx.realOutputImage;
+    barriers[1].image = ctx.realUpscaleEnabled ? ctx.realSourceImages[0] : ctx.realOutputImage;
     barriers[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
     vkCmdPipelineBarrier(cmd,
                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 0, nullptr, 0, nullptr, 2, barriers);
-    if (ctx.presentPipeline != VK_NULL_HANDLE) {
+    if (!ctx.realUpscaleEnabled && ctx.presentPipeline != VK_NULL_HANDLE) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.presentPipeline);
     } else {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipeline);
@@ -4589,7 +4964,14 @@ bool dispatchRealOnlyLocked(DecoderAhbImport& decoderImport, const char* tag) {
         .srcUvScaleY = ctx.srcUvScaleY,
     };
     vkCmdPushConstants(cmd, ctx.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    vkCmdDispatch(cmd, (ctx.presentWidth + 7U) / 8U, (ctx.presentHeight + 7U) / 8U, 1);
+    const uint32_t realYuvWidth = ctx.realUpscaleEnabled ? ctx.streamWidth : ctx.presentWidth;
+    const uint32_t realYuvHeight = ctx.realUpscaleEnabled ? ctx.streamHeight : ctx.presentHeight;
+    vkCmdDispatch(cmd, (realYuvWidth + 7U) / 8U, (realYuvHeight + 7U) / 8U, 1);
+    if (ctx.realUpscaleEnabled && !recordRealFrameUpscaleLocked(cmd, 0)) {
+        LOGE("Frayxel fallback: real frame upscale record failed");
+        vkEndCommandBuffer(cmd);
+        return false;
+    }
 
     VkImageMemoryBarrier release{};
     release.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -4663,6 +5045,9 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
     const auto frameStart = std::chrono::steady_clock::now();
 
     const uint32_t jobSlot = ctx.fxAsyncNextSlot % static_cast<uint32_t>(kFrayxelAsyncSlots);
+    if (ctx.realUpscaleEnabled && ctx.realSourceImages[jobSlot] == VK_NULL_HANDLE) {
+        return false;
+    }
     {
         std::lock_guard<std::mutex> slotLock(ctx.fxSlotMutex);
         if (ctx.fxSlotInUse[jobSlot]) {
@@ -4768,7 +5153,7 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
         b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = realOutputImage;
+        b.image = ctx.realUpscaleEnabled ? ctx.realSourceImages[jobSlot] : realOutputImage;
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
     for (int i = 0; i < FX_MAX_OUTPUTS; ++i) {
@@ -4810,15 +5195,17 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
     const uint32_t fgGy = (ctx.height + 7U) / 8U;
     vkCmdDispatch(cmd, fgGx, fgGy, 1);
 
-    if (ctx.presentPipeline != VK_NULL_HANDLE) {
+    if (!ctx.realUpscaleEnabled && ctx.presentPipeline != VK_NULL_HANDLE) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.presentPipeline);
+    } else if (ctx.realUpscaleEnabled) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipeline);
     }
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                             ctx.pipelineLayout, 0, 1, &realDs,
                             0, nullptr);
-    const uint32_t presentGx = (ctx.presentWidth + 7U) / 8U;
-    const uint32_t presentGy = (ctx.presentHeight + 7U) / 8U;
-    vkCmdDispatch(cmd, presentGx, presentGy, 1);
+    const uint32_t realYuvWidth = ctx.realUpscaleEnabled ? ctx.streamWidth : ctx.presentWidth;
+    const uint32_t realYuvHeight = ctx.realUpscaleEnabled ? ctx.streamHeight : ctx.presentHeight;
+    vkCmdDispatch(cmd, (realYuvWidth + 7U) / 8U, (realYuvHeight + 7U) / 8U, 1);
 
     VkImageMemoryBarrier readBarrier{};
     readBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -5020,7 +5407,9 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         ctx.dsSets[0] == VK_NULL_HANDLE ||
         ctx.dsSets[2] == VK_NULL_HANDLE ||
         ctx.input0Image == VK_NULL_HANDLE ||
-        ctx.realOutputImage == VK_NULL_HANDLE) {
+        ctx.realOutputImage == VK_NULL_HANDLE ||
+        (ctx.realUpscaleEnabled &&
+         (ctx.realSourceImages[0] == VK_NULL_HANDLE || ctx.realOutputView == VK_NULL_HANDLE))) {
         return false;
     }
     {
@@ -5217,7 +5606,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = realOutputImage;
+        b.image = ctx.realUpscaleEnabled ? ctx.realSourceImages[0] : realOutputImage;
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
     for (int i = 0; i < FX_MAX_OUTPUTS; ++i) {
@@ -5258,15 +5647,22 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     const uint32_t fgGy = (ctx.height + 7U) / 8U;
     vkCmdDispatch(cmd, fgGx, fgGy, 1);
 
-    if (ctx.presentPipeline != VK_NULL_HANDLE) {
+    if (!ctx.realUpscaleEnabled && ctx.presentPipeline != VK_NULL_HANDLE) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.presentPipeline);
+    } else if (ctx.realUpscaleEnabled) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipeline);
     }
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                             ctx.pipelineLayout, 0, 1, &ctx.dsSets[2],
                             0, nullptr);
-    const uint32_t presentGx = (ctx.presentWidth + 7U) / 8U;
-    const uint32_t presentGy = (ctx.presentHeight + 7U) / 8U;
-    vkCmdDispatch(cmd, presentGx, presentGy, 1);
+    const uint32_t realYuvWidth = ctx.realUpscaleEnabled ? ctx.streamWidth : ctx.presentWidth;
+    const uint32_t realYuvHeight = ctx.realUpscaleEnabled ? ctx.streamHeight : ctx.presentHeight;
+    vkCmdDispatch(cmd, (realYuvWidth + 7U) / 8U, (realYuvHeight + 7U) / 8U, 1);
+    if (ctx.realUpscaleEnabled && !recordRealFrameUpscaleLocked(cmd, 0)) {
+        LOGE("Frayxel: real frame upscale record failed");
+        vkEndCommandBuffer(cmd);
+        return false;
+    }
 
     VkImageMemoryBarrier readBarrier{};
     readBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -5317,7 +5713,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         if (recordRc == FXRT_OK) {
             validMask = fxResult.validMask & outputMask;
             const bool realFirst = g_presentMode.load(std::memory_order_acquire) == 1;
-            if (validMask != 0U && !realFirst &&
+            if (validMask != 0U && !realFirst && !ctx.realUpscaleEnabled &&
                 !ctx.fxDisabled.load(std::memory_order_acquire)) {
                 uint32_t firstBit = 0;
                 for (uint32_t bit = 0; bit < FX_MAX_OUTPUTS; ++bit) {
@@ -5511,7 +5907,10 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     }
     if (g_context->pipeline == VK_NULL_HANDLE ||
         g_context->dsSets[0] == VK_NULL_HANDLE ||
-        g_context->dsSets[2] == VK_NULL_HANDLE) {
+        g_context->dsSets[2] == VK_NULL_HANDLE ||
+        (g_context->realUpscaleEnabled &&
+         (g_context->realSourceImages[0] == VK_NULL_HANDLE ||
+          g_context->realOutputView == VK_NULL_HANDLE))) {
         return false;
     }
     VkDevice device = g_vk->device;
@@ -5654,7 +6053,9 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     barriers[2].newLayout = VK_IMAGE_LAYOUT_GENERAL;
     barriers[2].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barriers[2].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barriers[2].image = realOutputImage;
+    barriers[2].image = g_context->realUpscaleEnabled
+        ? g_context->realSourceImages[0]
+        : realOutputImage;
     barriers[2].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
     vkCmdPipelineBarrier(cmd,
@@ -5684,16 +6085,27 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     const uint32_t gy = (g_context->height + 7U) / 8U;
     vkCmdDispatch(cmd, gx, gy, 1);
 
-    if (g_context->presentPipeline != VK_NULL_HANDLE) {
+    if (!g_context->realUpscaleEnabled && g_context->presentPipeline != VK_NULL_HANDLE) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                           g_context->presentPipeline);
+    } else if (g_context->realUpscaleEnabled) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_context->pipeline);
     }
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                             g_context->pipelineLayout, 0, 1, &g_context->dsSets[2],
                             0, nullptr);
-    const uint32_t presentGx = (g_context->presentWidth + 7U) / 8U;
-    const uint32_t presentGy = (g_context->presentHeight + 7U) / 8U;
-    vkCmdDispatch(cmd, presentGx, presentGy, 1);
+    const uint32_t realYuvWidth = g_context->realUpscaleEnabled
+        ? g_context->streamWidth
+        : g_context->presentWidth;
+    const uint32_t realYuvHeight = g_context->realUpscaleEnabled
+        ? g_context->streamHeight
+        : g_context->presentHeight;
+    vkCmdDispatch(cmd, (realYuvWidth + 7U) / 8U, (realYuvHeight + 7U) / 8U, 1);
+    if (g_context->realUpscaleEnabled && !recordRealFrameUpscaleLocked(cmd, 0)) {
+        LOGE("stage3.3a-iii.b.2: real frame upscale record failed");
+        vkEndCommandBuffer(cmd);
+        return false;
+    }
 
     VkImageMemoryBarrier releaseBarriers[2]{};
     releaseBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -5771,7 +6183,8 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
              slot,
              static_cast<unsigned long long>(g_context->dispatchCount),
              gx, gy, g_context->width, g_context->height,
-             presentGx, presentGy, g_context->presentWidth, g_context->presentHeight,
+             (realYuvWidth + 7U) / 8U, (realYuvHeight + 7U) / 8U,
+             g_context->presentWidth, g_context->presentHeight,
              static_cast<long long>(waitFenceMs));
     }
 

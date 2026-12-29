@@ -154,6 +154,17 @@ class FramegenInterceptor {
         }
 
         @JvmStatic
+        fun configureOutputScale(percent: Int) {
+            if (!isAvailable()) return
+            try {
+                nativeSetOutputScalePercent(percent.coerceIn(100, 200))
+
+            } catch (t: Throwable) {
+                Log.w(TAG, "failed to configure framegen output scale", t)
+            }
+        }
+
+        @JvmStatic
         fun configureHdrMode(mode: Int, fullRange: Boolean) {
             if (!isAvailable()) return
             try {
@@ -354,6 +365,9 @@ class FramegenInterceptor {
 
         @JvmStatic
         private external fun nativeSetUpscaler(upscaler: Int)
+
+        @JvmStatic
+        private external fun nativeSetOutputScalePercent(percent: Int)
 
         @JvmStatic
         private external fun nativeSetHdrMode(mode: Int, fullRange: Boolean)

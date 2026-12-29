@@ -22,6 +22,7 @@ data class FramegenRuntimeConfig(
     val adaptiveEnabled: Boolean,
     val allowAdaptiveWithoutDoubling: Boolean,
     val internalWidth: Int,
+    val outputScalePercent: Int,
     val presentMode: Int,
     val slowFrameThresholdMs: Int,
     val presentQueueMax: Int
@@ -140,6 +141,7 @@ object FramegenRuntimePlanner {
             adaptiveEnabled = adaptiveEnabled,
             allowAdaptiveWithoutDoubling = adaptiveEnabled && !regularEnabled,
             internalWidth = FramegenSettings.resolveInternalWidth(prefs, width),
+            outputScalePercent = FramegenSettings.outputScalePercent(prefs),
             presentMode = if (prefs.getBoolean(FramegenSettings.PREF_PRESENT_REAL_FIRST, false)) 1 else 0,
             slowFrameThresholdMs = prefs.getInt(
                 FramegenSettings.PREF_SLOW_THRESHOLD_MS,
