@@ -1733,7 +1733,16 @@ void ensureFrayxelStreamLocked(ContextResources& resources) {
     resources.fxStream = stream;
     resources.fxApiReady = true;
     resources.fxMode = mode;
-    resources.fxMultiplier = std::clamp(g_frayxelMultiplier.load(std::memory_order_acquire), 2, 6);
+    const int32_t requestedMultiplier =
+        std::clamp(g_frayxelMultiplier.load(std::memory_order_acquire), 2, 6);
+    const int32_t supportedMultiplier = std::min(
+        FX_MAX_OUTPUTS + 1,
+        std::max<int32_t>(2, static_cast<int32_t>(caps.maxFlowMultiplier)));
+    resources.fxMultiplier = std::min(requestedMultiplier, supportedMultiplier);
+    if (resources.fxMultiplier != requestedMultiplier) {
+        LOGW("Frayxel maxFlowMultiplier=%u: requested x%d, using x%d",
+             caps.maxFlowMultiplier, requestedMultiplier, resources.fxMultiplier);
+    }
     resources.fxWidth = static_cast<int32_t>(resources.width);
     resources.fxHeight = static_cast<int32_t>(resources.height);
     resources.fxFormat = resources.vkFormat;
@@ -1764,10 +1773,11 @@ void ensureFrayxelStreamLocked(ContextResources& resources) {
         }
     }
 
-    LOGI("Frayxel stream ready mode=%d requestedMode=%d mult=%d format=%d size=%ux%u caps=%#x",
+    LOGI("Frayxel stream ready mode=%d requestedMode=%d mult=%d requestedMult=%d format=%d size=%ux%u caps=%#x",
          resources.fxMode,
          g_frayxelMode.load(std::memory_order_acquire),
          resources.fxMultiplier,
+         std::clamp(g_frayxelMultiplier.load(std::memory_order_acquire), 2, 6),
          static_cast<int>(resources.fxFormat),
          resources.width, resources.height,
          resources.fxCapFlags);
@@ -1937,7 +1947,10 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
         }
         const auto allocateStart = std::chrono::steady_clock::now();
         resources->input0 = allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat);
-        resources->input1 = allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat);
+        // Frayxel 只读 input0；LSFG 才需要 input0/input1 乒乓。省掉 Frayxel 不用的一张整帧显存。
+        if (engine != kEngineFrayxel) {
+            resources->input1 = allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat);
+        }
         resources->realOutput = allocateOwnedColorAhb(
             resources->presentWidth, resources->presentHeight, resources->presentAhbFormat);
         resources->interpOutput = allocateOwnedColorAhb(
@@ -2019,12 +2032,14 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb, int width, int heigh
             resources->input0Image = in0.image;
             resources->input0Memory = in0.memory;
             resources->input0View = in0.view;
-            auto in1 = importOwnedColorAhb(g_vk->device, g_vk->memProps,
-                                           resources->input1.get(), ctxWidth, ctxHeight,
-                                           resources->vkFormat);
-            resources->input1Image = in1.image;
-            resources->input1Memory = in1.memory;
-            resources->input1View = in1.view;
+            if (engine != kEngineFrayxel) {
+                auto in1 = importOwnedColorAhb(g_vk->device, g_vk->memProps,
+                                               resources->input1.get(), ctxWidth, ctxHeight,
+                                               resources->vkFormat);
+                resources->input1Image = in1.image;
+                resources->input1Memory = in1.memory;
+                resources->input1View = in1.view;
+            }
             auto real = importOwnedColorAhb(g_vk->device, g_vk->memProps,
                                             resources->realOutput.get(),
                                             resources->presentWidth,
@@ -2586,17 +2601,20 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
          static_cast<int>(g_context->presentPipeline != VK_NULL_HANDLE),
          static_cast<int>(g_context->presentVkFormat));
 
-    // 6. descriptor pool + 2 个 ping-pong 集合，并预绑 binding 1 = input{0,1}View（GENERAL）。
+    // 6. descriptor pool + ping-pong 集合，并预绑 binding 1 = input{0,1}View / realOutputView（GENERAL）。
+    // Frayxel 只用 input0 与 realOutput，跳过 input1 对应的集合，避免无意义地持有 input1 图像。
     // binding 0 (combined sampler with immutable ycbcr sampler) 每帧 dispatch 时再覆盖。
+    const bool needInput1 = g_context->engine != kEngineFrayxel && g_context->input1View != VK_NULL_HANDLE;
+    const uint32_t dsCount = needInput1 ? 3U : 2U;
     VkDescriptorPoolSize poolSizes[2]{
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, dsCount },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dsCount },
     };
     VkDescriptorPoolCreateInfo dpCi{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
-        .maxSets = 3,
+        .maxSets = dsCount,
         .poolSizeCount = 2,
         .pPoolSizes = poolSizes,
     };
@@ -2610,33 +2628,45 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         g_context->dsLayout,
         g_context->dsLayout,
     };
+    VkDescriptorSet allocatedSets[3]{};
     VkDescriptorSetAllocateInfo dsAi{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .pNext = nullptr,
         .descriptorPool = g_context->dsPool,
-        .descriptorSetCount = 3,
+        .descriptorSetCount = dsCount,
         .pSetLayouts = setLayouts,
     };
-    if (vkAllocateDescriptorSets(device, &dsAi, g_context->dsSets) != VK_SUCCESS) {
+    if (vkAllocateDescriptorSets(device, &dsAi, allocatedSets) != VK_SUCCESS) {
         LOGE("stage3.3a-iii.b.1: vkAllocateDescriptorSets failed");
         return false;
+    }
+    g_context->dsSets[0] = allocatedSets[0];
+    if (needInput1) {
+        g_context->dsSets[1] = allocatedSets[1];
+        g_context->dsSets[2] = allocatedSets[2];
+    } else {
+        g_context->dsSets[1] = VK_NULL_HANDLE;
+        g_context->dsSets[2] = allocatedSets[1];
     }
 
     VkDescriptorImageInfo dstInfos[3]{
         { VK_NULL_HANDLE, g_context->input0View, VK_IMAGE_LAYOUT_GENERAL },
-        { VK_NULL_HANDLE, g_context->input1View, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, needInput1 ? g_context->input1View : VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, g_context->realOutputView, VK_IMAGE_LAYOUT_GENERAL },
     };
     VkWriteDescriptorSet preWrites[3]{};
+    uint32_t preWriteCount = 0;
     for (int i = 0; i < 3; ++i) {
-        preWrites[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        preWrites[i].dstSet = g_context->dsSets[i];
-        preWrites[i].dstBinding = 1;
-        preWrites[i].descriptorCount = 1;
-        preWrites[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        preWrites[i].pImageInfo = &dstInfos[i];
+        if (g_context->dsSets[i] == VK_NULL_HANDLE) continue;
+        preWrites[preWriteCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        preWrites[preWriteCount].dstSet = g_context->dsSets[i];
+        preWrites[preWriteCount].dstBinding = 1;
+        preWrites[preWriteCount].descriptorCount = 1;
+        preWrites[preWriteCount].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        preWrites[preWriteCount].pImageInfo = &dstInfos[i];
+        ++preWriteCount;
     }
-    vkUpdateDescriptorSets(device, 3, preWrites, 0, nullptr);
+    vkUpdateDescriptorSets(device, preWriteCount, preWrites, 0, nullptr);
 
     VkSamplerCreateInfo rgbaSamplerCi{
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -3072,7 +3102,8 @@ bool upscaleImageFromLocked(VkImage srcImage,
                             VkImageView srcView,
                             bool externalSource,
                             bool logThisFrame,
-                            int64_t* outWaitMs) {
+                            int64_t* outWaitMs,
+                            VkCommandBuffer sharedCmd = VK_NULL_HANDLE) {
     if (outWaitMs != nullptr) {
         *outWaitMs = -1;
     }
@@ -3080,6 +3111,7 @@ bool upscaleImageFromLocked(VkImage srcImage,
         srcImage == VK_NULL_HANDLE || srcView == VK_NULL_HANDLE) {
         return false;
     }
+    const bool fused = sharedCmd != VK_NULL_HANDLE;
     const bool useSgsr = g_upscaler.load(std::memory_order_acquire) == kUpscalerSgsr;
     const bool upscaleObjectsReady = useSgsr
         ? (g_context->sgsrPipeline != VK_NULL_HANDLE && g_context->sgsrDsSet != VK_NULL_HANDLE)
@@ -3090,15 +3122,17 @@ bool upscaleImageFromLocked(VkImage srcImage,
     if (!upscaleObjectsReady) {
         return false;
     }
-    if (!ensureUpscaleObjectsLocked()) {
+    if (!fused && !ensureUpscaleObjectsLocked()) {
         return false;
     }
 
     VkDevice device = g_vk->device;
-    VkCommandBuffer cmd = g_context->upscaleCmd;
+    VkCommandBuffer cmd = fused ? sharedCmd : g_context->upscaleCmd;
     VkFence fence = g_context->upscaleFence;
-    vkResetCommandBuffer(cmd, 0);
-    vkResetFences(device, 1, &fence);
+    if (!fused) {
+        vkResetCommandBuffer(cmd, 0);
+        vkResetFences(device, 1, &fence);
+    }
 
     // 重新绑定源图：LSFG 固定写 lsfgOutputImage，Frayxel 每次取 validMask 里的中间帧。
     VkDescriptorImageInfo srcInfo{
@@ -3120,13 +3154,15 @@ bool upscaleImageFromLocked(VkImage srcImage,
     };
     vkUpdateDescriptorSets(device, 1, &srcWrite, 0, nullptr);
 
-    VkCommandBufferBeginInfo cmdBi{
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .pNext = nullptr,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-        .pInheritanceInfo = nullptr,
-    };
-    vkBeginCommandBuffer(cmd, &cmdBi);
+    if (!fused) {
+        VkCommandBufferBeginInfo cmdBi{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .pNext = nullptr,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            .pInheritanceInfo = nullptr,
+        };
+        vkBeginCommandBuffer(cmd, &cmdBi);
+    }
 
     VkImageMemoryBarrier barriers[3]{};
     barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -3251,6 +3287,11 @@ bool upscaleImageFromLocked(VkImage srcImage,
                          0, nullptr,
                          0, nullptr,
                          1, &releaseBarrier);
+
+    if (fused) {
+        // 已并入调用方的命令缓冲区（Frayxel + 首张中间帧上采样共用一次 submit/wait）。
+        return true;
+    }
 
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
         LOGE("stage3.3u: vkEndCommandBuffer failed");
@@ -4074,10 +4115,29 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     const int32_t recordRc = ctx.fxApi.record(ctx.fxStream, &fxIn, &fxResult);
     bool staged = false;
     uint32_t validMask = 0;
+    // 将首张有效中间帧的上采样并入同一个 command buffer，省掉一次独立的
+    // vkQueueSubmit + vkWaitForFences；其余中间帧仍按顺序单独上采样/呈现。
+    int32_t fusedUpscaleIndex = -1;
     if (recordRc == FXRT_OK || recordRc == FXRT_WARMUP || recordRc == FXRT_HISTORY_ONLY) {
         staged = true;
         if (recordRc == FXRT_OK) {
             validMask = fxResult.validMask & outputMask;
+            const bool realFirst = g_presentMode.load(std::memory_order_acquire) == 1;
+            if (validMask != 0U && !realFirst && !ctx.fxDisabled) {
+                uint32_t firstBit = 0;
+                for (uint32_t bit = 0; bit < FX_MAX_OUTPUTS; ++bit) {
+                    if ((validMask & (1U << bit)) != 0U) {
+                        firstBit = bit;
+                        break;
+                    }
+                }
+                if ((validMask & (1U << firstBit)) != 0U &&
+                    upscaleImageFromLocked(ctx.fxOutImages[firstBit],
+                                           ctx.fxOutViews[firstBit],
+                                           false, logThisFrame, nullptr, cmd)) {
+                    fusedUpscaleIndex = static_cast<int32_t>(firstBit);
+                }
+            }
         }
     } else {
         static int s_frayxelRecordErrors = 0;
@@ -4149,7 +4209,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     if (staged && submittedOk) {
         const int32_t retireRc = ctx.fxApi.retire(ctx.fxStream, ctx.fxSlot);
         if (retireRc == FXRT_OK) {
-            ctx.fxSlot = (ctx.fxSlot + 1U) % FXRT_SLOT_COUNT;
+            // 当前路径每帧同步等待 fence 并 retire，只复用 slot 0，避免 Frayxel 为
+            // 3 个 slot 分别保留一套内部 scratch 纹理（参考 peanuts 异步才需要多 slot）。
         } else {
             static int s_frayxelRetireErrors = 0;
             if (s_frayxelRetireErrors++ < 8) {
@@ -4189,8 +4250,9 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
                 continue;
             }
             int64_t upscaleWaitMs = -1;
-            const bool upscaled = upscaleImageFromLocked(
-                ctx.fxOutImages[i], ctx.fxOutViews[i], false, logThisFrame, &upscaleWaitMs);
+            const bool upscaled = static_cast<int32_t>(i) == fusedUpscaleIndex ||
+                upscaleImageFromLocked(
+                    ctx.fxOutImages[i], ctx.fxOutViews[i], false, logThisFrame, &upscaleWaitMs);
             if (!upscaled) {
                 continue;
             }
