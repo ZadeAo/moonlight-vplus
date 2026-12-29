@@ -2735,21 +2735,27 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         { VK_NULL_HANDLE, g_context->interpOutputView, VK_IMAGE_LAYOUT_GENERAL },
     };
     VkWriteDescriptorSet upscaleWrites[4]{};
+    uint32_t upscaleWriteCount = 0;
     for (uint32_t i = 0; i < 2; ++i) {
-        upscaleWrites[i * 2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        upscaleWrites[i * 2].dstSet = upscaleSets[i];
-        upscaleWrites[i * 2].dstBinding = 0;
-        upscaleWrites[i * 2].descriptorCount = 1;
-        upscaleWrites[i * 2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        upscaleWrites[i * 2].pImageInfo = &upscaleInfos[i * 2];
-        upscaleWrites[(i * 2) + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        upscaleWrites[(i * 2) + 1].dstSet = upscaleSets[i];
-        upscaleWrites[(i * 2) + 1].dstBinding = 1;
-        upscaleWrites[(i * 2) + 1].descriptorCount = 1;
-        upscaleWrites[(i * 2) + 1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        upscaleWrites[(i * 2) + 1].pImageInfo = &upscaleInfos[(i * 2) + 1];
+        // Frayxel 引擎不 import lsfgOutputView；EASU 源图由 upscaleImageFromLocked 首次派发前写入。
+        if (i != 0 || g_context->lsfgOutputView != VK_NULL_HANDLE) {
+            VkWriteDescriptorSet& srcWrite = upscaleWrites[upscaleWriteCount++];
+            srcWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            srcWrite.dstSet = upscaleSets[i];
+            srcWrite.dstBinding = 0;
+            srcWrite.descriptorCount = 1;
+            srcWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            srcWrite.pImageInfo = &upscaleInfos[i * 2];
+        }
+        VkWriteDescriptorSet& dstWrite = upscaleWrites[upscaleWriteCount++];
+        dstWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        dstWrite.dstSet = upscaleSets[i];
+        dstWrite.dstBinding = 1;
+        dstWrite.descriptorCount = 1;
+        dstWrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        dstWrite.pImageInfo = &upscaleInfos[(i * 2) + 1];
     }
-    vkUpdateDescriptorSets(device, 4, upscaleWrites, 0, nullptr);
+    vkUpdateDescriptorSets(device, upscaleWriteCount, upscaleWrites, 0, nullptr);
 
     g_context->boundExternalFormat = fp.externalFormat;
     LOGI("stage3.3a-iii.b.1: ycbcr conversion + sampler + pipeline ready "
@@ -3074,7 +3080,8 @@ bool upscaleImageFromLocked(VkImage srcImage,
     barriers[2].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
     vkCmdPipelineBarrier(cmd,
-                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         externalSource ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                        : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0,
                          0, nullptr,
@@ -3893,7 +3900,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
     vkCmdPipelineBarrier(cmd,
-                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         ctx.fxInputInitialized ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                                : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0,
                          0, nullptr,
@@ -4039,24 +4047,26 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     }
     if (staged && submittedOk) {
         const int32_t retireRc = ctx.fxApi.retire(ctx.fxStream, ctx.fxSlot);
-        if (retireRc != FXRT_OK) {
+        if (retireRc == FXRT_OK) {
+            ctx.fxSlot = (ctx.fxSlot + 1U) % FXRT_SLOT_COUNT;
+        } else {
             static int s_frayxelRetireErrors = 0;
             if (s_frayxelRetireErrors++ < 8) {
                 LOGE("Frayxel retire failed rc=%d err=%s", retireRc,
                      ctx.fxApi.lastError != nullptr ? ctx.fxApi.lastError() : "");
             }
-            if (retireRc == FXRT_DEVICE_LOST) {
-                ctx.fxDisabled = true;
-            }
+            // slot 未成功回收时不再复用该 slot，直接退到真实帧兜底。
+            ctx.fxDisabled = true;
         }
-        ctx.fxSlot = (ctx.fxSlot + 1U) % FXRT_SLOT_COUNT;
-    } else if (staged) {
-        ctx.fxApi.cancel(ctx.fxStream, ctx.fxSlot);
     }
+    // submitted() 失败时录制已随 vkQueueSubmit 提交过，不能再调用 cancel()；
+    // 前面已置 fxDisabled，流会在 reset 时整体销毁。
 
     ctx.dispatchCount += 1;
     ctx.fxInputInitialized = true;
-    ctx.fxNeedReset = false;
+    if (staged) {
+        ctx.fxNeedReset = false;
+    }
     decoderImport.layoutInitialized = true;
     recordLsfgCostLocked(waitFenceMs, logThisFrame);
     if (g_adaptive.interpSuppressFrames > 0) {
@@ -4064,6 +4074,13 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     }
 
     const bool fxUsable = !ctx.fxDisabled && validMask != 0;
+    const bool presentRealFirst = g_presentMode.load(std::memory_order_acquire) == 1;
+    bool realEnqueued = false;
+    if (fxUsable && presentRealFirst) {
+        enqueueAhbToPresenterLocked(
+            ctx.realOutput.get(), "real-pair", ctx.dispatchCount, 0);
+        realEnqueued = true;
+    }
     int enqueuedInterp = 0;
     if (fxUsable) {
         for (uint32_t i = 0; i < multiplier - 1U && i < FX_MAX_OUTPUTS; ++i) {
@@ -4085,11 +4102,13 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         }
     }
     if (enqueuedInterp == 0) {
-        enqueueAhbToPresenterLocked(
-            ctx.realOutput.get(),
-            bypassFramegen || ctx.fxDisabled ? "real-bypass" : "real",
-            ctx.dispatchCount, 0);
-    } else {
+        if (!realEnqueued) {
+            enqueueAhbToPresenterLocked(
+                ctx.realOutput.get(),
+                bypassFramegen || ctx.fxDisabled ? "real-bypass" : "real",
+                ctx.dispatchCount, 0);
+        }
+    } else if (!realEnqueued) {
         enqueueAhbToPresenterLocked(
             ctx.realOutput.get(), "real-pair", ctx.dispatchCount, multiplier);
     }
