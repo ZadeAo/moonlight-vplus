@@ -111,13 +111,23 @@ object FramegenRuntimePlanner {
             FramegenSettings.resolveLosslessDllPath(prefs) ?: return null
         }
 
+        val targetFps = presentationFps(prefs, inputFps, displayRefreshHz)
+        // Frayxel 按目标帧率/输入帧率分配每次输入的输出帧数；刷新率封顶后实际并发帧数远小于配置倍率，
+        // 队列上限按有效输出比（向上取整）计算，避免为多余帧缓冲预占内存。
+        val effectiveOutputsPerInput = if (isFrayxel && inputFps > 0) {
+            ((targetFps + inputFps - 1) / inputFps)
+                .coerceIn(1, FramegenSettings.MAX_FRAYXEL_MULTIPLIER)
+        } else {
+            FramegenSettings.DEFAULT_PRESENT_QUEUE_MAX
+        }
+
         return FramegenRuntimeConfig(
             engine = engine,
             losslessDllPath = dllPath,
             frayxelMultiplier = FramegenSettings.frayxelMultiplier(prefs),
             frayxelMode = FramegenSettings.frayxelMode(prefs),
             inputFps = inputFps,
-            presentationFps = presentationFps(prefs, inputFps, displayRefreshHz),
+            presentationFps = targetFps,
             inputHdrEnabled = inputHdrEnabled,
             // Framegen carries static transfer characteristics only. HDR10+ therefore uses
             // the same PQ mode as HDR10 while dynamic metadata remains on the direct path.
@@ -131,14 +141,10 @@ object FramegenRuntimePlanner {
                 FramegenSettings.PREF_SLOW_THRESHOLD_MS,
                 FramegenSettings.DEFAULT_SLOW_THRESHOLD_MS
             ),
-            presentQueueMax = if (isFrayxel) {
-                maxOf(
-                    FramegenSettings.DEFAULT_PRESENT_QUEUE_MAX,
-                    FramegenSettings.frayxelMultiplier(prefs)
-                )
-            } else {
-                FramegenSettings.DEFAULT_PRESENT_QUEUE_MAX
-            }
+            presentQueueMax = maxOf(
+                FramegenSettings.DEFAULT_PRESENT_QUEUE_MAX,
+                effectiveOutputsPerInput
+            )
         )
     }
 

@@ -1733,7 +1733,8 @@ void ensureFrayxelStreamLocked(ContextResources& resources) {
     resources.fxOutputCredit = 0.0;
     resources.fxSmoothedIntervalMs = 0.0;
 
-    for (int i = 0; i < FX_MAX_OUTPUTS; ++i) {
+    // 只分配当前倍率会用到的中间帧槽位（最高倍率 - 1），避免原画分辨率下多占数张整帧显存。
+    for (int i = 0; i < resources.fxMultiplier - 1; ++i) {
         const auto out = createDeviceColorImage(
             g_vk->device, g_vk->memProps, resources.width, resources.height, resources.vkFormat);
         resources.fxOutImages[i] = out.image;
