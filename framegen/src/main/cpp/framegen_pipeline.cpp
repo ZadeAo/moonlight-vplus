@@ -306,6 +306,8 @@ struct ContextResources {
     // 画质增强：原始帧先按串流分辨率转成 RGBA，再经所选超分算法放大到 present 尺寸。
     uint32_t streamWidth{0};
     uint32_t streamHeight{0};
+    uint32_t decoderWidth{0};
+    uint32_t decoderHeight{0};
     bool realUpscaleEnabled{false};
     VkImage realSourceImages[kFrayxelAsyncSlots]{};
     VkDeviceMemory realSourceMemories[kFrayxelAsyncSlots]{};
@@ -694,6 +696,11 @@ std::mutex g_npuDirMutex;
 std::string g_npuFsr4Dir;
 std::atomic<ProbeState> g_probeState{ProbeState::kUninitialized};
 std::atomic<ContextBootState> g_contextBootState{ContextBootState::kUninitialized};
+// 当前已 bootstrap 上下文绑定的流/decoder AHB 尺寸，用于每帧快速校验实际解码尺寸。
+std::atomic<uint32_t> g_bootStreamWidth{0};
+std::atomic<uint32_t> g_bootStreamHeight{0};
+std::atomic<uint32_t> g_bootDecoderWidth{0};
+std::atomic<uint32_t> g_bootDecoderHeight{0};
 std::atomic<bool> g_hdrEnabled{false};
 std::atomic<int32_t> g_hdrMode{kHdrModeSdr};
 std::atomic<bool> g_hdrFullRange{false};
@@ -747,6 +754,31 @@ void releasePresentLease(const std::shared_ptr<PresentReadLease>& lease, AHardwa
     if (erased) {
         g_interpPoolCv.notify_all();
     }
+}
+
+// 停止 presenter 时兜底释放所有残留租约，避免旧线程阻塞在窗口锁时把生产者
+// 永久卡在 waitAhbReuse 上。
+void releaseAllPresentLeases() {
+    std::vector<std::shared_ptr<PresentReadLease>> leases;
+    {
+        std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+        if (g_presentLeases.empty()) {
+            return;
+        }
+        leases.reserve(g_presentLeases.size());
+        for (auto& entry : g_presentLeases) {
+            leases.push_back(entry.second);
+        }
+        g_presentLeases.clear();
+    }
+    for (auto& lease : leases) {
+        {
+            std::lock_guard<std::mutex> lock(lease->mutex);
+            lease->done = true;
+        }
+        lease->cv.notify_all();
+    }
+    g_interpPoolCv.notify_all();
 }
 
 bool waitAhbReuseInternal(AHardwareBuffer* ahb, const char* tag, int timeoutMs) {
@@ -957,6 +989,11 @@ std::thread g_presentThread;
 // 每次启动/停止 presenter 线程都会推进 epoch；旧线程即使仍阻塞在
 // ANativeWindow_lock 中，返回后也会因 epoch 失效而退出且不再触碰新会话状态。
 std::atomic<uint64_t> g_presenterEpoch{0};
+// presenter 线程退出时记录自己的 epoch，停止路径可在有限时间内 join 回收，
+// 仅在旧线程仍阻塞在 ANativeWindow_lock 时才回退 detach。
+std::atomic<uint64_t> g_presenterExitedEpoch{0};
+// cadence/重建清空 presenter 队列时推进，Frayxel 相位时钟据此重新锚定。
+std::atomic<uint64_t> g_presentPhaseGeneration{0};
 uint64_t g_presentEnqueued = 0;
 uint64_t g_presentDropped = 0;
 std::atomic<int32_t> g_presentQueueMax{2};
@@ -1054,7 +1091,8 @@ void pacePresenterFrame(std::chrono::steady_clock::time_point& nextPresentAt,
 
     const auto maxLag = interval * 3;
     const auto now = std::chrono::steady_clock::now();
-    if (isUnsetTimePoint(nextPresentAt) || now - nextPresentAt > maxLag) {
+    if (isUnsetTimePoint(nextPresentAt) || now - nextPresentAt > maxLag ||
+        nextPresentAt > now + maxLag) {
         nextPresentAt = now;
     }
     if (now < nextPresentAt) {
@@ -1281,6 +1319,7 @@ bool makeFallbackFrameLocked(PresentFrame& out) {
 }
 
 uint64_t clearPresenterQueue(const char* reason) {
+    g_presentPhaseGeneration.fetch_add(1, std::memory_order_acq_rel);
     uint64_t cleared = 0;
     {
         std::lock_guard<std::mutex> lock(g_presentMutex);
@@ -1403,9 +1442,87 @@ bool copyAhbToWindowBuffer(const PresentFrame& frame, ANativeWindow_Buffer& dst)
 void presentFrameToWindow(PresentFrame frame,
                           uint64_t epoch,
                           std::chrono::steady_clock::time_point& nextPresentAt,
-                          std::chrono::nanoseconds paceInterval) {
+                          std::chrono::nanoseconds paceInterval,
+                          std::chrono::steady_clock::duration& presentWorkEstimate) {
     if (frame.window == nullptr || (frame.rgba.empty() && frame.ahb == nullptr) ||
         frame.width <= 0 || frame.height <= 0) {
+        releasePresentFrame(frame);
+        return;
+    }
+    // 线程停止后不再触碰旧窗口/旧 AHB 租约；在阻塞窗口锁之前先释放资源。
+    if (g_presenterEpoch.load(std::memory_order_acquire) != epoch) {
+        releasePresentFrame(frame);
+        return;
+    }
+
+    const bool hasDue = !isUnsetTimePoint(frame.dueAt);
+    const bool hasPace = paceInterval > std::chrono::nanoseconds::zero();
+    const auto zeroDuration = std::chrono::steady_clock::duration::zero();
+    const auto sliceCap =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::milliseconds(2));
+    std::chrono::steady_clock::time_point postTarget{};
+    std::chrono::steady_clock::time_point waitTarget{};
+    if (hasDue) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto maxWait = hasPace
+            ? paceInterval * 2
+            : std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::milliseconds(50));
+        // 防御异常远未来的 dueAt：最多等待 2 个输出间隔。
+        auto target = frame.dueAt;
+        if (target > now + maxWait) {
+            target = now + maxWait;
+        }
+        postTarget = target;
+        // 参考 peanuts-native InlineReadiness：按实测的窗口锁 + 拷贝 + post 耗时
+        // 预留提前量，等到 dueAt 之前足够近再拿窗口 buffer 锁，不持锁等待节拍。
+        auto budget = presentWorkEstimate > zeroDuration
+            ? presentWorkEstimate
+            : std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  std::chrono::milliseconds(3));
+        if (hasPace) {
+            const auto maxBudget = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                paceInterval / 2);
+            if (maxBudget > zeroDuration && budget > maxBudget) {
+                budget = maxBudget;
+            }
+        }
+        waitTarget = postTarget - budget;
+    } else if (hasPace) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto maxLag = paceInterval * 3;
+        if (isUnsetTimePoint(nextPresentAt) || now - nextPresentAt > maxLag ||
+            nextPresentAt > now + maxLag) {
+            nextPresentAt = now;
+        }
+        postTarget = now > nextPresentAt ? now : nextPresentAt;
+        auto budget = presentWorkEstimate > zeroDuration
+            ? presentWorkEstimate
+            : std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  std::chrono::milliseconds(3));
+        const auto maxBudget = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            paceInterval / 2);
+        if (maxBudget > zeroDuration && budget > maxBudget) {
+            budget = maxBudget;
+        }
+        waitTarget = postTarget - budget;
+    }
+
+    if (!isUnsetTimePoint(waitTarget)) {
+        while (std::chrono::steady_clock::now() < waitTarget) {
+            if (g_presenterEpoch.load(std::memory_order_acquire) != epoch) {
+                releasePresentFrame(frame);
+                return;
+            }
+            const auto remaining = waitTarget - std::chrono::steady_clock::now();
+            if (remaining <= zeroDuration) {
+                break;
+            }
+            std::this_thread::sleep_for(remaining < sliceCap ? remaining : sliceCap);
+        }
+    }
+    if (g_presenterEpoch.load(std::memory_order_acquire) != epoch) {
         releasePresentFrame(frame);
         return;
     }
@@ -1418,7 +1535,11 @@ void presentFrameToWindow(PresentFrame frame,
     if (rc != 0) {
         LOGE("stage3.3c: presenter ANativeWindow_lock(%s) rc=%d",
              frame.tag.c_str(), rc);
-        pacePresenterFrame(nextPresentAt, paceInterval);
+        if (hasPace && !isUnsetTimePoint(postTarget)) {
+            nextPresentAt = postTarget + paceInterval;
+        } else {
+            pacePresenterFrame(nextPresentAt, paceInterval);
+        }
         releasePresentFrame(frame);
         return;
     }
@@ -1427,27 +1548,12 @@ void presentFrameToWindow(PresentFrame frame,
     const auto copyStart = std::chrono::steady_clock::now();
     if (fromAhb) {
         copyAhbToWindowBuffer(frame, dst);
-        // 复制完成后立即释放租约，让生产者可以复用源 AHB；随后再等到展示节拍 post。
+        // 复制完成后立即释放租约，让生产者可以复用源 AHB。
         releasePresentLease(frame.lease, frame.ahb.get());
     } else {
         copyRgbaToWindowBuffer(frame, dst);
     }
     const auto copyEnd = std::chrono::steady_clock::now();
-    const auto workBeforePace = copyEnd - totalStart;
-
-    if (!isUnsetTimePoint(frame.dueAt)) {
-        const auto nowAtPace = std::chrono::steady_clock::now();
-        if (nowAtPace < frame.dueAt) {
-            std::this_thread::sleep_until(frame.dueAt);
-        }
-        if (paceInterval > std::chrono::nanoseconds::zero()) {
-            nextPresentAt = frame.dueAt + paceInterval;
-        } else {
-            nextPresentAt = {};
-        }
-    } else {
-        pacePresenterFrame(nextPresentAt, paceInterval);
-    }
 
     const auto postStart = std::chrono::steady_clock::now();
     const int32_t postRc = ANativeWindow_unlockAndPost(frame.window);
@@ -1456,9 +1562,38 @@ void presentFrameToWindow(PresentFrame frame,
         LOGE("stage3.3c: presenter ANativeWindow_unlockAndPost(%s) rc=%d",
              frame.tag.c_str(), postRc);
     }
-    const auto totalEnd = std::chrono::steady_clock::now();
+    const auto totalWork = postEnd - totalStart;
+    // 用实际 present 工作耗时更新提前量（1~12ms 限制，避免异常值长期影响节拍）。
+    const auto minWork = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::milliseconds(1));
+    const auto maxWork = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::milliseconds(12));
+    auto clampedWork = totalWork < minWork ? minWork : (totalWork > maxWork ? maxWork : totalWork);
+    presentWorkEstimate = (presentWorkEstimate * 3 + clampedWork) / 4;
+
+    if (hasDue) {
+        if (hasPace) {
+            nextPresentAt = postTarget + paceInterval;
+        } else {
+            nextPresentAt = {};
+        }
+    } else if (hasPace) {
+        const auto afterPost = std::chrono::steady_clock::now();
+        if (afterPost - nextPresentAt > paceInterval * 3) {
+            nextPresentAt = afterPost + paceInterval;
+        } else {
+            nextPresentAt += paceInterval;
+        }
+    } else {
+        nextPresentAt = {};
+    }
+
     const int64_t totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        workBeforePace + (postEnd - postStart)).count();
+        totalWork).count();
+    const int64_t paceLateMs = hasDue
+        ? std::chrono::duration_cast<std::chrono::milliseconds>(
+              postEnd - frame.dueAt).count()
+        : 0;
     if (postRc == 0) {
         std::lock_guard<std::mutex> lock(g_presentMutex);
         if (g_presenterEpoch.load(std::memory_order_acquire) == epoch) {
@@ -1467,7 +1602,7 @@ void presentFrameToWindow(PresentFrame frame,
                 // AHB 源会被流水线快速复用，不再保留其像素用于重复帧兜底。
                 releaseLastPresentedFrameLocked();
             } else {
-                rememberFrameForFallbackLocked(frame, totalEnd);
+                rememberFrameForFallbackLocked(frame, postEnd);
             }
         }
     }
@@ -1477,7 +1612,7 @@ void presentFrameToWindow(PresentFrame frame,
     const bool logSample = (presentCount == 1 || (presentCount % 120) == 0);
     if (logSample || (totalMs >= kSlowPresentMs && shouldLogSlowEvent())) {
         LOGI("stage3.3c: presenter timing tag=%s count=%llu src=%llu/%u total=%lldms "
-             "winLock=%lldms copy=%lldms post=%lldms ahb=%d src=%dx%d display=%dx%d "
+             "winLock=%lldms copy=%lldms post=%lldms paceLate=%lldms ahb=%d src=%dx%d display=%dx%d "
              "dst=%dx%d/stride=%d",
              frame.tag.c_str(),
              static_cast<unsigned long long>(presentCount),
@@ -1487,6 +1622,7 @@ void presentFrameToWindow(PresentFrame frame,
              static_cast<long long>(elapsedMs(windowLockStart, windowLockEnd)),
              static_cast<long long>(elapsedMs(copyStart, copyEnd)),
              static_cast<long long>(elapsedMs(postStart, postEnd)),
+             static_cast<long long>(paceLateMs),
              static_cast<int>(fromAhb),
              frame.width, frame.height,
              frame.displayWidth, frame.displayHeight,
@@ -1558,6 +1694,9 @@ void presenterLoop(uint64_t epoch) {
         return g_presenterEpoch.load(std::memory_order_acquire) == epoch;
     };
     std::chrono::steady_clock::time_point nextPresentAt{};
+    std::chrono::steady_clock::duration presentWorkEstimate =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::milliseconds(3));
     for (;;) {
         PresentFrame frame;
         {
@@ -1577,7 +1716,8 @@ void presenterLoop(uint64_t epoch) {
                 }
 
                 const auto now = std::chrono::steady_clock::now();
-                if (isUnsetTimePoint(nextPresentAt) || now - nextPresentAt > interval * 3) {
+                if (isUnsetTimePoint(nextPresentAt) || now - nextPresentAt > interval * 3 ||
+                    nextPresentAt > now + interval * 3) {
                     nextPresentAt = now + interval;
                 }
                 if (now >= nextPresentAt) {
@@ -1618,8 +1758,10 @@ void presenterLoop(uint64_t epoch) {
         }
         const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
         presentFrameToWindow(std::move(frame), epoch, nextPresentAt,
-                             presenterIntervalForTarget(targetFps));
+                             presenterIntervalForTarget(targetFps),
+                             presentWorkEstimate);
     }
+    g_presenterExitedEpoch.store(epoch, std::memory_order_release);
     LOGI("stage3.3c: presenter thread exit epoch=%llu",
          static_cast<unsigned long long>(epoch));
 }
@@ -1636,6 +1778,7 @@ void ensurePresenterThreadLocked() {
 
 void stopPresenterThread() {
     std::thread presenter;
+    const uint64_t oldEpoch = g_presenterEpoch.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> lock(g_presentMutex);
         g_presenterEpoch.fetch_add(1, std::memory_order_acq_rel);
@@ -1651,11 +1794,30 @@ void stopPresenterThread() {
     }
     g_presentCv.notify_all();
     if (presenter.joinable()) {
-        // 不阻塞调用方：旧线程可能卡在 ANativeWindow_lock（BufferQueue 满或 Surface
-        // 正在销毁）。detach 后它在返回时会因 epoch 失效退出，且不再改动新会话状态。
-        presenter.detach();
-        LOGI("stage3.3c: presenter thread detached (non-blocking stop)");
+        // 等待体有界且会检查 epoch，正常情况下旧线程会很快退出；优先 join 回收，
+        // 仅当它仍阻塞在 ANativeWindow_lock（BufferQueue 满或 Surface 正在销毁）时
+        // 回退 detach，避免卡住调用方。
+        bool exited = false;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (g_presenterExitedEpoch.load(std::memory_order_acquire) == oldEpoch) {
+                exited = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (exited) {
+            presenter.join();
+            LOGI("stage3.3c: presenter thread joined epoch=%llu",
+                 static_cast<unsigned long long>(oldEpoch));
+        } else {
+            presenter.detach();
+            LOGW("stage3.3c: presenter thread detached while still exiting epoch=%llu",
+                 static_cast<unsigned long long>(oldEpoch));
+        }
     }
+    releaseAllPresentLeases();
     clearPresentBufferPool();
 }
 
@@ -2605,6 +2767,112 @@ void ensureFrayxelStreamLocked(ContextResources& resources) {
          resources.fxCapFlags);
 }
 
+void resetBootGeometry() {
+    g_bootStreamWidth.store(0, std::memory_order_release);
+    g_bootStreamHeight.store(0, std::memory_order_release);
+    g_bootDecoderWidth.store(0, std::memory_order_release);
+    g_bootDecoderHeight.store(0, std::memory_order_release);
+}
+
+struct DecoderGeometry {
+    uint32_t streamWidth{0};
+    uint32_t streamHeight{0};
+    float srcUvScaleX{1.0F};
+    float srcUvScaleY{1.0F};
+    bool actualLargerThanRequested{false};
+};
+
+DecoderGeometry resolveDecoderGeometry(const AHardwareBuffer_Desc& desc,
+                                       int requestedWidth,
+                                       int requestedHeight) {
+    DecoderGeometry geo{};
+    const uint32_t descW = desc.width;
+    const uint32_t descH = desc.height;
+    uint32_t reqW = requestedWidth > 0 ? static_cast<uint32_t>(requestedWidth) : 0;
+    uint32_t reqH = requestedHeight > 0 ? static_cast<uint32_t>(requestedHeight) : 0;
+    if (reqW == 0 || reqH == 0) {
+        reqW = descW;
+        reqH = descH;
+    }
+    // Decoder 实际输出明显大于上层请求尺寸（例如请求 720p 但实际解码出 1080p）时，
+    // 以 AHB 实际尺寸作为流尺寸，避免只采样左上角请求区域再放大；小幅差异视为对齐
+    // padding，仍按请求尺寸配合 srcUvScale 裁掉。
+    const bool descLargerWidth =
+        descW > reqW &&
+        static_cast<uint64_t>(descW) * 10ULL > static_cast<uint64_t>(reqW) * 11ULL;
+    const bool descLargerHeight =
+        descH > reqH &&
+        static_cast<uint64_t>(descH) * 10ULL > static_cast<uint64_t>(reqH) * 11ULL;
+    geo.actualLargerThanRequested = descLargerWidth || descLargerHeight;
+    if (geo.actualLargerThanRequested) {
+        geo.streamWidth = descW;
+        geo.streamHeight = descH;
+        geo.srcUvScaleX = 1.0F;
+        geo.srcUvScaleY = 1.0F;
+    } else {
+        geo.streamWidth = reqW;
+        geo.streamHeight = reqH;
+        if (descW > 0 && geo.streamWidth > 0) {
+            geo.srcUvScaleX = std::min(
+                1.0F, static_cast<float>(geo.streamWidth) / static_cast<float>(descW));
+        }
+        if (descH > 0 && geo.streamHeight > 0) {
+            geo.srcUvScaleY = std::min(
+                1.0F, static_cast<float>(geo.streamHeight) / static_cast<float>(descH));
+        }
+    }
+    return geo;
+}
+
+bool geometryMatchesBootLocked(const DecoderGeometry& geometry,
+                               const AHardwareBuffer_Desc& desc) {
+    return g_bootStreamWidth.load(std::memory_order_acquire) == geometry.streamWidth &&
+           g_bootStreamHeight.load(std::memory_order_acquire) == geometry.streamHeight &&
+           g_bootDecoderWidth.load(std::memory_order_acquire) == desc.width &&
+           g_bootDecoderHeight.load(std::memory_order_acquire) == desc.height;
+}
+
+bool teardownContextForRebootstrapLocked() {
+    g_contextBootState.store(ContextBootState::kUninitialized, std::memory_order_release);
+    resetBootGeometry();
+    if (g_context != nullptr) {
+        LOGI("stage3.2 rebuild: tearing down context stream=%ux%u decoder=%ux%u present=%ux%u",
+             g_context->streamWidth, g_context->streamHeight,
+             g_context->decoderWidth, g_context->decoderHeight,
+             g_context->presentWidth, g_context->presentHeight);
+        if (g_context->fxAsyncEnabled) {
+            stopFrayxelAsyncConsumerLocked(*g_context);
+        }
+        stopPresenterThread();
+        const bool shouldFinalizeLsfg = g_context->engine == kEngineLsfg;
+        if (g_context->fxStream != nullptr) {
+            destroyFrayxelStreamLocked(*g_context);
+        }
+        if (shouldFinalizeLsfg) {
+            LSFG_3_1::finalize();
+        }
+    } else {
+        stopPresenterThread();
+    }
+    g_context.reset();
+    bool vkIdle = true;
+    if (g_vk != nullptr && g_vk->device != VK_NULL_HANDLE) {
+        vkIdle = waitQueueIdleWithTimeout(g_vk->device, g_vk->queue,
+                                          1'000'000'000ULL, "context rebuild");
+    }
+    if (vkIdle) {
+        NpuUpscaler::shutdown();
+        g_vk.reset();
+    } else {
+        LOGW("context rebuild: GPU stalled; leaking Vulkan device");
+        NpuUpscaler::abandon();
+        g_vk.release();
+        g_contextBootState.store(ContextBootState::kFailed, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
 bool ensureVulkanAhbReady(AHardwareBuffer* ahb, int width, int height, int format) {
     if (ahb == nullptr) {
         return false;
@@ -2630,11 +2898,12 @@ bool ensureVulkanAhbReady(AHardwareBuffer* ahb, int width, int height, int forma
     return ready;
 }
 
-bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
-                               int width,
-                               int height,
-                               int format,
-                               int64_t sessionId) {
+bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
+                                   int width,
+                                   int height,
+                                   int format,
+                                   int64_t sessionId,
+                                   bool prewarmProbe) {
     if (sessionId >= 0 &&
         sessionId != g_activeSessionId.load(std::memory_order_acquire)) {
         return false;
@@ -2643,11 +2912,16 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         return false;
     }
 
+    AHardwareBuffer_Desc decoderDesc{};
+    AHardwareBuffer_describe(decoderAhb, &decoderDesc);
+    const DecoderGeometry geometry = resolveDecoderGeometry(decoderDesc, width, height);
+
     const ContextBootState state = g_contextBootState.load(std::memory_order_acquire);
     if (state == ContextBootState::kReady) {
-        return true;
-    }
-    if (state == ContextBootState::kFailed) {
+        if (prewarmProbe || geometryMatchesBootLocked(geometry, decoderDesc)) {
+            return true;
+        }
+    } else if (state == ContextBootState::kFailed) {
         return false;
     }
 
@@ -2658,21 +2932,31 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
     }
     const ContextBootState stateAfterLock = g_contextBootState.load(std::memory_order_acquire);
     if (stateAfterLock == ContextBootState::kReady) {
-        return true;
-    }
-    if (stateAfterLock == ContextBootState::kFailed) {
+        if (prewarmProbe || geometryMatchesBootLocked(geometry, decoderDesc)) {
+            return true;
+        }
+        const uint32_t prevStreamW = g_bootStreamWidth.load(std::memory_order_acquire);
+        const uint32_t prevStreamH = g_bootStreamHeight.load(std::memory_order_acquire);
+        const uint32_t prevDecoderW = g_bootDecoderWidth.load(std::memory_order_acquire);
+        const uint32_t prevDecoderH = g_bootDecoderHeight.load(std::memory_order_acquire);
+        LOGW("stage3.2 re-bootstrap: decoder geometry changed "
+             "context stream=%ux%u decoder=%ux%u -> reader=%dx%d decoder=%ux%u stream=%ux%u "
+             "uvScale=%.4fx%.4f",
+             prevStreamW, prevStreamH, prevDecoderW, prevDecoderH,
+             width, height,
+             decoderDesc.width, decoderDesc.height,
+             geometry.streamWidth, geometry.streamHeight,
+             geometry.srcUvScaleX, geometry.srcUvScaleY);
+        if (!teardownContextForRebootstrapLocked()) {
+            return false;
+        }
+    } else if (stateAfterLock == ContextBootState::kFailed) {
         return false;
     }
 
     try {
-        AHardwareBuffer_Desc decoderDesc{};
-        AHardwareBuffer_describe(decoderAhb, &decoderDesc);
-        const uint32_t streamWidth = width > 0
-            ? static_cast<uint32_t>(width)
-            : decoderDesc.width;
-        const uint32_t streamHeight = height > 0
-            ? static_cast<uint32_t>(height)
-            : decoderDesc.height;
+        const uint32_t streamWidth = geometry.streamWidth;
+        const uint32_t streamHeight = geometry.streamHeight;
         const VkExtent2D fgExtent = chooseFramegenExtent(
             streamWidth,
             streamHeight,
@@ -2682,10 +2966,22 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         const uint32_t ctxHeight = fgExtent.height;
         const auto bootStart = std::chrono::steady_clock::now();
 
-        LOGI("stage3.2 bootstrap start: owned RGBA AHB context %ux%u stream=%ux%u decoder=%ux%u fmt=0x%x usage=0x%llx target=%d internalWidth=%d outputScale=%d",
+        if (geometry.actualLargerThanRequested) {
+            static std::atomic<uint32_t> s_actualSizeWarnings{0};
+            if (s_actualSizeWarnings.fetch_add(1, std::memory_order_relaxed) < 4) {
+                LOGW("stage3.2 decoder size override: reader=%dx%d ahb=%ux%u -> stream=%ux%u",
+                     width, height, decoderDesc.width, decoderDesc.height,
+                     streamWidth, streamHeight);
+            }
+        }
+
+        LOGI("stage3.2 bootstrap start: owned RGBA AHB context %ux%u stream=%ux%u decoder=%ux%u "
+             "requested=%dx%d actualOverride=%d fmt=0x%x usage=0x%llx target=%d internalWidth=%d outputScale=%d",
              ctxWidth, ctxHeight,
              streamWidth, streamHeight,
              decoderDesc.width, decoderDesc.height,
+             width, height,
+             static_cast<int>(geometry.actualLargerThanRequested),
              decoderDesc.format,
              static_cast<unsigned long long>(decoderDesc.usage),
              g_outputFrameRate.load(std::memory_order_acquire),
@@ -2732,21 +3028,12 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         resources->height = ctxHeight;
         resources->streamWidth = streamWidth;
         resources->streamHeight = streamHeight;
+        resources->decoderWidth = decoderDesc.width;
+        resources->decoderHeight = decoderDesc.height;
+        resources->srcUvScaleX = geometry.srcUvScaleX;
+        resources->srcUvScaleY = geometry.srcUvScaleY;
         const int32_t outputScalePercent = g_outputScalePercent.load(std::memory_order_acquire);
         const bool npuRequested = g_npuUpscale.load(std::memory_order_acquire);
-        if (npuRequested) {
-            // NPU 超分固定输出 1920x1080，画质增强选项在 UI 中同时禁用。
-            resources->presentWidth = 1920u;
-            resources->presentHeight = 1080u;
-            LOGI("NPU upscale enabled: forcing present output 1920x1080 (outputScale=%d%% ignored)",
-                 outputScalePercent);
-        } else {
-            resources->presentWidth = scaleOutputDimension(streamWidth, outputScalePercent);
-            resources->presentHeight = scaleOutputDimension(streamHeight, outputScalePercent);
-        }
-        resources->realUpscaleEnabled =
-            resources->presentWidth != resources->streamWidth ||
-            resources->presentHeight != resources->streamHeight;
         const int32_t hdrMode = g_hdrMode.load(std::memory_order_acquire);
         const bool hdrFullRange = g_hdrFullRange.load(std::memory_order_acquire);
         resources->hdrMode = hdrMode;
@@ -2789,6 +3076,7 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
                 }
             }
         }
+        bool npuConfigured = false;
         {
             NpuUpscaler::setSubmitHook(npuSubmitHook);
             std::string npuDir;
@@ -2797,15 +3085,27 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
                 npuDir = g_npuFsr4Dir;
             }
             if (npuRequested) {
-                const bool outputEligible =
+                // 仅当实际流尺寸/格式适配 FSR4 Lite NPU（SDR RGBA8、<=1080p、16:9）
+                // 且配置成功时才强制 1920x1080 输出；否则回退到原画质增强/原尺寸。
+                const uint64_t aspectScaled =
+                    static_cast<uint64_t>(streamWidth) * 9ULL * 100ULL;
+                const uint64_t target16x9 =
+                    static_cast<uint64_t>(streamHeight) * 16ULL;
+                const bool aspectNear16x9 =
+                    aspectScaled >= target16x9 * 95ULL &&
+                    aspectScaled <= target16x9 * 105ULL;
+                const bool sourceEligible =
                     !resources->hdrPassthrough &&
-                    resources->presentWidth == 1920 && resources->presentHeight == 1080 &&
-                    resources->presentVkFormat == VK_FORMAT_R8G8B8A8_UNORM;
-                if (!outputEligible || npuDir.empty()) {
-                    LOGW("NPU upscale skipped: output=%ux%u fmt=%d hdr=%d dir=%s",
-                         resources->presentWidth, resources->presentHeight,
-                         static_cast<int>(resources->presentVkFormat),
+                    resources->vkFormat == VK_FORMAT_R8G8B8A8_UNORM &&
+                    streamWidth >= 426 && streamHeight >= 240 &&
+                    streamWidth <= 1920 && streamHeight <= 1080 &&
+                    aspectNear16x9;
+                if (!sourceEligible || npuDir.empty()) {
+                    LOGW("NPU upscale skipped: stream=%ux%u fmt=%d hdr=%d aspect16x9=%d dir=%s",
+                         streamWidth, streamHeight,
+                         static_cast<int>(resources->vkFormat),
                          static_cast<int>(resources->hdrPassthrough),
+                         static_cast<int>(aspectNear16x9),
                          npuDir.empty() ? "<empty>" : npuDir.c_str());
                 } else {
                     NpuUpscaler::VulkanInfo info{};
@@ -2816,22 +3116,26 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
                     info.queueFamilyIndex = g_vk->queueFamilyIndex;
                     info.instanceProcAddr = g_vk->instanceProcAddr;
                     info.deviceProcAddr = g_vk->deviceProcAddr;
-                    if (!NpuUpscaler::configure(info, npuDir)) {
+                    npuConfigured = NpuUpscaler::configure(info, npuDir);
+                    if (!npuConfigured) {
                         LOGW("NPU upscale requested but FSR4 Lite NPU is unavailable; using GPU upscaler");
                     }
                 }
             }
         }
-        if (decoderDesc.width > 0 && streamWidth > 0) {
-            resources->srcUvScaleX = std::min(
-                1.0F,
-                static_cast<float>(streamWidth) / static_cast<float>(decoderDesc.width));
+        if (npuConfigured) {
+            // NPU 超分固定输出 1920x1080，画质增强选项在 UI 中同时禁用。
+            resources->presentWidth = 1920u;
+            resources->presentHeight = 1080u;
+            LOGI("NPU upscale enabled: forcing present output 1920x1080 (outputScale=%d%% ignored)",
+                 outputScalePercent);
+        } else {
+            resources->presentWidth = scaleOutputDimension(streamWidth, outputScalePercent);
+            resources->presentHeight = scaleOutputDimension(streamHeight, outputScalePercent);
         }
-        if (decoderDesc.height > 0 && streamHeight > 0) {
-            resources->srcUvScaleY = std::min(
-                1.0F,
-                static_cast<float>(streamHeight) / static_cast<float>(decoderDesc.height));
-        }
+        resources->realUpscaleEnabled =
+            resources->presentWidth != resources->streamWidth ||
+            resources->presentHeight != resources->streamHeight;
         const auto allocateStart = std::chrono::steady_clock::now();
         resources->input0 = allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat);
         // Frayxel 同步路径只读 input0；LSFG 与 Frayxel 异步双槽才需要 input1（整帧乒乓）。
@@ -3191,6 +3495,10 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
              static_cast<void*>(g_context->fxStream), g_context->fxMultiplier,
              static_cast<int>(g_context->fxAsyncEnabled));
 
+        g_bootStreamWidth.store(g_context->streamWidth, std::memory_order_release);
+        g_bootStreamHeight.store(g_context->streamHeight, std::memory_order_release);
+        g_bootDecoderWidth.store(decoderDesc.width, std::memory_order_release);
+        g_bootDecoderHeight.store(decoderDesc.height, std::memory_order_release);
         g_contextBootState.store(ContextBootState::kReady, std::memory_order_release);
         return true;
     } catch (const std::exception& e) {
@@ -3213,9 +3521,18 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
             NpuUpscaler::abandon();
             g_vk.release();
         }
+        resetBootGeometry();
         g_contextBootState.store(ContextBootState::kFailed, std::memory_order_release);
         return false;
     }
+}
+
+bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
+                               int width,
+                               int height,
+                               int format,
+                               int64_t sessionId) {
+    return ensureContextBootstrappedImpl(decoderAhb, width, height, format, sessionId, false);
 }
 
 bool prewarmContext(int width, int height) {
@@ -3257,11 +3574,13 @@ bool prewarmContext(int width, int height) {
          width, height,
          g_outputFrameRate.load(std::memory_order_acquire),
          g_internalFramegenWidth.load(std::memory_order_acquire));
-    return ensureContextBootstrapped(
+    return ensureContextBootstrappedImpl(
         probeAhb.get(),
         width,
         height,
-        AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM);
+        AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+        -1,
+        true);
 }
 
 StatsSnapshot getStatsSnapshot() {
@@ -3317,6 +3636,7 @@ void reset(int64_t sessionId) {
         g_vk.release();
     }
     g_probeState.store(ProbeState::kUninitialized, std::memory_order_release);
+    resetBootGeometry();
     g_contextBootState.store(ContextBootState::kUninitialized, std::memory_order_release);
     g_adaptive = AdaptiveFramegenState{};
     g_adaptiveAppliedReset = g_adaptiveResetRequest.load(std::memory_order_acquire);
@@ -4971,6 +5291,8 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
     // 相位时钟：按目标输出帧率给出每张插帧/配对真实帧的目标展示时间，
     // 让同一输入帧产生的多张输出在时间轴上均匀铺开，而不是集中突发上屏。
     std::chrono::steady_clock::time_point nextPhaseAt{};
+    uint64_t appliedPhaseGeneration =
+        g_presentPhaseGeneration.load(std::memory_order_acquire);
     auto assignPhaseDue = [&]() -> std::chrono::steady_clock::time_point {
         const auto interval = presenterIntervalForTarget(
             g_outputFrameRate.load(std::memory_order_acquire));
@@ -4978,12 +5300,26 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
             return {};
         }
         const auto now = std::chrono::steady_clock::now();
-        if (isUnsetTimePoint(nextPhaseAt) || now - nextPhaseAt > interval * 3) {
-            nextPhaseAt = now;
+        // 给 Presenter 留出窗口锁 + AHB 拷贝 + post 的提前量，并吸收 NPU 生成耗时的抖动。
+        // 若 dueAt 贴近入队时刻，每批首帧都会晚于节拍上屏，4 倍插帧时形成周期性空洞；
+        // 预留约 1.25 个输出间隔后 Presenter 可提前准备并准点 post。
+        const auto presentLead = interval * 5 / 4;
+        const auto earliestDue = now + presentLead;
+        const uint64_t phaseGeneration =
+            g_presentPhaseGeneration.load(std::memory_order_acquire);
+        const bool queueReset = phaseGeneration != appliedPhaseGeneration;
+        if (queueReset) {
+            appliedPhaseGeneration = phaseGeneration;
         }
-        if (now > nextPhaseAt) {
-            // 生产偶尔迟到时以当前时刻重新锚定，避免后续帧为了追时钟而被压缩成突发。
-            nextPhaseAt = now;
+        // 迟到或超前超过 3 个输出间隔时重新锚定：既避免落后时钟造成突发，
+        // 也防止生产者快于消耗时 dueAt 持续漂移到未来，让 Presenter 越来越晚/长期持锁等待。
+        if (isUnsetTimePoint(nextPhaseAt) || queueReset ||
+            now - nextPhaseAt > interval * 3 || nextPhaseAt > now + interval * 3) {
+            nextPhaseAt = earliestDue;
+        }
+        if (nextPhaseAt < earliestDue) {
+            // 生产偶尔迟到时把相位小幅前移而不是直接贴到当前时刻，保留足够的拷贝提前量。
+            nextPhaseAt = earliestDue;
         }
         const auto due = nextPhaseAt;
         nextPhaseAt += interval;
@@ -5584,7 +5920,9 @@ bool shouldBypassFramegenLocked(int64_t timestampNs, float observedInputFps, boo
     }
     const double sampleFps = (allowHighInputBypass && timestampFps > 0.0)
         ? timestampFps
-        : static_cast<double>(observedInputFps);
+        : (observedInputFps > 1.0F
+               ? static_cast<double>(observedInputFps)
+               : timestampFps);
     const double maxSampleFps = allowHighInputBypass
         ? static_cast<double>(targetFps) * 1.35
         : 500.0;
@@ -6461,16 +6799,25 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
 
     VkDevice device = g_vk->device;
     const auto frameStart = std::chrono::steady_clock::now();
+    // 部分串流/解码路径的 Image timestamp 为 0，此时用单调到达时钟兜底，
+    // 避免 inputEma/平滑间隔一直为 0 导致信用始终不产出插帧。
+    const int64_t effectiveTimestampNs =
+        timestampNs > 0
+            ? timestampNs
+            : static_cast<int64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      frameStart.time_since_epoch()).count());
     const uint64_t nextDispatchCount = ctx.dispatchCount + 1;
     const bool logThisFrame = (nextDispatchCount == 1 || (nextDispatchCount % 60) == 0);
     const int64_t prevTimestampNs = g_adaptive.lastTimestampNs;
     const bool bypassFramegen =
-        shouldBypassFramegenLocked(timestampNs, observedInputFps, logThisFrame);
+        shouldBypassFramegenLocked(effectiveTimestampNs, observedInputFps, logThisFrame);
 
     double inputGapMs = 0.0;
     bool cadenceBreak = false;
-    if (timestampNs > 0 && prevTimestampNs > 0 && timestampNs > prevTimestampNs) {
-        inputGapMs = static_cast<double>(timestampNs - prevTimestampNs) / 1'000'000.0;
+    if (effectiveTimestampNs > 0 && prevTimestampNs > 0 &&
+        effectiveTimestampNs > prevTimestampNs) {
+        inputGapMs = static_cast<double>(effectiveTimestampNs - prevTimestampNs) / 1'000'000.0;
         const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
         if (targetFps >= 100) {
             const bool allowHighInputBypass = g_allowHighInputBypass.load(std::memory_order_acquire);
@@ -6542,6 +6889,14 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             ctx.fxSmoothedIntervalMs * static_cast<double>(targetFpsNow) / 1000.0;
         desiredOutputs = std::clamp(
             desiredOutputs, 1.0, static_cast<double>(configuredMultiplier));
+        // 平均输出接近整数倍率时（如 30fps→120Hz 4x，时间戳抖动使 desired≈3.96）
+        // 固定按整数倍率输出，避免信用累积周期性少产一帧、在 120Hz 上形成 16.7ms 空洞。
+        const double nearestOutputs = std::round(desiredOutputs);
+        if (nearestOutputs >= 1.0 &&
+            std::abs(desiredOutputs - nearestOutputs) <= 0.15) {
+            desiredOutputs = nearestOutputs;
+            ctx.fxOutputCredit = 0.0;
+        }
         ctx.fxOutputCredit += desiredOutputs;
         int outputs = static_cast<int>(std::floor(ctx.fxOutputCredit + 1e-4));
         outputs = std::clamp(outputs, 1, static_cast<int>(configuredMultiplier));
@@ -6953,6 +7308,12 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     }
     VkDevice device = g_vk->device;
     const auto frameStart = std::chrono::steady_clock::now();
+    const int64_t effectiveTimestampNs =
+        timestampNs > 0
+            ? timestampNs
+            : static_cast<int64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      frameStart.time_since_epoch()).count());
     int64_t waitFenceMs = 0;
     int64_t lsfgPresentMs = 0;
     int64_t lsfgWaitIdleMs = -1;
@@ -6960,11 +7321,13 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     const uint64_t nextDispatchCount = g_context->dispatchCount + 1;
     const bool logThisFrame = (nextDispatchCount == 1 || (nextDispatchCount % 60) == 0);
     const int64_t prevTimestampNs = g_adaptive.lastTimestampNs;
-    const bool bypassFramegen = shouldBypassFramegenLocked(timestampNs, observedInputFps, logThisFrame);
+    const bool bypassFramegen =
+        shouldBypassFramegenLocked(effectiveTimestampNs, observedInputFps, logThisFrame);
     double inputGapMs = 0.0;
     bool cadenceBreak = false;
-    if (timestampNs > 0 && prevTimestampNs > 0 && timestampNs > prevTimestampNs) {
-        inputGapMs = static_cast<double>(timestampNs - prevTimestampNs) / 1'000'000.0;
+    if (effectiveTimestampNs > 0 && prevTimestampNs > 0 &&
+        effectiveTimestampNs > prevTimestampNs) {
+        inputGapMs = static_cast<double>(effectiveTimestampNs - prevTimestampNs) / 1'000'000.0;
         const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
         if (targetFps >= 100) {
             const bool allowHighInputBypass = g_allowHighInputBypass.load(std::memory_order_acquire);
