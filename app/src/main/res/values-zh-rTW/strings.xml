@@ -530,7 +530,7 @@
     <string name="title_framegen_upscaler">超分演算法</string>
     <string name="summary_framegen_upscaler">將生成幀放大到呈現解析度時使用的演算法。</string>
     <string name="title_framegen_npu_upscale">使用 NPU 超分</string>
-    <string name="summary_framegen_npu_upscale">在 Qualcomm HTP NPU 上執行 FSR 4.1 Lite 超分（僅 SDR、1920x1080 輸出的插幀生效，不支援時自動回退至 GPU 超分）。</string>
+    <string name="summary_framegen_npu_upscale">開啟後強制輸出 1920x1080 並停用「畫質增強」選項。在 Qualcomm HTP NPU 上執行 FSR 4.1 Lite 超分（僅 SDR 插幀生效，不支援時自動回退至 GPU 超分）。</string>
     <string name="framegen_upscaler_fsr1">FSR 1.0（EASU + RCAS）</string>
     <string name="framegen_upscaler_sgsr">SGSR 1（Snapdragon GSR）</string>
     <string name="framegen_quality_performance">性能優先（25%，推薦）</string>

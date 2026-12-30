@@ -2666,8 +2666,17 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         resources->streamWidth = streamWidth;
         resources->streamHeight = streamHeight;
         const int32_t outputScalePercent = g_outputScalePercent.load(std::memory_order_acquire);
-        resources->presentWidth = scaleOutputDimension(streamWidth, outputScalePercent);
-        resources->presentHeight = scaleOutputDimension(streamHeight, outputScalePercent);
+        const bool npuRequested = g_npuUpscale.load(std::memory_order_acquire);
+        if (npuRequested) {
+            // NPU 超分固定输出 1920x1080，画质增强选项在 UI 中同时禁用。
+            resources->presentWidth = 1920u;
+            resources->presentHeight = 1080u;
+            LOGI("NPU upscale enabled: forcing present output 1920x1080 (outputScale=%d%% ignored)",
+                 outputScalePercent);
+        } else {
+            resources->presentWidth = scaleOutputDimension(streamWidth, outputScalePercent);
+            resources->presentHeight = scaleOutputDimension(streamHeight, outputScalePercent);
+        }
         resources->realUpscaleEnabled =
             resources->presentWidth != resources->streamWidth ||
             resources->presentHeight != resources->streamHeight;
@@ -2715,7 +2724,6 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         }
         {
             NpuUpscaler::setSubmitHook(npuSubmitHook);
-            const bool npuRequested = g_npuUpscale.load(std::memory_order_acquire);
             std::string npuDir;
             {
                 std::lock_guard<std::mutex> lock(g_npuDirMutex);

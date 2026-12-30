@@ -1257,7 +1257,7 @@
     <string name="title_framegen_upscaler">Апскейлер</string>
     <string name="summary_framegen_upscaler">Алгоритм масштабирования сгенерированных кадров до разрешения вывода.</string>
     <string name="title_framegen_npu_upscale">Использовать NPU для апскейлинга</string>
-    <string name="summary_framegen_npu_upscale">Запускать FSR 4.1 Lite на NPU Qualcomm HTP для сгенерированных кадров (SDR, вывод 1920x1080). При недоступности используется GPU-апскейлер.</string>
+    <string name="summary_framegen_npu_upscale">При включении принудительно выводит 1920x1080 и отключает «Улучшение качества». Запускает FSR 4.1 Lite на NPU Qualcomm HTP для сгенерированных кадров (только SDR; при недоступности используется GPU-апскейлер).</string>
     <string name="framegen_upscaler_fsr1">FSR 1.0 (EASU + RCAS)</string>
     <string name="framegen_upscaler_sgsr">SGSR 1 (Snapdragon GSR)</string>
     <string name="framegen_quality_performance">Скорость (25%, рекомендуется)</string>
