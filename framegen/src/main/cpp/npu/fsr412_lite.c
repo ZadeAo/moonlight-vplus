@@ -236,6 +236,14 @@ struct WlFsr412Lite {
 
     L4ViewEnt vcache[L4_VIEW_CACHE];
     int vcache_n;
+
+    // 每槽独立的时序状态图，支持两个 NPU 槽位重叠执行而不互相覆盖。
+    L4Img sync_history[2];
+    L4Img sync_reproj[2];
+    L4Img sync_recurrent[2];
+    VkImageView active_history_view;
+    VkImageView active_reproj_view;
+    VkImageView active_recurrent_view;
 };
 
 static uint64_t l4_us(void) {
@@ -1022,6 +1030,9 @@ WlFsr412Lite *wl_fsr412_lite_create(const WlVkDispatch *vk, const char *fsr4_dir
 
     c->gpu_ready = 1;
     c->need_reset = 1;
+    c->active_history_view = c->imgs[L4_IMG_HISTORY].view;
+    c->active_reproj_view = c->imgs[L4_IMG_REPROJ].view;
+    c->active_recurrent_view = c->imgs[L4_IMG_RECURRENT].view;
     L4_LOGI("AMD FSR 4.1.2 Lite INT8 GPU DP4a pipeline READY (12 passes, classic descriptors, sg32=%d, scratch=%u B)",
             c->sg32, c->layout.stride);
     return c;
@@ -1121,23 +1132,23 @@ static void l4_write_sets(WlFsr412Lite *c, uint32_t slot, VkBuffer scratch_buf,
                     else if (bn == 130u) v = c->imgs[L4_IMG_EXPOSURE].view;
                 } else if (i == 1u) {
                     switch (bn) {
-                        case 0u:   v = c->imgs[L4_IMG_HISTORY].view; break;
+                        case 0u:   v = c->active_history_view ? c->active_history_view : c->imgs[L4_IMG_HISTORY].view; break;
                         case 1u:   v = vmv; lay = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; break;
                         case 2u:   v = vdep; lay = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; break;
                         case 3u:   v = vcol; lay = post_col_lay; break; // prepass always binds the same colour as its postpass
-                        case 4u:   v = c->imgs[L4_IMG_RECURRENT].view; break;
+                        case 4u:   v = c->active_recurrent_view ? c->active_recurrent_view : c->imgs[L4_IMG_RECURRENT].view; break;
                         case 17u:  v = c->imgs[L4_IMG_EXPOSURE].view; break;
-                        case 131u: v = c->imgs[L4_IMG_REPROJ].view; break;
+                        case 131u: v = c->active_reproj_view ? c->active_reproj_view : c->imgs[L4_IMG_REPROJ].view; break;
                         default: break;
                     }
                 } else if (i == 10u) {
                     switch (bn) {
                         case 3u:   v = vpost_col; lay = post_col_lay; break;
-                        case 9u:   v = c->imgs[L4_IMG_REPROJ].view; break;
+                        case 9u:   v = c->active_reproj_view ? c->active_reproj_view : c->imgs[L4_IMG_REPROJ].view; break;
                         case 17u:  v = c->imgs[L4_IMG_EXPOSURE].view; break;
-                        case 129u: v = c->imgs[L4_IMG_HISTORY].view; break;
+                        case 129u: v = c->active_history_view ? c->active_history_view : c->imgs[L4_IMG_HISTORY].view; break;
                         case 130u: v = vout; break;
-                        case 134u: v = c->imgs[L4_IMG_RECURRENT].view; break;
+                        case 134u: v = c->active_recurrent_view ? c->active_recurrent_view : c->imgs[L4_IMG_RECURRENT].view; break;
                         default: break;
                     }
                 }
@@ -1249,6 +1260,21 @@ static int l4_sync_init_once(WlFsr412Lite *c, VkCommandBuffer cb) {
         memset(&zero, 0, sizeof zero);
         VkClearColorValue ones = { .float32 = { 1.0f, 1.0f, 1.0f, 1.0f } };
         VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        const VkImageUsageFlags sync_iu = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        for (int s = 0; s < 2; s++) {
+            if (!c->sync_history[s].img &&
+                !l4_make_img(vk, &c->sync_history[s], c->layout.w, c->layout.h, VK_FORMAT_R16G16B16A16_SFLOAT, sync_iu)) {
+                return 0;
+            }
+            if (!c->sync_reproj[s].img &&
+                !l4_make_img(vk, &c->sync_reproj[s], c->layout.w, c->layout.h, VK_FORMAT_R16G16B16A16_SFLOAT, sync_iu)) {
+                return 0;
+            }
+            if (!c->sync_recurrent[s].img &&
+                !l4_make_img(vk, &c->sync_recurrent[s], c->layout.w, c->layout.h, VK_FORMAT_R8G8B8A8_UNORM, sync_iu)) {
+                return 0;
+            }
+        }
         for (int i = 0; i < L4_IMG_COUNT; i++) {
             l4_img_bar_asp(vk, cb, c->imgs[i].img, VK_IMAGE_ASPECT_COLOR_BIT,
                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
@@ -1256,6 +1282,16 @@ static int l4_sync_init_once(WlFsr412Lite *c, VkCommandBuffer cb) {
                            0, VK_ACCESS_TRANSFER_WRITE_BIT);
             vk->CmdClearColorImage(cb, c->imgs[i].img, VK_IMAGE_LAYOUT_GENERAL,
                                    (i == L4_IMG_EXPOSURE) ? &ones : &zero, 1, &rng);
+        }
+        for (int s = 0; s < 2; s++) {
+            L4Img* list[3] = { &c->sync_history[s], &c->sync_reproj[s], &c->sync_recurrent[s] };
+            for (int k = 0; k < 3; k++) {
+                l4_img_bar_asp(vk, cb, list[k]->img, VK_IMAGE_ASPECT_COLOR_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               0, VK_ACCESS_TRANSFER_WRITE_BIT);
+                vk->CmdClearColorImage(cb, list[k]->img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+            }
         }
         vk->CmdFillBuffer(cb, c->scratch.buf, 0, VK_WHOLE_SIZE, 0u);
         VkBufferCopy cp = { 0, 0, L4_WEIGHTS_BYTES };
@@ -1267,8 +1303,10 @@ static int l4_sync_init_once(WlFsr412Lite *c, VkCommandBuffer cb) {
         c->spd_was_run = 0;
     }
     if (!c->npu_scratch_inited) {
-        l4_ownership(c, cb, 0, 0);
-        vk->CmdFillBuffer(cb, c->npu_scratch_buf[0], 0, VK_WHOLE_SIZE, 0u);
+        for (uint32_t s = 0; s < 2u; s++) {
+            l4_ownership(c, cb, (int)s, 0);
+            vk->CmdFillBuffer(cb, c->npu_scratch_buf[s], 0, VK_WHOLE_SIZE, 0u);
+        }
         l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         c->npu_scratch_inited = 1;
@@ -1276,32 +1314,36 @@ static int l4_sync_init_once(WlFsr412Lite *c, VkCommandBuffer cb) {
     return 1;
 }
 
-int wl_fsr412_lite_sync_prepass(WlFsr412Lite *c, VkCommandBuffer cb,
+int wl_fsr412_lite_sync_prepass(WlFsr412Lite *c, uint32_t slot, VkCommandBuffer cb,
                                 VkImageView color_view, VkImageView depth_view, VkImageView motion_view,
                                 uint32_t rw, uint32_t rh, VkImageLayout color_layout) {
-    if (!c || !c->npu_vk_bound || c->npu_ahb_staging || !cb ||
+    if (!c || !c->npu_vk_bound || c->npu_ahb_staging || !cb || slot >= 2u ||
         !color_view || !depth_view || !motion_view) return 0;
     const WlVkDispatch *vk = &c->vk;
     if (!l4_sync_init_once(c, cb)) return 0;
+    c->active_history_view = c->sync_history[slot].view;
+    c->active_reproj_view = c->sync_reproj[slot].view;
+    c->active_recurrent_view = c->sync_recurrent[slot].view;
     // acquire NPU scratch buffer for GPU writes
-    l4_ownership(c, cb, 0, 0);
+    l4_ownership(c, cb, (int)slot, 0);
     L4OptConsts k;
     l4_sync_consts(c, rw, rh, &k);
-    uint8_t *ub = c->ubo.mapped + (VkDeviceSize)(0u * L4_PASSES) * c->ubo_stride;
+    uint8_t *ub = c->ubo.mapped + (VkDeviceSize)(slot * L4_PASSES) * c->ubo_stride;
     memcpy(ub + 1u * c->ubo_stride, &k, sizeof k);
-    l4_write_sets(c, 0u, c->npu_scratch_buf[0], color_view, depth_view, motion_view,
+    l4_write_sets(c, slot, c->npu_scratch_buf[slot], color_view, depth_view, motion_view,
                   c->imgs[L4_IMG_OUT].view, color_view, color_layout, (1u << 1));
-    l4_run_pass(c, cb, c->pipe[1], 1u, 0u, rw, rh, 0);
+    l4_run_pass(c, cb, c->pipe[1], 1u, slot, rw, rh, 0);
     // release to Hexagon HTP before the prepass command buffer finishes
-    l4_ownership(c, cb, 0, 1);
+    l4_ownership(c, cb, (int)slot, 1);
     return 1;
 }
 
-int wl_fsr412_lite_sync_exec(WlFsr412Lite *c, double *out_ms) {
-    if (!c || !c->npu_qnn || c->npu_ahb_staging) return 0;
-    int ok = wl_fsr4_qnn_exec_offsets_zc(c->npu_qnn, 0,
-                                         0u, c->layout.plane,
-                                         (uint64_t)c->layout.output, c->layout.plane,
+int wl_fsr412_lite_sync_exec(WlFsr412Lite *c, uint32_t slot, double *out_ms) {
+    if (!c || !c->npu_qnn || c->npu_ahb_staging || slot >= 2u) return 0;
+    const uint64_t base = (uint64_t)slot * (uint64_t)c->layout.stride;
+    int ok = wl_fsr4_qnn_exec_offsets_zc(c->npu_qnn, (int)slot,
+                                         base, c->layout.plane,
+                                         base + (uint64_t)c->layout.output, c->layout.plane,
                                          1, out_ms);
     if (!ok) {
         snprintf(c->npu_fail_reason, sizeof c->npu_fail_reason, "inference failed");
@@ -1310,25 +1352,28 @@ int wl_fsr412_lite_sync_exec(WlFsr412Lite *c, double *out_ms) {
     return ok;
 }
 
-int wl_fsr412_lite_sync_postpass(WlFsr412Lite *c, VkCommandBuffer cb,
+int wl_fsr412_lite_sync_postpass(WlFsr412Lite *c, uint32_t slot, VkCommandBuffer cb,
                                  VkImageView color_view, VkImageView depth_view, VkImageView motion_view,
                                  VkImageView out_view, uint32_t rw, uint32_t rh,
                                  VkImageLayout color_layout) {
-    if (!c || !c->npu_vk_bound || c->npu_ahb_staging || !cb ||
+    if (!c || !c->npu_vk_bound || c->npu_ahb_staging || !cb || slot >= 2u ||
         !color_view || !depth_view || !motion_view || !out_view) return 0;
     const WlVkDispatch *vk = &c->vk;
+    c->active_history_view = c->sync_history[slot].view;
+    c->active_reproj_view = c->sync_reproj[slot].view;
+    c->active_recurrent_view = c->sync_recurrent[slot].view;
     L4OptConsts k;
     l4_sync_consts(c, rw, rh, &k);
-    uint8_t *ub = c->ubo.mapped + (VkDeviceSize)(0u * L4_PASSES) * c->ubo_stride;
+    uint8_t *ub = c->ubo.mapped + (VkDeviceSize)(slot * L4_PASSES) * c->ubo_stride;
     memcpy(ub + 10u * c->ubo_stride, &k, sizeof k);
     // acquire the HTP-written buffer back to the graphics queue
-    l4_ownership(c, cb, 0, 0);
+    l4_ownership(c, cb, (int)slot, 0);
     l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-    l4_write_sets(c, 0u, c->npu_scratch_buf[0], color_view, depth_view, motion_view,
+    l4_write_sets(c, slot, c->npu_scratch_buf[slot], color_view, depth_view, motion_view,
                   out_view, color_view, color_layout, (1u << 10));
-    l4_run_pass(c, cb, c->pipe[10], 10u, 0u, rw, rh, 0);
-    l4_run_pass(c, cb, c->pipe_k2, 10u, 0u, rw, rh, 1);
+    l4_run_pass(c, cb, c->pipe[10], 10u, slot, rw, rh, 0);
+    l4_run_pass(c, cb, c->pipe_k2, 10u, slot, rw, rh, 1);
     return 1;
 }
 
@@ -1922,6 +1967,11 @@ void wl_fsr412_lite_destroy(WlFsr412Lite *c) {
     l4_free_buf(vk, &c->staging);
     l4_free_buf(vk, &c->ubo);
     for (int i = 0; i < L4_IMG_COUNT; i++) l4_free_img(vk, &c->imgs[i]);
+    for (int s = 0; s < 2; s++) {
+        l4_free_img(vk, &c->sync_history[s]);
+        l4_free_img(vk, &c->sync_reproj[s]);
+        l4_free_img(vk, &c->sync_recurrent[s]);
+    }
     if (c->pipe_k2) vk->DestroyPipeline(vk->device, c->pipe_k2, NULL);
     for (uint32_t i = 0; i < L4_PASSES; i++) {
         if (c->pipe[i]) vk->DestroyPipeline(vk->device, c->pipe[i], NULL);

@@ -7,9 +7,13 @@
 #include "fsr4_npu_output.comp.spv.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #define LOG_TAG "FramegenNpu"
 #define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__))
@@ -39,6 +43,7 @@ constexpr uint32_t kNpuOutWidth = 1920;
 constexpr uint32_t kNpuOutHeight = 1080;
 constexpr uint32_t kMinRenderWidth = 426;
 constexpr uint32_t kMinRenderHeight = 240;
+constexpr int kMaxSlots = 2;
 
 struct OwnedImage {
     VkImage image{VK_NULL_HANDLE};
@@ -49,8 +54,27 @@ struct OwnedImage {
     uint32_t height{0};
 };
 
+struct SlotState {
+    bool busy{false};
+    bool htpDone{false};
+    bool htpOk{false};
+    bool sourceInReadOnly{false};
+    double htpMs{0.0};
+    VkImage srcImage{VK_NULL_HANDLE};
+    uint32_t srcWidth{0};
+    uint32_t srcHeight{0};
+    bool externalSource{false};
+    OwnedImage inputImage;
+    OwnedImage outputImage;
+    VkDescriptorSet inputSet{VK_NULL_HANDLE};
+    VkDescriptorSet outputSet{VK_NULL_HANDLE};
+    VkCommandBuffer prepassCmd{VK_NULL_HANDLE};
+    VkFence prepassFence{VK_NULL_HANDLE};
+};
+
 struct State {
     std::mutex mutex;
+    std::recursive_mutex apiMutex;
     SubmitHook submitHook{nullptr};
 
     VulkanInfo vk{};
@@ -67,18 +91,20 @@ struct State {
     VkPipeline inputPipeline{VK_NULL_HANDLE};
     VkPipeline outputPipeline{VK_NULL_HANDLE};
     VkDescriptorPool descriptorPool{VK_NULL_HANDLE};
-    VkDescriptorSet inputSet{VK_NULL_HANDLE};
-    VkDescriptorSet outputSet{VK_NULL_HANDLE};
 
     VkCommandPool prepassPool{VK_NULL_HANDLE};
-    VkCommandBuffer prepassCmd{VK_NULL_HANDLE};
-    VkFence prepassFence{VK_NULL_HANDLE};
+    SlotState slots[kMaxSlots];
 
-    OwnedImage inputImage;
     OwnedImage depthImage;
     OwnedImage motionImage;
-    OwnedImage outputImage;
     bool depthCleared{false};
+
+    std::thread htpThread;
+    std::mutex htpMutex;
+    std::condition_variable htpCv;
+    std::condition_variable htpDoneCv;
+    std::deque<int> htpQueue;
+    bool htpStop{false};
 
     int lastNpuState{0};
     bool failureLogged{false};
@@ -325,7 +351,6 @@ VkShaderModule createShaderModule(const uint32_t* code, size_t bytes) {
 bool createConversionPipeline(VkDescriptorSetLayout& dsl,
                               VkPipelineLayout& layout,
                               VkPipeline& pipeline,
-                              VkDescriptorSet& set,
                               const uint32_t* code,
                               size_t codeBytes) {
     State& g = state();
@@ -367,8 +392,11 @@ bool createConversionPipeline(VkDescriptorSetLayout& dsl,
     ci.layout = layout;
     const VkResult r = vkCreateComputePipelines(g.vk.device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
     vkDestroyShaderModule(g.vk.device, module, nullptr);
-    if (r != VK_SUCCESS) return false;
+    return r == VK_SUCCESS;
+}
 
+bool allocateDescriptorSet(VkDescriptorSetLayout dsl, VkDescriptorSet& set) {
+    State& g = state();
     VkDescriptorSetAllocateInfo dsai{};
     dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsai.descriptorPool = g.descriptorPool;
@@ -377,14 +405,70 @@ bool createConversionPipeline(VkDescriptorSetLayout& dsl,
     return vkAllocateDescriptorSets(g.vk.device, &dsai, &set) == VK_SUCCESS;
 }
 
+void updateInputSet(int slot, VkImageView srcView) {
+    State& g = state();
+    SlotState& sl = g.slots[slot];
+    VkDescriptorImageInfo srcInfo{};
+    srcInfo.sampler = g.sampler;
+    srcInfo.imageView = srcView;
+    srcInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo inDstInfo{};
+    inDstInfo.imageView = sl.inputImage.view;
+    inDstInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkWriteDescriptorSet inWrites[2]{};
+    inWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    inWrites[0].dstSet = sl.inputSet;
+    inWrites[0].dstBinding = 0;
+    inWrites[0].descriptorCount = 1;
+    inWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    inWrites[0].pImageInfo = &srcInfo;
+    inWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    inWrites[1].dstSet = sl.inputSet;
+    inWrites[1].dstBinding = 1;
+    inWrites[1].descriptorCount = 1;
+    inWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    inWrites[1].pImageInfo = &inDstInfo;
+    vkUpdateDescriptorSets(g.vk.device, 2, inWrites, 0, nullptr);
+}
+
+void updateOutputSet(int slot, VkImageView dstView) {
+    State& g = state();
+    SlotState& sl = g.slots[slot];
+    VkDescriptorImageInfo outSrcInfo{};
+    outSrcInfo.sampler = g.sampler;
+    outSrcInfo.imageView = sl.outputImage.view;
+    outSrcInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo outDstInfo{};
+    outDstInfo.imageView = dstView;
+    outDstInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkWriteDescriptorSet outWrites[2]{};
+    outWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    outWrites[0].dstSet = sl.outputSet;
+    outWrites[0].dstBinding = 0;
+    outWrites[0].descriptorCount = 1;
+    outWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    outWrites[0].pImageInfo = &outSrcInfo;
+    outWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    outWrites[1].dstSet = sl.outputSet;
+    outWrites[1].dstBinding = 1;
+    outWrites[1].descriptorCount = 1;
+    outWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    outWrites[1].pImageInfo = &outDstInfo;
+    vkUpdateDescriptorSets(g.vk.device, 2, outWrites, 0, nullptr);
+}
+
 void destroyConversionState() {
     State& g = state();
     if (g.vk.device == VK_NULL_HANDLE) return;
-    destroyOwnedImage(g.inputImage);
+    for (int s = 0; s < kMaxSlots; ++s) {
+        destroyOwnedImage(g.slots[s].inputImage);
+        destroyOwnedImage(g.slots[s].outputImage);
+        if (g.slots[s].prepassFence != VK_NULL_HANDLE) {
+            vkDestroyFence(g.vk.device, g.slots[s].prepassFence, nullptr);
+        }
+    }
     destroyOwnedImage(g.depthImage);
     destroyOwnedImage(g.motionImage);
-    destroyOwnedImage(g.outputImage);
-    if (g.prepassFence != VK_NULL_HANDLE) vkDestroyFence(g.vk.device, g.prepassFence, nullptr);
     if (g.prepassPool != VK_NULL_HANDLE) vkDestroyCommandPool(g.vk.device, g.prepassPool, nullptr);
     if (g.descriptorPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(g.vk.device, g.descriptorPool, nullptr);
     if (g.inputPipeline != VK_NULL_HANDLE) vkDestroyPipeline(g.vk.device, g.inputPipeline, nullptr);
@@ -395,14 +479,10 @@ void destroyConversionState() {
     if (g.outputDsl != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(g.vk.device, g.outputDsl, nullptr);
     if (g.sampler != VK_NULL_HANDLE) vkDestroySampler(g.vk.device, g.sampler, nullptr);
 
-    g.inputImage = OwnedImage{};
     g.depthImage = OwnedImage{};
     g.motionImage = OwnedImage{};
-    g.outputImage = OwnedImage{};
     g.depthCleared = false;
-    g.prepassFence = VK_NULL_HANDLE;
     g.prepassPool = VK_NULL_HANDLE;
-    g.prepassCmd = VK_NULL_HANDLE;
     g.descriptorPool = VK_NULL_HANDLE;
     g.inputPipeline = VK_NULL_HANDLE;
     g.outputPipeline = VK_NULL_HANDLE;
@@ -410,9 +490,10 @@ void destroyConversionState() {
     g.outputLayout = VK_NULL_HANDLE;
     g.inputDsl = VK_NULL_HANDLE;
     g.outputDsl = VK_NULL_HANDLE;
-    g.inputSet = VK_NULL_HANDLE;
-    g.outputSet = VK_NULL_HANDLE;
     g.sampler = VK_NULL_HANDLE;
+    for (int s = 0; s < kMaxSlots; ++s) {
+        g.slots[s] = SlotState{};
+    }
 }
 
 bool createConversionState() {
@@ -430,23 +511,29 @@ bool createConversionState() {
 
     VkDescriptorPoolSize sizes[2]{};
     sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    sizes[0].descriptorCount = 2;
+    sizes[0].descriptorCount = 2 * kMaxSlots;
     sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    sizes[1].descriptorCount = 2;
+    sizes[1].descriptorCount = 2 * kMaxSlots;
     VkDescriptorPoolCreateInfo dpi{};
     dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpi.maxSets = 2;
+    dpi.maxSets = 2 * kMaxSlots;
     dpi.poolSizeCount = 2;
     dpi.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(g.vk.device, &dpi, nullptr, &g.descriptorPool) != VK_SUCCESS) return false;
 
-    if (!createConversionPipeline(g.inputDsl, g.inputLayout, g.inputPipeline, g.inputSet,
+    if (!createConversionPipeline(g.inputDsl, g.inputLayout, g.inputPipeline,
                                   k_fsr4_npu_input_spv, sizeof(k_fsr4_npu_input_spv))) {
         return false;
     }
-    if (!createConversionPipeline(g.outputDsl, g.outputLayout, g.outputPipeline, g.outputSet,
+    if (!createConversionPipeline(g.outputDsl, g.outputLayout, g.outputPipeline,
                                   k_fsr4_npu_output_spv, sizeof(k_fsr4_npu_output_spv))) {
         return false;
+    }
+    for (int s = 0; s < kMaxSlots; ++s) {
+        if (!allocateDescriptorSet(g.inputDsl, g.slots[s].inputSet) ||
+            !allocateDescriptorSet(g.outputDsl, g.slots[s].outputSet)) {
+            return false;
+        }
     }
 
     VkCommandPoolCreateInfo cpi{};
@@ -454,97 +541,294 @@ bool createConversionState() {
     cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpi.queueFamilyIndex = g.vk.queueFamilyIndex;
     if (vkCreateCommandPool(g.vk.device, &cpi, nullptr, &g.prepassPool) != VK_SUCCESS) return false;
-    VkCommandBufferAllocateInfo cbi{};
-    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbi.commandPool = g.prepassPool;
-    cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbi.commandBufferCount = 1;
-    if (vkAllocateCommandBuffers(g.vk.device, &cbi, &g.prepassCmd) != VK_SUCCESS) return false;
-
-    VkFenceCreateInfo fci{};
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    if (vkCreateFence(g.vk.device, &fci, nullptr, &g.prepassFence) != VK_SUCCESS) return false;
-
-    if (!createOwnedImage(g.outputImage, kNpuOutWidth, kNpuOutHeight, VK_FORMAT_R16G16B16A16_SFLOAT,
-                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
-        return false;
+    for (int s = 0; s < kMaxSlots; ++s) {
+        VkCommandBufferAllocateInfo cbi{};
+        cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbi.commandPool = g.prepassPool;
+        cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbi.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(g.vk.device, &cbi, &g.slots[s].prepassCmd) != VK_SUCCESS) {
+            return false;
+        }
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if (vkCreateFence(g.vk.device, &fci, nullptr, &g.slots[s].prepassFence) != VK_SUCCESS) {
+            return false;
+        }
+        if (!createOwnedImage(g.slots[s].outputImage, kNpuOutWidth, kNpuOutHeight,
+                              VK_FORMAT_R16G16B16A16_SFLOAT,
+                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+            return false;
+        }
     }
     return true;
 }
 
-bool ensureFrameImages(uint32_t width, uint32_t height) {
+bool ensureSlotImages(int slot, uint32_t width, uint32_t height) {
     State& g = state();
-    if (g.inputImage.image != VK_NULL_HANDLE && g.inputImage.width == width &&
-        g.inputImage.height == height) {
-        return true;
-    }
-    destroyOwnedImage(g.inputImage);
-    destroyOwnedImage(g.depthImage);
-    destroyOwnedImage(g.motionImage);
-    g.depthCleared = false;
-    if (!createOwnedImage(g.inputImage, width, height, VK_FORMAT_R16G16B16A16_SFLOAT,
-                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                          VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-        return false;
-    }
-    if (!createOwnedImage(g.depthImage, width, height, VK_FORMAT_R32_SFLOAT,
-                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-        destroyOwnedImage(g.inputImage);
-        return false;
-    }
-    if (!createOwnedImage(g.motionImage, width, height, VK_FORMAT_R16G16_SFLOAT,
-                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-        destroyOwnedImage(g.inputImage);
+    if (g.depthImage.image == VK_NULL_HANDLE || g.depthImage.width != width ||
+        g.depthImage.height != height) {
+        {
+            std::lock_guard<std::mutex> lock(g.htpMutex);
+            for (int s = 0; s < kMaxSlots; ++s) {
+                if (g.slots[s].busy) return false;
+            }
+        }
         destroyOwnedImage(g.depthImage);
-        return false;
+        destroyOwnedImage(g.motionImage);
+        g.depthCleared = false;
+        if (!createOwnedImage(g.depthImage, width, height, VK_FORMAT_R32_SFLOAT,
+                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            return false;
+        }
+        if (!createOwnedImage(g.motionImage, width, height, VK_FORMAT_R16G16_SFLOAT,
+                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            destroyOwnedImage(g.depthImage);
+            return false;
+        }
+    }
+    SlotState& sl = g.slots[slot];
+    if (sl.inputImage.image == VK_NULL_HANDLE || sl.inputImage.width != width ||
+        sl.inputImage.height != height) {
+        destroyOwnedImage(sl.inputImage);
+        if (!createOwnedImage(sl.inputImage, width, height, VK_FORMAT_R16G16B16A16_SFLOAT,
+                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            return false;
+        }
+    }
+    if (sl.outputImage.image == VK_NULL_HANDLE) {
+        if (!createOwnedImage(sl.outputImage, kNpuOutWidth, kNpuOutHeight,
+                              VK_FORMAT_R16G16B16A16_SFLOAT,
+                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+            return false;
+        }
     }
     return true;
 }
 
-VkResult submitPrepass(VkFence fence) {
+VkResult submitPrepassSlot(int slot) {
     State& g = state();
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &g.prepassCmd;
+    si.pCommandBuffers = &g.slots[slot].prepassCmd;
     if (g.submitHook != nullptr) {
-        return g.submitHook(g.vk.queue, &si, fence);
+        return g.submitHook(g.vk.queue, &si, g.slots[slot].prepassFence);
     }
-    return vkQueueSubmit(g.vk.queue, 1, &si, fence);
+    return vkQueueSubmit(g.vk.queue, 1, &si, g.slots[slot].prepassFence);
 }
 
-bool waitPrepassFence() {
+bool waitPrepassFenceSlot(int slot) {
     State& g = state();
-    const VkResult r = vkWaitForFences(g.vk.device, 1, &g.prepassFence, VK_TRUE, 1'000'000'000ULL);
-    if (r != VK_SUCCESS) {
-        LOGW("prepass fence wait failed res=%d", r);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    for (;;) {
+        VkResult r = vkWaitForFences(g.vk.device, 1, &g.slots[slot].prepassFence,
+                                     VK_TRUE, 10'000'000ULL);
+        if (r == VK_SUCCESS) return true;
+        if (r != VK_TIMEOUT) {
+            LOGW("slot %d prepass fence wait failed res=%d", slot, r);
+            return false;
+        }
+        bool stop = false;
+        {
+            std::lock_guard<std::mutex> lock(g.htpMutex);
+            stop = g.htpStop;
+        }
+        if (stop) return false;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            LOGW("slot %d prepass fence wait timeout", slot);
+            return false;
+        }
+    }
+}
+
+void restoreSlotSource(int slot) {
+    State& g = state();
+    SlotState& sl = g.slots[slot];
+    if (!sl.sourceInReadOnly || sl.srcImage == VK_NULL_HANDLE) return;
+    VkCommandBuffer cb = sl.prepassCmd;
+    if (vkResetCommandBuffer(cb, 0) != VK_SUCCESS) return;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return;
+    if (sl.externalSource) {
+        imageBarrier(cb, sl.srcImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_SHADER_READ_BIT, 0,
+                     g.vk.queueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
+    } else {
+        imageBarrier(cb, sl.srcImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_SHADER_READ_BIT, 0);
+    }
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) return;
+    vkResetFences(g.vk.device, 1, &sl.prepassFence);
+    if (submitPrepassSlot(slot) != VK_SUCCESS) return;
+    const VkResult r = vkWaitForFences(g.vk.device, 1, &sl.prepassFence, VK_TRUE, 1'000'000'000ULL);
+    if (r == VK_SUCCESS) {
+        sl.sourceInReadOnly = false;
+    } else {
+        LOGW("slot %d restore source fence wait failed res=%d", slot, r);
+    }
+}
+
+bool recordPrepassCommand(int slot,
+                          VkImage srcImage,
+                          VkImageView srcView,
+                          uint32_t srcWidth,
+                          uint32_t srcHeight,
+                          bool externalSource,
+                          bool* outDidClear) {
+    State& g = state();
+    SlotState& sl = g.slots[slot];
+    *outDidClear = false;
+    updateInputSet(slot, srcView);
+    if (vkResetCommandBuffer(sl.prepassCmd, 0) != VK_SUCCESS) return false;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(sl.prepassCmd, &bi) != VK_SUCCESS) return false;
+
+    if (externalSource) {
+        imageBarrier(sl.prepassCmd, srcImage, VK_IMAGE_LAYOUT_GENERAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, VK_ACCESS_SHADER_READ_BIT,
+                     VK_QUEUE_FAMILY_EXTERNAL, g.vk.queueFamilyIndex);
+    } else {
+        imageBarrier(sl.prepassCmd, srcImage, VK_IMAGE_LAYOUT_GENERAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+    imageBarrier(sl.prepassCmd, sl.inputImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, VK_ACCESS_SHADER_WRITE_BIT);
+
+    if (!g.depthCleared) {
+        VkClearColorValue depthClear{};
+        depthClear.float32[0] = 0.5f;
+        VkClearColorValue motionClear{};
+        std::memset(&motionClear, 0, sizeof(motionClear));
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        imageBarrier(sl.prepassCmd, g.depthImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        imageBarrier(sl.prepassCmd, g.motionImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        vkCmdClearColorImage(sl.prepassCmd, g.depthImage.image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &depthClear, 1, &range);
+        vkCmdClearColorImage(sl.prepassCmd, g.motionImage.image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &motionClear, 1, &range);
+        imageBarrier(sl.prepassCmd, g.depthImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_ACCESS_SHADER_READ_BIT);
+        imageBarrier(sl.prepassCmd, g.motionImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_ACCESS_SHADER_READ_BIT);
+        *outDidClear = true;
+    }
+
+    const uint32_t inPc[3] = {srcWidth, srcHeight, 2u};
+    vkCmdBindPipeline(sl.prepassCmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.inputPipeline);
+    vkCmdBindDescriptorSets(sl.prepassCmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.inputLayout, 0, 1,
+                            &sl.inputSet, 0, nullptr);
+    vkCmdPushConstants(sl.prepassCmd, g.inputLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(inPc), inPc);
+    vkCmdDispatch(sl.prepassCmd, (srcWidth + 7u) / 8u, (srcHeight + 7u) / 8u, 1);
+
+    imageBarrier(sl.prepassCmd, sl.inputImage.image, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    if (!wl_fsr412_lite_sync_prepass(g.lite, static_cast<uint32_t>(slot), sl.prepassCmd,
+                                     sl.inputImage.view, g.depthImage.view, g.motionImage.view,
+                                     srcWidth, srcHeight,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
+        vkEndCommandBuffer(sl.prepassCmd);
+        return false;
+    }
+    return vkEndCommandBuffer(sl.prepassCmd) == VK_SUCCESS;
+}
+
+void pushSlotReady(int slot) {
+    State& g = state();
+    {
+        std::lock_guard<std::mutex> lock(g.htpMutex);
+        g.slots[slot].busy = true;
+        g.slots[slot].htpDone = false;
+        g.slots[slot].htpOk = false;
+        g.slots[slot].htpMs = 0.0;
+        g.htpQueue.push_back(slot);
+    }
+    g.htpCv.notify_one();
+}
+
+void htpWorkerLoop() {
+    State& g = state();
+    for (;;) {
+        int slot = -1;
+        {
+            std::unique_lock<std::mutex> lock(g.htpMutex);
+            g.htpCv.wait(lock, [&] { return g.htpStop || !g.htpQueue.empty(); });
+            if (g.htpStop && g.htpQueue.empty()) break;
+            if (g.htpQueue.empty()) continue;
+            slot = g.htpQueue.front();
+            g.htpQueue.pop_front();
+        }
+        const bool fenceOk = waitPrepassFenceSlot(slot);
+        bool htpOk = false;
+        double htpMs = 0.0;
+        if (fenceOk && g.lite != nullptr) {
+            htpOk = wl_fsr412_lite_sync_exec(g.lite, static_cast<uint32_t>(slot), &htpMs) != 0;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g.htpMutex);
+            g.slots[slot].htpDone = true;
+            g.slots[slot].htpOk = htpOk;
+            g.slots[slot].htpMs = htpMs;
+        }
+        g.htpDoneCv.notify_all();
+    }
+}
+
+bool startHtpWorker() {
+    State& g = state();
+    if (g.htpThread.joinable()) return true;
+    {
+        std::lock_guard<std::mutex> lock(g.htpMutex);
+        g.htpStop = false;
+        g.htpQueue.clear();
+    }
+    try {
+        g.htpThread = std::thread(htpWorkerLoop);
+    } catch (...) {
         return false;
     }
     return true;
 }
 
-bool restoreSourceAfterFailure(VkImage srcImage, bool externalSource) {
+void stopHtpWorker() {
     State& g = state();
-    if (vkResetCommandBuffer(g.prepassCmd, 0) != VK_SUCCESS) return false;
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(g.prepassCmd, &bi) != VK_SUCCESS) return false;
-    if (externalSource) {
-        imageBarrier(g.prepassCmd, srcImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_SHADER_READ_BIT, 0,
-                     g.vk.queueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
-    } else {
-        imageBarrier(g.prepassCmd, srcImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_SHADER_READ_BIT, 0);
+    {
+        std::lock_guard<std::mutex> lock(g.htpMutex);
+        g.htpStop = true;
     }
-    if (vkEndCommandBuffer(g.prepassCmd) != VK_SUCCESS) return false;
-    vkResetFences(g.vk.device, 1, &g.prepassFence);
-    if (submitPrepass(g.prepassFence) != VK_SUCCESS) return false;
-    return waitPrepassFence();
+    g.htpCv.notify_all();
+    g.htpDoneCv.notify_all();
+    if (g.htpThread.joinable()) {
+        g.htpThread.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g.htpMutex);
+        g.htpQueue.clear();
+        g.htpStop = false;
+    }
 }
 
 void logNpuStateOnce(int stateValue) {
@@ -603,19 +887,27 @@ bool configure(const VulkanInfo& vk, const std::string& fsr4Dir) {
         destroyConversionState();
         return false;
     }
+    if (!startHtpWorker()) {
+        LOGW("failed to start NPU HTP worker thread");
+        wl_fsr412_lite_destroy(g.lite);
+        g.lite = nullptr;
+        destroyConversionState();
+        return false;
+    }
     g.configured = true;
     g.lastNpuState = 0;
     g.failureLogged = false;
     g.npuFrames = 0;
     // Start HTP graph compilation early so the first eligible frame can use it.
     (void)wl_fsr412_lite_prepare_npu(g.lite);
-    LOGI("FSR4 Lite configured dir=%s (HTP graph preparing)", fsr4Dir.c_str());
+    LOGI("FSR4 Lite configured dir=%s slots=%d (HTP graph preparing)", fsr4Dir.c_str(), kMaxSlots);
     return true;
 }
 
 void shutdown() {
     State& g = state();
     std::lock_guard<std::mutex> lock(g.mutex);
+    stopHtpWorker();
     destroyConversionState();
     if (g.lite != nullptr) {
         const char* npuState = wl_fsr412_lite_npu_state(g.lite);
@@ -638,17 +930,22 @@ void shutdown() {
 void abandon() {
     State& g = state();
     std::lock_guard<std::mutex> lock(g.mutex);
+    {
+        std::lock_guard<std::mutex> htpLock(g.htpMutex);
+        g.htpStop = true;
+    }
+    g.htpCv.notify_all();
+    g.htpDoneCv.notify_all();
+    if (g.htpThread.joinable()) {
+        g.htpThread.detach();
+    }
     g.lite = nullptr;
     g.configured = false;
     g.fsr4Dir.clear();
     g.vk = VulkanInfo{};
-    g.inputImage = OwnedImage{};
     g.depthImage = OwnedImage{};
     g.motionImage = OwnedImage{};
-    g.outputImage = OwnedImage{};
-    g.prepassFence = VK_NULL_HANDLE;
     g.prepassPool = VK_NULL_HANDLE;
-    g.prepassCmd = VK_NULL_HANDLE;
     g.descriptorPool = VK_NULL_HANDLE;
     g.inputPipeline = VK_NULL_HANDLE;
     g.outputPipeline = VK_NULL_HANDLE;
@@ -656,9 +953,10 @@ void abandon() {
     g.outputLayout = VK_NULL_HANDLE;
     g.inputDsl = VK_NULL_HANDLE;
     g.outputDsl = VK_NULL_HANDLE;
-    g.inputSet = VK_NULL_HANDLE;
-    g.outputSet = VK_NULL_HANDLE;
     g.sampler = VK_NULL_HANDLE;
+    for (int s = 0; s < kMaxSlots; ++s) {
+        g.slots[s] = SlotState{};
+    }
 }
 
 bool isConfigured() {
@@ -668,6 +966,7 @@ bool isConfigured() {
 
 bool isReady() {
     State& g = state();
+    std::lock_guard<std::recursive_mutex> lock(g.apiMutex);
     if (!g.configured || g.lite == nullptr) return false;
     const int st = wl_fsr412_lite_is_npu_ready(g.lite);
     const char* npuState = wl_fsr412_lite_npu_state(g.lite);
@@ -709,155 +1008,65 @@ bool recordUpscale(VkCommandBuffer cmd,
                    uint32_t dstWidth,
                    uint32_t dstHeight) {
     State& g = state();
+    std::lock_guard<std::recursive_mutex> apiLock(g.apiMutex);
     if (!g.configured || g.lite == nullptr || cmd == VK_NULL_HANDLE ||
         srcImage == VK_NULL_HANDLE || srcView == VK_NULL_HANDLE || dstImage == VK_NULL_HANDLE) {
         return false;
     }
-    if (!isReady()) return false;
-    if (!ensureFrameImages(srcWidth, srcHeight)) return false;
-
-    // Input conversion descriptor set: sampled source -> linear RGBA16F input image.
-    VkDescriptorImageInfo srcInfo{};
-    srcInfo.sampler = g.sampler;
-    srcInfo.imageView = srcView;
-    srcInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkDescriptorImageInfo inDstInfo{};
-    inDstInfo.imageView = g.inputImage.view;
-    inDstInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    VkWriteDescriptorSet inWrites[2]{};
-    inWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    inWrites[0].dstSet = g.inputSet;
-    inWrites[0].dstBinding = 0;
-    inWrites[0].descriptorCount = 1;
-    inWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    inWrites[0].pImageInfo = &srcInfo;
-    inWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    inWrites[1].dstSet = g.inputSet;
-    inWrites[1].dstBinding = 1;
-    inWrites[1].descriptorCount = 1;
-    inWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    inWrites[1].pImageInfo = &inDstInfo;
-    vkUpdateDescriptorSets(g.vk.device, 2, inWrites, 0, nullptr);
-
-    // Output conversion descriptor set: RGBA16F output image -> sRGB RGBA8 destination.
-    VkDescriptorImageInfo outSrcInfo{};
-    outSrcInfo.sampler = g.sampler;
-    outSrcInfo.imageView = g.outputImage.view;
-    outSrcInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkDescriptorImageInfo outDstInfo{};
-    outDstInfo.imageView = dstView;
-    outDstInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    VkWriteDescriptorSet outWrites[2]{};
-    outWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    outWrites[0].dstSet = g.outputSet;
-    outWrites[0].dstBinding = 0;
-    outWrites[0].descriptorCount = 1;
-    outWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    outWrites[0].pImageInfo = &outSrcInfo;
-    outWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    outWrites[1].dstSet = g.outputSet;
-    outWrites[1].dstBinding = 1;
-    outWrites[1].descriptorCount = 1;
-    outWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    outWrites[1].pImageInfo = &outDstInfo;
-    vkUpdateDescriptorSets(g.vk.device, 2, outWrites, 0, nullptr);
-
-    // ---- Prepass command buffer: source -> RGBA16F, then FSR4 Lite prepass -> NPU scratch ----
-    if (vkResetCommandBuffer(g.prepassCmd, 0) != VK_SUCCESS) return false;
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(g.prepassCmd, &bi) != VK_SUCCESS) return false;
-
-    if (externalSource) {
-        imageBarrier(g.prepassCmd, srcImage, VK_IMAGE_LAYOUT_GENERAL,
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, VK_ACCESS_SHADER_READ_BIT,
-                     VK_QUEUE_FAMILY_EXTERNAL, g.vk.queueFamilyIndex);
-    } else {
-        imageBarrier(g.prepassCmd, srcImage, VK_IMAGE_LAYOUT_GENERAL,
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-    }
-    imageBarrier(g.prepassCmd, g.inputImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
-                 VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, VK_ACCESS_SHADER_WRITE_BIT);
-
-    if (!g.depthCleared) {
-        VkClearColorValue depthClear{};
-        depthClear.float32[0] = 0.5f;
-        VkClearColorValue motionClear{};
-        std::memset(&motionClear, 0, sizeof(motionClear));
-        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        imageBarrier(g.prepassCmd, g.depthImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
-                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-        imageBarrier(g.prepassCmd, g.motionImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
-                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-        vkCmdClearColorImage(g.prepassCmd, g.depthImage.image,
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &depthClear, 1, &range);
-        vkCmdClearColorImage(g.prepassCmd, g.motionImage.image,
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &motionClear, 1, &range);
-        imageBarrier(g.prepassCmd, g.depthImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                     VK_ACCESS_SHADER_READ_BIT);
-        imageBarrier(g.prepassCmd, g.motionImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                     VK_ACCESS_SHADER_READ_BIT);
-        g.depthCleared = true;
-    }
-
-    const uint32_t inPc[3] = {srcWidth, srcHeight, 2u}; // SDR sRGB UNORM source
-    vkCmdBindPipeline(g.prepassCmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.inputPipeline);
-    vkCmdBindDescriptorSets(g.prepassCmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.inputLayout, 0, 1,
-                            &g.inputSet, 0, nullptr);
-    vkCmdPushConstants(g.prepassCmd, g.inputLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(inPc), inPc);
-    vkCmdDispatch(g.prepassCmd, (srcWidth + 7u) / 8u, (srcHeight + 7u) / 8u, 1);
-
-    imageBarrier(g.prepassCmd, g.inputImage.image, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                 VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-    if (!wl_fsr412_lite_sync_prepass(g.lite, g.prepassCmd, g.inputImage.view, g.depthImage.view,
-                                     g.motionImage.view, srcWidth, srcHeight,
-                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
-        restoreSourceAfterFailure(srcImage, externalSource);
-        return false;
-    }
-    if (vkEndCommandBuffer(g.prepassCmd) != VK_SUCCESS) return false;
-    vkResetFences(g.vk.device, 1, &g.prepassFence);
-    if (submitPrepass(g.prepassFence) != VK_SUCCESS) {
-        restoreSourceAfterFailure(srcImage, externalSource);
-        return false;
-    }
-    if (!waitPrepassFence()) {
-        restoreSourceAfterFailure(srcImage, externalSource);
-        return false;
-    }
-
-    double htpMs = 0.0;
-    if (!wl_fsr412_lite_sync_exec(g.lite, &htpMs)) {
-        if (!restoreSourceAfterFailure(srcImage, externalSource)) {
-            LOGW("failed to restore source layout after HTP error");
+    {
+        std::lock_guard<std::mutex> htpLock(g.htpMutex);
+        for (int s = 0; s < kMaxSlots; ++s) {
+            if (g.slots[s].busy) return false;
         }
+    }
+    if (!isReady()) return false;
+    if (!ensureSlotImages(0, srcWidth, srcHeight)) return false;
+
+    constexpr int slot = 0;
+    SlotState& sl = g.slots[slot];
+    sl.srcImage = srcImage;
+    sl.externalSource = externalSource;
+    sl.srcWidth = srcWidth;
+    sl.srcHeight = srcHeight;
+    bool didClear = false;
+    if (!recordPrepassCommand(slot, srcImage, srcView, srcWidth, srcHeight,
+                              externalSource, &didClear)) {
+        sl.srcImage = VK_NULL_HANDLE;
+        return false;
+    }
+    vkResetFences(g.vk.device, 1, &sl.prepassFence);
+    if (submitPrepassSlot(slot) != VK_SUCCESS) {
+        sl.srcImage = VK_NULL_HANDLE;
+        return false;
+    }
+    if (didClear) g.depthCleared = true;
+    sl.sourceInReadOnly = true;
+    if (!waitPrepassFenceSlot(slot)) {
+        restoreSlotSource(slot);
+        sl.srcImage = VK_NULL_HANDLE;
+        return false;
+    }
+    double htpMs = 0.0;
+    if (!wl_fsr412_lite_sync_exec(g.lite, static_cast<uint32_t>(slot), &htpMs)) {
+        restoreSlotSource(slot);
+        sl.srcImage = VK_NULL_HANDLE;
         return false;
     }
     g.lastHtpMs = htpMs;
 
-    // ---- Main command buffer: K1/K2 postpass + output conversion ----
-    imageBarrier(cmd, g.outputImage.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+    updateOutputSet(slot, dstView);
+    imageBarrier(cmd, sl.outputImage.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                  VK_ACCESS_SHADER_WRITE_BIT);
-    if (!wl_fsr412_lite_sync_postpass(g.lite, cmd, g.inputImage.view, g.depthImage.view,
-                                      g.motionImage.view, g.outputImage.view, srcWidth, srcHeight,
+    if (!wl_fsr412_lite_sync_postpass(g.lite, static_cast<uint32_t>(slot), cmd,
+                                      sl.inputImage.view, g.depthImage.view, g.motionImage.view,
+                                      sl.outputImage.view, srcWidth, srcHeight,
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
+        restoreSlotSource(slot);
+        sl.srcImage = VK_NULL_HANDLE;
         return false;
     }
-    imageBarrier(cmd, g.outputImage.image, VK_IMAGE_LAYOUT_GENERAL,
+    imageBarrier(cmd, sl.outputImage.image, VK_IMAGE_LAYOUT_GENERAL,
                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                  VK_ACCESS_SHADER_READ_BIT);
@@ -868,7 +1077,7 @@ bool recordUpscale(VkCommandBuffer cmd,
     const uint32_t outPc[2] = {dstWidth, dstHeight};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.outputPipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.outputLayout, 0, 1,
-                            &g.outputSet, 0, nullptr);
+                            &sl.outputSet, 0, nullptr);
     vkCmdPushConstants(cmd, g.outputLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(outPc), outPc);
     vkCmdDispatch(cmd, (dstWidth + 15u) / 16u, (dstHeight + 15u) / 16u, 1);
 
@@ -882,6 +1091,8 @@ bool recordUpscale(VkCommandBuffer cmd,
                      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_SHADER_READ_BIT, 0);
     }
+    sl.sourceInReadOnly = false;
+    sl.srcImage = VK_NULL_HANDLE;
 
     g.npuFrames += 1;
     if (g.npuFrames == 1 || (g.npuFrames % 600) == 0) {
@@ -892,6 +1103,162 @@ bool recordUpscale(VkCommandBuffer cmd,
     (void)srcFormat;
     (void)dstFormat;
     return true;
+}
+
+int startAsync(VkImage srcImage,
+               VkImageView srcView,
+               VkFormat srcFormat,
+               uint32_t srcWidth,
+               uint32_t srcHeight,
+               bool externalSource) {
+    State& g = state();
+    std::lock_guard<std::recursive_mutex> apiLock(g.apiMutex);
+    if (!g.configured || g.lite == nullptr || srcImage == VK_NULL_HANDLE ||
+        srcView == VK_NULL_HANDLE || !g.htpThread.joinable()) {
+        return -1;
+    }
+    if (!isReady()) return -1;
+    int slot = -1;
+    {
+        std::lock_guard<std::mutex> lock(g.htpMutex);
+        for (int s = 0; s < kMaxSlots; ++s) {
+            if (!g.slots[s].busy) {
+                slot = s;
+                break;
+            }
+        }
+        if (slot < 0) return -1;
+    }
+    if (!ensureSlotImages(slot, srcWidth, srcHeight)) return -1;
+
+    SlotState& sl = g.slots[slot];
+    sl.srcImage = srcImage;
+    sl.externalSource = externalSource;
+    sl.srcWidth = srcWidth;
+    sl.srcHeight = srcHeight;
+    bool didClear = false;
+    if (!recordPrepassCommand(slot, srcImage, srcView, srcWidth, srcHeight,
+                              externalSource, &didClear)) {
+        sl.srcImage = VK_NULL_HANDLE;
+        return -1;
+    }
+    vkResetFences(g.vk.device, 1, &sl.prepassFence);
+    if (submitPrepassSlot(slot) != VK_SUCCESS) {
+        LOGW("slot %d prepass submit failed", slot);
+        sl.srcImage = VK_NULL_HANDLE;
+        return -1;
+    }
+    if (didClear) g.depthCleared = true;
+    sl.sourceInReadOnly = true;
+    pushSlotReady(slot);
+    (void)srcFormat;
+    return slot;
+}
+
+bool waitPostpass(int slot,
+                  VkCommandBuffer cmd,
+                  VkImage dstImage,
+                  VkImageView dstView,
+                  VkFormat dstFormat,
+                  uint32_t dstWidth,
+                  uint32_t dstHeight,
+                  bool* outUsedNpu) {
+    if (outUsedNpu != nullptr) *outUsedNpu = false;
+    State& g = state();
+    std::lock_guard<std::recursive_mutex> apiLock(g.apiMutex);
+    if (!g.configured || g.lite == nullptr || slot < 0 || slot >= kMaxSlots ||
+        cmd == VK_NULL_HANDLE || dstImage == VK_NULL_HANDLE || dstView == VK_NULL_HANDLE) {
+        return false;
+    }
+    SlotState& sl = g.slots[slot];
+    bool htpOk = false;
+    double htpMs = 0.0;
+    {
+        std::unique_lock<std::mutex> lock(g.htpMutex);
+        if (!sl.busy) return false;
+        g.htpDoneCv.wait(lock, [&] { return sl.htpDone || g.htpStop; });
+        if (!sl.busy) return false;
+        htpOk = sl.htpOk && !g.htpStop;
+        htpMs = sl.htpMs;
+    }
+    if (!htpOk) {
+        restoreSlotSource(slot);
+        return false;
+    }
+    updateOutputSet(slot, dstView);
+    imageBarrier(cmd, sl.outputImage.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                 VK_ACCESS_SHADER_WRITE_BIT);
+    if (!wl_fsr412_lite_sync_postpass(g.lite, static_cast<uint32_t>(slot), cmd,
+                                      sl.inputImage.view, g.depthImage.view, g.motionImage.view,
+                                      sl.outputImage.view, sl.srcWidth, sl.srcHeight,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
+        restoreSlotSource(slot);
+        return false;
+    }
+    imageBarrier(cmd, sl.outputImage.image, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                 VK_ACCESS_SHADER_READ_BIT);
+    imageBarrier(cmd, dstImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                 VK_ACCESS_SHADER_WRITE_BIT);
+
+    const uint32_t outPc[2] = {dstWidth, dstHeight};
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.outputPipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.outputLayout, 0, 1,
+                            &sl.outputSet, 0, nullptr);
+    vkCmdPushConstants(cmd, g.outputLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(outPc), outPc);
+    vkCmdDispatch(cmd, (dstWidth + 15u) / 16u, (dstHeight + 15u) / 16u, 1);
+
+    if (sl.externalSource) {
+        imageBarrier(cmd, sl.srcImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_SHADER_READ_BIT, 0,
+                     g.vk.queueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
+    } else {
+        imageBarrier(cmd, sl.srcImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_SHADER_READ_BIT, 0);
+    }
+    sl.sourceInReadOnly = false;
+
+    if (outUsedNpu != nullptr) *outUsedNpu = true;
+    g.lastHtpMs = htpMs;
+    g.npuFrames += 1;
+    if (g.npuFrames == 1 || (g.npuFrames % 600) == 0) {
+        LOGI("FSR4 Lite NPU async frames=%llu slot=%d src=%ux%u dst=%ux%u htp=%.2fms",
+             static_cast<unsigned long long>(g.npuFrames), slot, sl.srcWidth, sl.srcHeight,
+             dstWidth, dstHeight, htpMs);
+    }
+    (void)dstFormat;
+    return true;
+}
+
+void releaseSlot(int slot) {
+    State& g = state();
+    std::lock_guard<std::recursive_mutex> apiLock(g.apiMutex);
+    if (slot < 0 || slot >= kMaxSlots) return;
+    SlotState& sl = g.slots[slot];
+    {
+        std::unique_lock<std::mutex> lock(g.htpMutex);
+        if (!sl.busy) return;
+        if (!sl.htpDone) {
+            g.htpDoneCv.wait(lock, [&] { return sl.htpDone || g.htpStop; });
+        }
+    }
+    if (sl.sourceInReadOnly && !g.htpStop) {
+        restoreSlotSource(slot);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g.htpMutex);
+        sl.busy = false;
+        sl.htpDone = false;
+        sl.htpOk = false;
+        sl.htpMs = 0.0;
+    }
+    sl.sourceInReadOnly = false;
+    sl.srcImage = VK_NULL_HANDLE;
 }
 
 } // namespace FramegenPipeline::NpuUpscaler

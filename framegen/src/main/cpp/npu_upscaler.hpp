@@ -56,4 +56,24 @@ bool recordUpscale(VkCommandBuffer cmd,
                    uint32_t dstWidth,
                    uint32_t dstHeight);
 
+// Two-slot async pipeline: startAsync submits the GPU prepass for one slot and queues HTP on a
+// dedicated worker thread without waiting. waitPostpass waits that slot's HTP result and records
+// postpass + output conversion into the caller command buffer. releaseSlot frees the slot after
+// the caller's command buffer has finished reading the destination image.
+int  startAsync(VkImage srcImage,
+                VkImageView srcView,
+                VkFormat srcFormat,
+                uint32_t srcWidth,
+                uint32_t srcHeight,
+                bool externalSource);
+bool waitPostpass(int slot,
+                  VkCommandBuffer cmd,
+                  VkImage dstImage,
+                  VkImageView dstView,
+                  VkFormat dstFormat,
+                  uint32_t dstWidth,
+                  uint32_t dstHeight,
+                  bool* outUsedNpu);
+void releaseSlot(int slot);
+
 } // namespace FramegenPipeline::NpuUpscaler

@@ -57,11 +57,11 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *ctx, VkCommandBuffer cb,
 // The caller submits/wait the prepass command buffer, calls exec, then records postpass into
 // the presentation command buffer so the frame shown matches the current source image.
 int  wl_fsr412_lite_sync_ready(WlFsr412Lite *ctx);
-int  wl_fsr412_lite_sync_prepass(WlFsr412Lite *ctx, VkCommandBuffer cb,
+int  wl_fsr412_lite_sync_prepass(WlFsr412Lite *ctx, uint32_t slot, VkCommandBuffer cb,
                                  VkImageView color_view, VkImageView depth_view, VkImageView motion_view,
                                  uint32_t rw, uint32_t rh, VkImageLayout color_layout);
-int  wl_fsr412_lite_sync_exec(WlFsr412Lite *ctx, double *out_ms);
-int  wl_fsr412_lite_sync_postpass(WlFsr412Lite *ctx, VkCommandBuffer cb,
+int  wl_fsr412_lite_sync_exec(WlFsr412Lite *ctx, uint32_t slot, double *out_ms);
+int  wl_fsr412_lite_sync_postpass(WlFsr412Lite *ctx, uint32_t slot, VkCommandBuffer cb,
                                   VkImageView color_view, VkImageView depth_view, VkImageView motion_view,
                                   VkImageView out_view, uint32_t rw, uint32_t rh,
                                   VkImageLayout color_layout);

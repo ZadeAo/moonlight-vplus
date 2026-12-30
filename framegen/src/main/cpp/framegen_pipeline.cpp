@@ -4549,6 +4549,166 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
             const uint32_t multiplier = std::max(2U, job.multiplier);
             const uint32_t generationCapacity = static_cast<uint32_t>(
                 std::clamp(ctx->fxMultiplier - 1, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
+
+            auto enqueueInterpResult = [&](uint32_t interpIndex) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (enqueueAhbToPresenterLocked(
+                        ctx->interpOutput.get(), "interp-up",
+                        job.sourceFrame, interpIndex + 1U)) {
+                    enqueuedInterp += 1;
+                }
+                const int64_t enqueueMs = elapsedMs(t0, std::chrono::steady_clock::now());
+                if (job.logThisFrame || (enqueueMs >= 4 && shouldLogSlowEvent())) {
+                    LOGI("Frayxel NPU present: interp idx=%u src=%llu enqueue=%lldms",
+                         interpIndex, static_cast<unsigned long long>(job.sourceFrame),
+                         static_cast<long long>(enqueueMs));
+                }
+            };
+
+            auto gpuFallbackInterp = [&](uint32_t interpIndex) {
+                const VkImage srcImage =
+                    slot == 0 ? ctx->fxOutImages[interpIndex] : ctx->fxAsyncOutImages[interpIndex];
+                const VkImageView srcView =
+                    slot == 0 ? ctx->fxOutViews[interpIndex] : ctx->fxAsyncOutViews[interpIndex];
+                VkCommandBuffer cmd = ctx->fxPresentCmd;
+                VkFence fence = ctx->fxPresentFence;
+                if (cmd == VK_NULL_HANDLE || fence == VK_NULL_HANDLE ||
+                    ctx->ownerDevice == VK_NULL_HANDLE) {
+                    return;
+                }
+                vkResetCommandBuffer(cmd, 0);
+                vkResetFences(ctx->ownerDevice, 1, &fence);
+                VkCommandBufferBeginInfo bi{
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    .pNext = nullptr,
+                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    .pInheritanceInfo = nullptr,
+                };
+                if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+                    return;
+                }
+                const UpscaleDescriptorSets sets{
+                    ctx->upscaleDsSet,
+                    ctx->upscaleRcasDsSet,
+                    ctx->sgsrDsSet,
+                    ctx->copyDsSet,
+                };
+                const bool ok = recordUpscaleImageLocked(
+                    cmd, srcImage, srcView, ctx->interpOutputImage,
+                    ctx->width, ctx->height,
+                    ctx->presentWidth, ctx->presentHeight,
+                    false, sets, true);
+                if (!ok) {
+                    vkEndCommandBuffer(cmd);
+                    return;
+                }
+                if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+                    return;
+                }
+                VkSubmitInfo si{
+                    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    .pNext = nullptr,
+                    .waitSemaphoreCount = 0,
+                    .pWaitSemaphores = nullptr,
+                    .pWaitDstStageMask = nullptr,
+                    .commandBufferCount = 1,
+                    .pCommandBuffers = &cmd,
+                    .signalSemaphoreCount = 0,
+                    .pSignalSemaphores = nullptr,
+                };
+                VkResult sr = VK_SUCCESS;
+                {
+                    std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+                    sr = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+                }
+                if (sr != VK_SUCCESS) {
+                    LOGE("Frayxel NPU present: vkQueueSubmit failed res=%d", sr);
+                    return;
+                }
+                const VkResult wr = vkWaitForFences(
+                    ctx->ownerDevice, 1, &fence, VK_TRUE, 1'000'000'000ULL);
+                if (wr != VK_SUCCESS) {
+                    LOGE("Frayxel NPU present: vkWaitForFences failed res=%d", wr);
+                    return;
+                }
+                enqueueInterpResult(interpIndex);
+            };
+
+            // 双槽 NPU 异步超分：先连续启动两帧各自的 GPU prepass + HTP，再按顺序回收
+            // postpass 上屏，使 HTP 推理与另一帧的 GPU 提交/入队重叠，避免单槽串行超时丢帧。
+            struct PendingInterp {
+                uint32_t index;
+                int npuSlot;
+            };
+            std::deque<PendingInterp> pending;
+            auto flushPendingInterp = [&](const PendingInterp& item) {
+                if (item.npuSlot >= 0 && NpuUpscaler::isConfigured()) {
+                    VkCommandBuffer cmd = ctx->fxPresentCmd;
+                    VkFence fence = ctx->fxPresentFence;
+                    bool posted = false;
+                    if (cmd != VK_NULL_HANDLE && fence != VK_NULL_HANDLE &&
+                        ctx->ownerDevice != VK_NULL_HANDLE) {
+                        vkResetCommandBuffer(cmd, 0);
+                        vkResetFences(ctx->ownerDevice, 1, &fence);
+                        VkCommandBufferBeginInfo bi{
+                            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                            .pNext = nullptr,
+                            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                            .pInheritanceInfo = nullptr,
+                        };
+                        const bool began = vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS;
+                        bool usedNpu = false;
+                        bool ok = false;
+                        if (began) {
+                            ok = NpuUpscaler::waitPostpass(
+                                item.npuSlot, cmd,
+                                ctx->interpOutputImage, ctx->interpOutputView,
+                                ctx->presentVkFormat,
+                                ctx->presentWidth, ctx->presentHeight, &usedNpu);
+                        }
+                        if (began && ok && usedNpu && vkEndCommandBuffer(cmd) == VK_SUCCESS) {
+                            VkSubmitInfo si{
+                                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                                .pNext = nullptr,
+                                .waitSemaphoreCount = 0,
+                                .pWaitSemaphores = nullptr,
+                                .pWaitDstStageMask = nullptr,
+                                .commandBufferCount = 1,
+                                .pCommandBuffers = &cmd,
+                                .signalSemaphoreCount = 0,
+                                .pSignalSemaphores = nullptr,
+                            };
+                            VkResult sr = VK_SUCCESS;
+                            {
+                                std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+                                sr = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+                            }
+                            if (sr != VK_SUCCESS) {
+                                LOGE("Frayxel NPU present: vkQueueSubmit failed res=%d", sr);
+                            } else {
+                                const VkResult wr = vkWaitForFences(
+                                    ctx->ownerDevice, 1, &fence, VK_TRUE, 1'000'000'000ULL);
+                                if (wr != VK_SUCCESS) {
+                                    LOGE("Frayxel NPU present: vkWaitForFences failed res=%d", wr);
+                                } else {
+                                    posted = true;
+                                }
+                            }
+                        } else if (began) {
+                            vkEndCommandBuffer(cmd);
+                        }
+                    }
+                    NpuUpscaler::releaseSlot(item.npuSlot);
+                    if (posted) {
+                        enqueueInterpResult(item.index);
+                    } else {
+                        gpuFallbackInterp(item.index);
+                    }
+                    return;
+                }
+                gpuFallbackInterp(item.index);
+            };
+
             for (uint32_t i = 0; i < multiplier - 1U && i < generationCapacity; ++i) {
                 if (ctx->fxPresentStop.load(std::memory_order_acquire)) {
                     break;
@@ -4556,110 +4716,37 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
                 if ((job.validMask & (1U << i)) == 0U) {
                     continue;
                 }
+                if (pending.size() >= 2U) {
+                    flushPendingInterp(pending.front());
+                    pending.pop_front();
+                }
                 const VkImage srcImage =
                     slot == 0 ? ctx->fxOutImages[i] : ctx->fxAsyncOutImages[i];
                 const VkImageView srcView =
                     slot == 0 ? ctx->fxOutViews[i] : ctx->fxAsyncOutViews[i];
-                VkCommandBuffer cmd = ctx->fxPresentCmd;
-                VkFence fence = ctx->fxPresentFence;
-                bool recorded = false;
-                if (cmd != VK_NULL_HANDLE && fence != VK_NULL_HANDLE &&
-                    ctx->ownerDevice != VK_NULL_HANDLE) {
-                    bool ok = false;
-                    vkResetCommandBuffer(cmd, 0);
-                    vkResetFences(ctx->ownerDevice, 1, &fence);
-                    VkCommandBufferBeginInfo bi{
-                        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                        .pNext = nullptr,
-                        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                        .pInheritanceInfo = nullptr,
-                    };
-                    if (vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS) {
-                        ok = NpuUpscaler::recordUpscale(
-                            cmd, srcImage, srcView, ctx->vkFormat,
-                            ctx->width, ctx->height, false,
-                            ctx->interpOutputImage, ctx->interpOutputView,
-                            ctx->presentVkFormat,
-                            ctx->presentWidth, ctx->presentHeight);
-                        if (!ok) {
-                            // NPU 图尚未就绪或本帧不满足条件：丢弃已录制片段并回退 GPU 超分。
-                            if (!NpuUpscaler::isConfigured() ||
-                                vkEndCommandBuffer(cmd) != VK_SUCCESS) {
-                                ok = false;
-                            }
-                            if (NpuUpscaler::isConfigured()) {
-                                vkResetCommandBuffer(cmd, 0);
-                                vkResetFences(ctx->ownerDevice, 1, &fence);
-                                if (vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS) {
-                                    const UpscaleDescriptorSets sets{
-                                        ctx->upscaleDsSet,
-                                        ctx->upscaleRcasDsSet,
-                                        ctx->sgsrDsSet,
-                                        ctx->copyDsSet,
-                                    };
-                                    ok = recordUpscaleImageLocked(
-                                        cmd, srcImage, srcView, ctx->interpOutputImage,
-                                        ctx->width, ctx->height,
-                                        ctx->presentWidth, ctx->presentHeight,
-                                        false, sets, true);
-                                }
-                            }
-                        }
-                        if (ok) {
-                            if (vkEndCommandBuffer(cmd) == VK_SUCCESS) {
-                                recorded = true;
-                            } else {
-                                ok = false;
-                            }
-                        } else {
-                            vkEndCommandBuffer(cmd);
-                        }
+                int npuSlot = -1;
+                if (NpuUpscaler::isConfigured() &&
+                    NpuUpscaler::isEligible(ctx->width, ctx->height, ctx->vkFormat,
+                                            ctx->presentWidth, ctx->presentHeight,
+                                            ctx->presentVkFormat, ctx->hdrPassthrough)) {
+                    npuSlot = NpuUpscaler::startAsync(
+                        srcImage, srcView, ctx->vkFormat,
+                        ctx->width, ctx->height, false);
+                }
+                if (npuSlot < 0) {
+                    // 启动失败（如 NPU 尚未就绪）：先按顺序回收已启动的帧，再回退 GPU 超分。
+                    while (!pending.empty()) {
+                        flushPendingInterp(pending.front());
+                        pending.pop_front();
                     }
-                    if (recorded) {
-                        VkSubmitInfo si{
-                            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                            .pNext = nullptr,
-                            .waitSemaphoreCount = 0,
-                            .pWaitSemaphores = nullptr,
-                            .pWaitDstStageMask = nullptr,
-                            .commandBufferCount = 1,
-                            .pCommandBuffers = &cmd,
-                            .signalSemaphoreCount = 0,
-                            .pSignalSemaphores = nullptr,
-                        };
-                        VkResult sr = VK_SUCCESS;
-                        {
-                            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
-                            sr = vkQueueSubmit(g_vk->queue, 1, &si, fence);
-                        }
-                        if (sr != VK_SUCCESS) {
-                            LOGE("Frayxel NPU present: vkQueueSubmit failed res=%d", sr);
-                            recorded = false;
-                        } else {
-                            const VkResult wr = vkWaitForFences(
-                                ctx->ownerDevice, 1, &fence, VK_TRUE, 1'000'000'000ULL);
-                            if (wr != VK_SUCCESS) {
-                                LOGE("Frayxel NPU present: vkWaitForFences failed res=%d", wr);
-                                recorded = false;
-                            }
-                        }
-                    }
+                    gpuFallbackInterp(i);
+                } else {
+                    pending.push_back(PendingInterp{i, npuSlot});
                 }
-                if (!recorded) {
-                    continue;
-                }
-                const auto t0 = std::chrono::steady_clock::now();
-                if (enqueueAhbToPresenterLocked(
-                        ctx->interpOutput.get(), "interp-up",
-                        job.sourceFrame, i + 1U)) {
-                    enqueuedInterp += 1;
-                }
-                const int64_t enqueueMs = elapsedMs(t0, std::chrono::steady_clock::now());
-                if (job.logThisFrame || (enqueueMs >= 4 && shouldLogSlowEvent())) {
-                    LOGI("Frayxel NPU present: interp idx=%u src=%llu enqueue=%lldms",
-                         i, static_cast<unsigned long long>(job.sourceFrame),
-                         static_cast<long long>(enqueueMs));
-                }
+            }
+            while (!pending.empty()) {
+                flushPendingInterp(pending.front());
+                pending.pop_front();
             }
         }
         if (job.realReady) {
