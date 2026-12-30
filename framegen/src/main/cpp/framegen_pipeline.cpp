@@ -78,6 +78,18 @@ struct FrayxelAsyncJob {
     bool logThisFrame{false};
 };
 
+// NPU 异步上采样流水线的展示任务：消费线程只做 GPU 真实帧处理并投递，
+// 由独立工作线程依次完成 NPU 插帧超分与上屏入队，避免阻塞消费线程。
+struct FrayxelPresentJob {
+    uint32_t slot{0};
+    uint32_t validMask{0};
+    uint32_t multiplier{2};
+    uint64_t sourceFrame{0};
+    bool bypassFramegen{false};
+    bool realReady{true};
+    bool logThisFrame{false};
+};
+
 constexpr int32_t kDataspaceSrgbFull = static_cast<int32_t>(ADATASPACE_SRGB);
 constexpr int32_t kDataspaceBt2020HlgFull = static_cast<int32_t>(ADATASPACE_BT2020_HLG);
 constexpr int32_t kDataspaceBt2020HlgLimited = static_cast<int32_t>(ADATASPACE_BT2020_ITU_HLG);
@@ -377,12 +389,26 @@ struct ContextResources {
     std::mutex fxSlotMutex;
     std::condition_variable fxSlotCv;
     bool fxSlotInUse[kFrayxelAsyncSlots]{false, false};
+    std::thread fxPresentThread;
+    std::mutex fxPresentMutex;
+    std::condition_variable fxPresentCv;
+    std::deque<FrayxelPresentJob> fxPresentJobs;
+    std::atomic<bool> fxPresentStop{false};
+    std::atomic<bool> fxPresentReady{false};
+    VkCommandPool fxPresentPool{VK_NULL_HANDLE};
+    VkCommandBuffer fxPresentCmd{VK_NULL_HANDLE};
+    VkFence fxPresentFence{VK_NULL_HANDLE};
 
     ~ContextResources() {
         if (fxAsyncThread.joinable()) {
             fxAsyncStop.store(true, std::memory_order_release);
             fxJobCv.notify_all();
             fxAsyncThread.join();
+        }
+        if (fxPresentThread.joinable()) {
+            fxPresentStop.store(true, std::memory_order_release);
+            fxPresentCv.notify_all();
+            fxPresentThread.join();
         }
         if (ownerDevice != VK_NULL_HANDLE) {
             // 若消费线程曾因 fence 超时提前退出，销毁流/图像前需保证 GPU 已空闲。
@@ -468,11 +494,19 @@ struct ContextResources {
         if (upscaleFence != VK_NULL_HANDLE) {
             vkDestroyFence(ownerDevice, upscaleFence, nullptr);
         }
+        if (fxPresentFence != VK_NULL_HANDLE) {
+            vkDestroyFence(ownerDevice, fxPresentFence, nullptr);
+        }
         if (dispatchCmd != VK_NULL_HANDLE && ownerCmdPool != VK_NULL_HANDLE) {
             vkFreeCommandBuffers(ownerDevice, ownerCmdPool, 1, &dispatchCmd);
         }
         if (upscaleCmd != VK_NULL_HANDLE && ownerCmdPool != VK_NULL_HANDLE) {
             vkFreeCommandBuffers(ownerDevice, ownerCmdPool, 1, &upscaleCmd);
+        }
+        if (fxPresentPool != VK_NULL_HANDLE) {
+            vkDestroyCommandPool(ownerDevice, fxPresentPool, nullptr);
+            fxPresentPool = VK_NULL_HANDLE;
+            fxPresentCmd = VK_NULL_HANDLE;
         }
         for (auto& cmd : fxAsyncCmds) {
             if (cmd != VK_NULL_HANDLE && ownerCmdPool != VK_NULL_HANDLE) {
@@ -4484,6 +4518,182 @@ bool upscaleInterpLocked(bool logThisFrame, int64_t* outWaitMs) {
 // Frayxel 异步双槽消费线程：等待已提交 job 的 fence、retire 对应 slot，
 // 然后按 validMask 上采样中间帧并连同真实帧一起入队 presenter。
 // 采集线程只负责录制+提交，不再阻塞在 vkWaitForFences/上采样上。
+// NPU 异步展示工作线程：按提交顺序完成插帧 NPU 超分并上屏入队，最后入队真实帧并释放 slot。
+// 这样消费线程只负责等待 Frayxel fence 与 GPU 真实帧超分，不再同步等待 HTP。
+void frayxelAsyncPresentLoop(ContextResources* ctx) {
+    if (ctx == nullptr) {
+        return;
+    }
+    uint64_t jobsProcessed = 0;
+    for (;;) {
+        FrayxelPresentJob job;
+        {
+            std::unique_lock<std::mutex> lock(ctx->fxPresentMutex);
+            ctx->fxPresentCv.wait(lock, [&] {
+                return ctx->fxPresentStop.load(std::memory_order_acquire) || !ctx->fxPresentJobs.empty();
+            });
+            if (ctx->fxPresentStop.load(std::memory_order_acquire)) {
+                break;
+            }
+            if (ctx->fxPresentJobs.empty()) {
+                continue;
+            }
+            job = ctx->fxPresentJobs.front();
+            ctx->fxPresentJobs.pop_front();
+        }
+        const uint32_t slot = job.slot % static_cast<uint32_t>(kFrayxelAsyncSlots);
+        const auto jobStart = std::chrono::steady_clock::now();
+        int enqueuedInterp = 0;
+        const bool disabledNow = ctx->fxDisabled.load(std::memory_order_acquire);
+        if (!job.bypassFramegen && job.validMask != 0U && !disabledNow) {
+            const uint32_t multiplier = std::max(2U, job.multiplier);
+            const uint32_t generationCapacity = static_cast<uint32_t>(
+                std::clamp(ctx->fxMultiplier - 1, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
+            for (uint32_t i = 0; i < multiplier - 1U && i < generationCapacity; ++i) {
+                if (ctx->fxPresentStop.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if ((job.validMask & (1U << i)) == 0U) {
+                    continue;
+                }
+                const VkImage srcImage =
+                    slot == 0 ? ctx->fxOutImages[i] : ctx->fxAsyncOutImages[i];
+                const VkImageView srcView =
+                    slot == 0 ? ctx->fxOutViews[i] : ctx->fxAsyncOutViews[i];
+                VkCommandBuffer cmd = ctx->fxPresentCmd;
+                VkFence fence = ctx->fxPresentFence;
+                bool recorded = false;
+                if (cmd != VK_NULL_HANDLE && fence != VK_NULL_HANDLE &&
+                    ctx->ownerDevice != VK_NULL_HANDLE) {
+                    bool ok = false;
+                    vkResetCommandBuffer(cmd, 0);
+                    vkResetFences(ctx->ownerDevice, 1, &fence);
+                    VkCommandBufferBeginInfo bi{
+                        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                        .pNext = nullptr,
+                        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                        .pInheritanceInfo = nullptr,
+                    };
+                    if (vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS) {
+                        ok = NpuUpscaler::recordUpscale(
+                            cmd, srcImage, srcView, ctx->vkFormat,
+                            ctx->width, ctx->height, false,
+                            ctx->interpOutputImage, ctx->interpOutputView,
+                            ctx->presentVkFormat,
+                            ctx->presentWidth, ctx->presentHeight);
+                        if (!ok) {
+                            // NPU 图尚未就绪或本帧不满足条件：丢弃已录制片段并回退 GPU 超分。
+                            if (!NpuUpscaler::isConfigured() ||
+                                vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+                                ok = false;
+                            }
+                            if (NpuUpscaler::isConfigured()) {
+                                vkResetCommandBuffer(cmd, 0);
+                                vkResetFences(ctx->ownerDevice, 1, &fence);
+                                if (vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS) {
+                                    const UpscaleDescriptorSets sets{
+                                        ctx->upscaleDsSet,
+                                        ctx->upscaleRcasDsSet,
+                                        ctx->sgsrDsSet,
+                                        ctx->copyDsSet,
+                                    };
+                                    ok = recordUpscaleImageLocked(
+                                        cmd, srcImage, srcView, ctx->interpOutputImage,
+                                        ctx->width, ctx->height,
+                                        ctx->presentWidth, ctx->presentHeight,
+                                        false, sets, true);
+                                }
+                            }
+                        }
+                        if (ok) {
+                            if (vkEndCommandBuffer(cmd) == VK_SUCCESS) {
+                                recorded = true;
+                            } else {
+                                ok = false;
+                            }
+                        } else {
+                            vkEndCommandBuffer(cmd);
+                        }
+                    }
+                    if (recorded) {
+                        VkSubmitInfo si{
+                            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                            .pNext = nullptr,
+                            .waitSemaphoreCount = 0,
+                            .pWaitSemaphores = nullptr,
+                            .pWaitDstStageMask = nullptr,
+                            .commandBufferCount = 1,
+                            .pCommandBuffers = &cmd,
+                            .signalSemaphoreCount = 0,
+                            .pSignalSemaphores = nullptr,
+                        };
+                        VkResult sr = VK_SUCCESS;
+                        {
+                            std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+                            sr = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+                        }
+                        if (sr != VK_SUCCESS) {
+                            LOGE("Frayxel NPU present: vkQueueSubmit failed res=%d", sr);
+                            recorded = false;
+                        } else {
+                            const VkResult wr = vkWaitForFences(
+                                ctx->ownerDevice, 1, &fence, VK_TRUE, 1'000'000'000ULL);
+                            if (wr != VK_SUCCESS) {
+                                LOGE("Frayxel NPU present: vkWaitForFences failed res=%d", wr);
+                                recorded = false;
+                            }
+                        }
+                    }
+                }
+                if (!recorded) {
+                    continue;
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                if (enqueueAhbToPresenterLocked(
+                        ctx->interpOutput.get(), "interp-up",
+                        job.sourceFrame, i + 1U)) {
+                    enqueuedInterp += 1;
+                }
+                const int64_t enqueueMs = elapsedMs(t0, std::chrono::steady_clock::now());
+                if (job.logThisFrame || (enqueueMs >= 4 && shouldLogSlowEvent())) {
+                    LOGI("Frayxel NPU present: interp idx=%u src=%llu enqueue=%lldms",
+                         i, static_cast<unsigned long long>(job.sourceFrame),
+                         static_cast<long long>(enqueueMs));
+                }
+            }
+        }
+        if (job.realReady) {
+            AHardwareBuffer* realAhb =
+                slot == 0 ? ctx->realOutput.get() : ctx->realOutput1.get();
+            if (realAhb != nullptr) {
+                const bool disabledReal = ctx->fxDisabled.load(std::memory_order_acquire);
+                const char* tag = job.bypassFramegen
+                    ? "real-bypass"
+                    : (disabledReal ? "real-fallback" : (enqueuedInterp > 0 ? "real-pair" : "real"));
+                enqueueAhbToPresenterLocked(
+                    realAhb, tag, job.sourceFrame,
+                    enqueuedInterp > 0 ? job.multiplier : 0U);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(ctx->fxSlotMutex);
+            ctx->fxSlotInUse[slot] = false;
+        }
+        ctx->fxSlotCv.notify_one();
+        jobsProcessed += 1;
+        const int64_t totalMs = elapsedMs(jobStart, std::chrono::steady_clock::now());
+        if (job.logThisFrame || (totalMs >= kSlowFrameMs && shouldLogSlowEvent())) {
+            LOGI("Frayxel NPU present job#%llu slot=%u total=%lldms mask=%#x mult=%u interp=%d bypass=%d disabled=%d",
+                 static_cast<unsigned long long>(jobsProcessed), slot,
+                 static_cast<long long>(totalMs), job.validMask, job.multiplier,
+                 enqueuedInterp, static_cast<int>(job.bypassFramegen),
+                 static_cast<int>(ctx->fxDisabled.load(std::memory_order_acquire)));
+        }
+    }
+    LOGI("Frayxel NPU present exited jobs=%llu",
+         static_cast<unsigned long long>(jobsProcessed));
+}
+
 void frayxelAsyncConsumerLoop(ContextResources* ctx) {
     if (ctx == nullptr) {
         return;
@@ -4565,8 +4775,10 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
         }
         stopping = stopping || ctx->fxAsyncStop.load(std::memory_order_acquire);
         const bool disabledNow = ctx->fxDisabled.load(std::memory_order_acquire);
+        const bool npuAsync = NpuUpscaler::isConfigured() &&
+            ctx->fxPresentReady.load(std::memory_order_acquire);
         int enqueuedInterp = 0;
-        if (fenceOk && !stopping && !disabledNow && job.validMask != 0U) {
+        if (!npuAsync && fenceOk && !stopping && !disabledNow && job.validMask != 0U) {
             const uint32_t multiplier = std::max(2U, job.multiplier);
             const uint32_t generationCapacity = static_cast<uint32_t>(
                 std::clamp(ctx->fxMultiplier - 1, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
@@ -4612,6 +4824,25 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                 }
             }
         }
+        if (npuAsync && fenceOk && !stopping && realFrameReady) {
+            {
+                std::lock_guard<std::mutex> lock(ctx->fxPresentMutex);
+                ctx->fxPresentJobs.push_back(FrayxelPresentJob{
+                    slot, job.validMask, job.multiplier, job.sourceFrame,
+                    job.bypassFramegen, true, job.logThisFrame});
+            }
+            ctx->fxPresentCv.notify_one();
+            jobsProcessed += 1;
+            const int64_t totalMs = elapsedMs(jobStart, std::chrono::steady_clock::now());
+            if (job.logThisFrame || (totalMs >= kSlowFrameMs && shouldLogSlowEvent())) {
+                LOGI("Frayxel async consumer job#%llu slot=%u total=%lldms mask=%#x mult=%u "
+                     "npu_async=1 bypass=%d stopping=%d",
+                     static_cast<unsigned long long>(jobsProcessed), slot,
+                     static_cast<long long>(totalMs), job.validMask, job.multiplier,
+                     static_cast<int>(job.bypassFramegen), static_cast<int>(stopping));
+            }
+            continue;
+        }
         if (fenceOk && !stopping && realFrameReady) {
             AHardwareBuffer* realAhb =
                 slot == 0 ? ctx->realOutput.get() : ctx->realOutput1.get();
@@ -4652,31 +4883,90 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
 }
 
 void startFrayxelAsyncConsumerLocked(ContextResources& resources) {
-    if (resources.fxAsyncThread.joinable()) {
-        return;
+    if (!resources.fxAsyncThread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(resources.fxJobMutex);
+            resources.fxJobs.clear();
+            resources.fxAsyncStop.store(false, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lock(resources.fxSlotMutex);
+            for (int slot = 0; slot < kFrayxelAsyncSlots; ++slot) {
+                resources.fxSlotInUse[slot] = false;
+            }
+        }
+        resources.fxAsyncThread = std::thread(frayxelAsyncConsumerLoop, &resources);
+        LOGI("Frayxel async consumer started slots=%d", kFrayxelAsyncSlots);
     }
-    {
-        std::lock_guard<std::mutex> lock(resources.fxJobMutex);
-        resources.fxJobs.clear();
-        resources.fxAsyncStop.store(false, std::memory_order_release);
-    }
-    {
-        std::lock_guard<std::mutex> lock(resources.fxSlotMutex);
-        for (int slot = 0; slot < kFrayxelAsyncSlots; ++slot) {
-            resources.fxSlotInUse[slot] = false;
+    if (NpuUpscaler::isConfigured() && !resources.fxPresentThread.joinable() &&
+        g_vk != nullptr && g_vk->device != VK_NULL_HANDLE) {
+        if (resources.fxPresentCmd == VK_NULL_HANDLE) {
+            if (resources.fxPresentPool == VK_NULL_HANDLE) {
+                VkCommandPoolCreateInfo cpi{
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                    .queueFamilyIndex = g_vk->queueFamilyIndex,
+                };
+                if (vkCreateCommandPool(g_vk->device, &cpi, nullptr, &resources.fxPresentPool) != VK_SUCCESS) {
+                    resources.fxPresentPool = VK_NULL_HANDLE;
+                }
+            }
+            if (resources.fxPresentPool != VK_NULL_HANDLE) {
+                VkCommandBufferAllocateInfo cmdAi{
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    .pNext = nullptr,
+                    .commandPool = resources.fxPresentPool,
+                    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                    .commandBufferCount = 1,
+                };
+                if (vkAllocateCommandBuffers(g_vk->device, &cmdAi, &resources.fxPresentCmd) != VK_SUCCESS) {
+                    LOGW("Frayxel NPU present: command buffer allocation failed; falling back to sync upscale");
+                    resources.fxPresentCmd = VK_NULL_HANDLE;
+                }
+            }
+        }
+        if (resources.fxPresentFence == VK_NULL_HANDLE && resources.fxPresentCmd != VK_NULL_HANDLE) {
+            VkFenceCreateInfo fci{
+                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+            };
+            if (vkCreateFence(g_vk->device, &fci, nullptr, &resources.fxPresentFence) != VK_SUCCESS) {
+                LOGW("Frayxel NPU present: fence creation failed; falling back to sync upscale");
+                resources.fxPresentFence = VK_NULL_HANDLE;
+            }
+        }
+        if (resources.fxPresentCmd != VK_NULL_HANDLE && resources.fxPresentFence != VK_NULL_HANDLE) {
+            {
+                std::lock_guard<std::mutex> lock(resources.fxPresentMutex);
+                resources.fxPresentJobs.clear();
+                resources.fxPresentStop.store(false, std::memory_order_release);
+            }
+            resources.fxPresentThread = std::thread(frayxelAsyncPresentLoop, &resources);
+            resources.fxPresentReady.store(true, std::memory_order_release);
+            LOGI("Frayxel NPU async present worker started");
         }
     }
-    resources.fxAsyncThread = std::thread(frayxelAsyncConsumerLoop, &resources);
-    LOGI("Frayxel async consumer started slots=%d", kFrayxelAsyncSlots);
 }
 
 void stopFrayxelAsyncConsumerLocked(ContextResources& resources) {
-    if (!resources.fxAsyncThread.joinable()) {
-        return;
+    if (resources.fxAsyncThread.joinable()) {
+        resources.fxAsyncStop.store(true, std::memory_order_release);
+        resources.fxJobCv.notify_all();
+        resources.fxAsyncThread.join();
     }
-    resources.fxAsyncStop.store(true, std::memory_order_release);
-    resources.fxJobCv.notify_all();
-    resources.fxAsyncThread.join();
+    if (resources.fxPresentThread.joinable()) {
+        resources.fxPresentReady.store(false, std::memory_order_release);
+        resources.fxPresentStop.store(true, std::memory_order_release);
+        resources.fxPresentCv.notify_all();
+        resources.fxPresentThread.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(resources.fxPresentMutex);
+        resources.fxPresentJobs.clear();
+        resources.fxPresentStop.store(false, std::memory_order_release);
+    }
     {
         std::lock_guard<std::mutex> lock(resources.fxJobMutex);
         resources.fxJobs.clear();
