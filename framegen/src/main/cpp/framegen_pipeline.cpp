@@ -803,6 +803,8 @@ struct PresentFrame {
     uint64_t sourceFrame{0};
     uint32_t sourceOrder{0};
     std::string tag;
+    // 相位时钟给出的展示目标时间；为空时沿用按输出帧率均匀节拍的旧逻辑。
+    std::chrono::steady_clock::time_point dueAt{};
 };
 
 struct LastPresentedFrame {
@@ -1297,7 +1299,19 @@ void presentFrameToWindow(PresentFrame frame,
     const auto copyEnd = std::chrono::steady_clock::now();
     const auto workBeforePace = copyEnd - totalStart;
 
-    pacePresenterFrame(nextPresentAt, paceInterval);
+    if (!isUnsetTimePoint(frame.dueAt)) {
+        const auto nowAtPace = std::chrono::steady_clock::now();
+        if (nowAtPace < frame.dueAt) {
+            std::this_thread::sleep_until(frame.dueAt);
+        }
+        if (paceInterval > std::chrono::nanoseconds::zero()) {
+            nextPresentAt = frame.dueAt + paceInterval;
+        } else {
+            nextPresentAt = {};
+        }
+    } else {
+        pacePresenterFrame(nextPresentAt, paceInterval);
+    }
 
     const auto postStart = std::chrono::steady_clock::now();
     const int32_t postRc = ANativeWindow_unlockAndPost(frame.window);
@@ -3883,7 +3897,8 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
 bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
                                  const char* tag,
                                  uint64_t sourceFrame,
-                                 uint32_t sourceOrder) {
+                                 uint32_t sourceOrder,
+                                 std::chrono::steady_clock::time_point dueAt = {}) {
     std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
     if (g_outputWindow == nullptr || srcAhb == nullptr) {
         return false;
@@ -3963,6 +3978,7 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
         frame.window = g_outputWindow;
         frame.sourceFrame = sourceFrame;
         frame.sourceOrder = sourceOrder;
+        frame.dueAt = dueAt;
         ensurePresenterThreadLocked();
         std::lock_guard<std::mutex> lock(g_presentMutex);
         const size_t maxPresentQueue = static_cast<size_t>(
@@ -4709,6 +4725,27 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
         return;
     }
     uint64_t jobsProcessed = 0;
+    // 相位时钟：按目标输出帧率给出每张插帧/配对真实帧的目标展示时间，
+    // 让同一输入帧产生的多张输出在时间轴上均匀铺开，而不是集中突发上屏。
+    std::chrono::steady_clock::time_point nextPhaseAt{};
+    auto assignPhaseDue = [&]() -> std::chrono::steady_clock::time_point {
+        const auto interval = presenterIntervalForTarget(
+            g_outputFrameRate.load(std::memory_order_acquire));
+        if (interval <= std::chrono::nanoseconds::zero()) {
+            return {};
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (isUnsetTimePoint(nextPhaseAt) || now - nextPhaseAt > interval * 3) {
+            nextPhaseAt = now;
+        }
+        if (now > nextPhaseAt) {
+            // 生产偶尔迟到时以当前时刻重新锚定，避免后续帧为了追时钟而被压缩成突发。
+            nextPhaseAt = now;
+        }
+        const auto due = nextPhaseAt;
+        nextPhaseAt += interval;
+        return due;
+    };
     for (;;) {
         FrayxelPresentJob job;
         {
@@ -4736,9 +4773,10 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
 
             auto enqueueInterpResult = [&](uint32_t interpIndex, uint32_t interpBuf) {
                 const auto t0 = std::chrono::steady_clock::now();
+                const auto dueAt = assignPhaseDue();
                 if (enqueueAhbToPresenterLocked(
                         interpOutputAhbFor(*ctx, interpBuf), "interp-up",
-                        job.sourceFrame, interpIndex + 1U)) {
+                        job.sourceFrame, interpIndex + 1U, dueAt)) {
                     enqueuedInterp += 1;
                 }
                 const int64_t enqueueMs = elapsedMs(t0, std::chrono::steady_clock::now());
@@ -4945,9 +4983,12 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
                 const char* tag = job.bypassFramegen
                     ? "real-bypass"
                     : (disabledReal ? "real-fallback" : (enqueuedInterp > 0 ? "real-pair" : "real"));
+                const auto dueAt = enqueuedInterp > 0
+                    ? assignPhaseDue()
+                    : std::chrono::steady_clock::time_point{};
                 enqueueAhbToPresenterLocked(
                     realAhb, tag, job.sourceFrame,
-                    enqueuedInterp > 0 ? job.multiplier : 0U);
+                    enqueuedInterp > 0 ? job.multiplier : 0U, dueAt);
             }
         }
         {
