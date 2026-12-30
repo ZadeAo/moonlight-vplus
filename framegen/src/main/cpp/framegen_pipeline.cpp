@@ -24,6 +24,7 @@ extern "C" int frayxel_vk_host_bind(VkDevice dev, VkInstance instance,
 #include "pyrowave_yuv_to_rgba16f.comp.spv.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -38,6 +39,7 @@ extern "C" int frayxel_vk_host_bind(VkDevice dev, VkInstance instance,
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #define LOG_TAG "Framegen"
@@ -236,13 +238,23 @@ bool waitQueueIdleWithTimeout(VkDevice device,
     return idle;
 }
 
+constexpr uint32_t kMaxInterpOutputBuffers = 4;
+constexpr uint32_t kInterpOutputAcquireTimeoutMs = 6;
+
+struct InterpOutputBuffer {
+    AhbPtr ahb;
+    VkImage image{VK_NULL_HANDLE};
+    VkDeviceMemory memory{VK_NULL_HANDLE};
+    VkImageView view{VK_NULL_HANDLE};
+};
+
 struct ContextResources {
     AhbPtr input0;
     AhbPtr input1;
     AhbPtr realOutput;
     AhbPtr realOutput1;
-    AhbPtr interpOutput;
-    AhbPtr interpOutput1;
+    std::array<InterpOutputBuffer, kMaxInterpOutputBuffers> interpOutputs{};
+    uint32_t interpOutputCount{2};
     std::vector<AhbPtr> outputs;
     int32_t contextId{-1};
     uint32_t width{0};
@@ -279,12 +291,6 @@ struct ContextResources {
     VkImage realOutput1Image{VK_NULL_HANDLE};
     VkDeviceMemory realOutput1Memory{VK_NULL_HANDLE};
     VkImageView realOutput1View{VK_NULL_HANDLE};
-    VkImage interpOutputImage{VK_NULL_HANDLE};
-    VkDeviceMemory interpOutputMemory{VK_NULL_HANDLE};
-    VkImageView interpOutputView{VK_NULL_HANDLE};
-    VkImage interpOutput1Image{VK_NULL_HANDLE};
-    VkDeviceMemory interpOutput1Memory{VK_NULL_HANDLE};
-    VkImageView interpOutput1View{VK_NULL_HANDLE};
     std::atomic<uint32_t> interpOutputNext{0};
     std::atomic<uint32_t> lastInterpOutputIndex{0};
     VkImage lsfgOutputImage{VK_NULL_HANDLE};
@@ -430,8 +436,9 @@ struct ContextResources {
                 input1.release();
                 realOutput.release();
                 realOutput1.release();
-                interpOutput.release();
-                interpOutput1.release();
+                for (auto& buffer : interpOutputs) {
+                    buffer.ahb.release();
+                }
                 for (auto& output : outputs) {
                     output.release();
                 }
@@ -598,11 +605,10 @@ struct ContextResources {
         if (realOutput1View != VK_NULL_HANDLE) {
             vkDestroyImageView(ownerDevice, realOutput1View, nullptr);
         }
-        if (interpOutputView != VK_NULL_HANDLE) {
-            vkDestroyImageView(ownerDevice, interpOutputView, nullptr);
-        }
-        if (interpOutput1View != VK_NULL_HANDLE) {
-            vkDestroyImageView(ownerDevice, interpOutput1View, nullptr);
+        for (auto& buffer : interpOutputs) {
+            if (buffer.view != VK_NULL_HANDLE) {
+                vkDestroyImageView(ownerDevice, buffer.view, nullptr);
+            }
         }
         if (lsfgOutputView != VK_NULL_HANDLE) {
             vkDestroyImageView(ownerDevice, lsfgOutputView, nullptr);
@@ -627,11 +633,10 @@ struct ContextResources {
         if (realOutput1Image != VK_NULL_HANDLE) {
             vkDestroyImage(ownerDevice, realOutput1Image, nullptr);
         }
-        if (interpOutputImage != VK_NULL_HANDLE) {
-            vkDestroyImage(ownerDevice, interpOutputImage, nullptr);
-        }
-        if (interpOutput1Image != VK_NULL_HANDLE) {
-            vkDestroyImage(ownerDevice, interpOutput1Image, nullptr);
+        for (auto& buffer : interpOutputs) {
+            if (buffer.image != VK_NULL_HANDLE) {
+                vkDestroyImage(ownerDevice, buffer.image, nullptr);
+            }
         }
         if (lsfgOutputImage != VK_NULL_HANDLE) {
             vkDestroyImage(ownerDevice, lsfgOutputImage, nullptr);
@@ -656,11 +661,10 @@ struct ContextResources {
         if (realOutput1Memory != VK_NULL_HANDLE) {
             vkFreeMemory(ownerDevice, realOutput1Memory, nullptr);
         }
-        if (interpOutputMemory != VK_NULL_HANDLE) {
-            vkFreeMemory(ownerDevice, interpOutputMemory, nullptr);
-        }
-        if (interpOutput1Memory != VK_NULL_HANDLE) {
-            vkFreeMemory(ownerDevice, interpOutput1Memory, nullptr);
+        for (auto& buffer : interpOutputs) {
+            if (buffer.memory != VK_NULL_HANDLE) {
+                vkFreeMemory(ownerDevice, buffer.memory, nullptr);
+            }
         }
         if (lsfgOutputMemory != VK_NULL_HANDLE) {
             vkFreeMemory(ownerDevice, lsfgOutputMemory, nullptr);
@@ -715,6 +719,9 @@ struct PresentReadLease {
 
 std::mutex g_presentLeaseMutex;
 std::unordered_map<AHardwareBuffer*, std::shared_ptr<PresentReadLease>> g_presentLeases;
+// 生产者在写完 GPU 转换到入队 presenter 之间持有写预留，避免多个生产者同时选中同一槽。
+std::unordered_set<AHardwareBuffer*> g_interpWriting;
+std::condition_variable g_interpPoolCv;
 
 void releasePresentLease(const std::shared_ptr<PresentReadLease>& lease, AHardwareBuffer* ahb) {
     if (lease == nullptr) {
@@ -725,68 +732,188 @@ void releasePresentLease(const std::shared_ptr<PresentReadLease>& lease, AHardwa
         lease->done = true;
     }
     lease->cv.notify_all();
+    bool erased = false;
     if (ahb != nullptr) {
         std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
         const auto it = g_presentLeases.find(ahb);
         if (it != g_presentLeases.end() && it->second == lease) {
             g_presentLeases.erase(it);
+            erased = true;
+        }
+    }
+    if (erased) {
+        g_interpPoolCv.notify_all();
+    }
+}
+
+bool waitAhbReuseInternal(AHardwareBuffer* ahb, const char* tag, int timeoutMs) {
+    if (ahb == nullptr) {
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        std::shared_ptr<PresentReadLease> lease;
+        {
+            std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+            const auto it = g_presentLeases.find(ahb);
+            if (it == g_presentLeases.end()) {
+                return true;
+            }
+            lease = it->second;
+        }
+        const int64_t waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        bool done = false;
+        {
+            std::unique_lock<std::mutex> lock(lease->mutex);
+            if (timeoutMs < 0) {
+                lease->cv.wait(lock, [&] { return lease->done; });
+                done = lease->done;
+            } else {
+                const int64_t remainingMs = static_cast<int64_t>(timeoutMs) - waitedMs;
+                if (remainingMs > 0) {
+                    lease->cv.wait_for(lock, std::chrono::milliseconds(remainingMs),
+                                       [&] { return lease->done; });
+                }
+                done = lease->done;
+            }
+        }
+        if (done) {
+            {
+                std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+                const auto it = g_presentLeases.find(ahb);
+                if (it != g_presentLeases.end() && it->second == lease) {
+                    g_presentLeases.erase(it);
+                }
+            }
+            const int64_t waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (waitMs >= 4) {
+                LOGW("stage3.3c: AHB reuse wait tag=%s wait=%lldms",
+                     tag != nullptr ? tag : "", static_cast<long long>(waitMs));
+            }
+            return true;
+        }
+        const int64_t waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (timeoutMs >= 0 && waitMs >= timeoutMs) {
+            LOGW("stage3.3c: AHB reuse wait timeout tag=%s wait=%lldms timeout=%dms",
+                 tag != nullptr ? tag : "", static_cast<long long>(waitMs), timeoutMs);
+            return false;
         }
     }
 }
 
 void waitAhbReuse(AHardwareBuffer* ahb, const char* tag) {
-    if (ahb == nullptr) {
-        return;
-    }
-    std::shared_ptr<PresentReadLease> lease;
-    {
-        std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
-        const auto it = g_presentLeases.find(ahb);
-        if (it == g_presentLeases.end()) {
-            return;
-        }
-        lease = it->second;
-        g_presentLeases.erase(it);
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    {
-        std::unique_lock<std::mutex> lock(lease->mutex);
-        lease->cv.wait(lock, [&] { return lease->done; });
-    }
-    const int64_t waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t0).count();
-    if (waitMs >= 4) {
-        LOGW("stage3.3c: AHB reuse wait tag=%s wait=%lldms", tag != nullptr ? tag : "",
-             static_cast<long long>(waitMs));
-    }
+    (void)waitAhbReuseInternal(ahb, tag, -1);
 }
 
-constexpr uint32_t kInterpOutputBuffers = 2;
-
 AHardwareBuffer* interpOutputAhbFor(ContextResources& ctx, uint32_t index) {
-    return (index != 0u && ctx.interpOutput1 != nullptr)
-        ? ctx.interpOutput1.get()
-        : ctx.interpOutput.get();
+    if (index >= kMaxInterpOutputBuffers || index >= ctx.interpOutputCount) {
+        return nullptr;
+    }
+    return ctx.interpOutputs[index].ahb.get();
 }
 
 VkImage interpOutputImageFor(ContextResources& ctx, uint32_t index) {
-    return (index != 0u && ctx.interpOutput1Image != VK_NULL_HANDLE)
-        ? ctx.interpOutput1Image
-        : ctx.interpOutputImage;
+    if (index >= kMaxInterpOutputBuffers || index >= ctx.interpOutputCount) {
+        return VK_NULL_HANDLE;
+    }
+    return ctx.interpOutputs[index].image;
 }
 
 VkImageView interpOutputViewFor(ContextResources& ctx, uint32_t index) {
-    return (index != 0u && ctx.interpOutput1View != VK_NULL_HANDLE)
-        ? ctx.interpOutput1View
-        : ctx.interpOutputView;
+    if (index >= kMaxInterpOutputBuffers || index >= ctx.interpOutputCount) {
+        return VK_NULL_HANDLE;
+    }
+    return ctx.interpOutputs[index].view;
 }
 
+void releaseInterpOutputReservation(AHardwareBuffer* ahb) {
+    if (ahb == nullptr) {
+        return;
+    }
+    bool erased = false;
+    {
+        std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+        erased = g_interpWriting.erase(ahb) > 0;
+    }
+    if (erased) {
+        g_interpPoolCv.notify_all();
+    }
+}
+
+struct InterpOutputReservationGuard {
+    AHardwareBuffer* ahb{nullptr};
+
+    explicit InterpOutputReservationGuard(AHardwareBuffer* buffer) : ahb(buffer) {}
+    ~InterpOutputReservationGuard() {
+        releaseInterpOutputReservation(ahb);
+    }
+    InterpOutputReservationGuard(const InterpOutputReservationGuard&) = delete;
+    InterpOutputReservationGuard& operator=(const InterpOutputReservationGuard&) = delete;
+};
+
 uint32_t acquireInterpOutputBuffer(ContextResources& ctx) {
-    const uint32_t next = ctx.interpOutputNext.load(std::memory_order_relaxed) & 1u;
-    const uint32_t index = (next != 0u && ctx.interpOutput1 != nullptr) ? next : 0u;
-    ctx.interpOutputNext.store((index + 1u) & 1u, std::memory_order_relaxed);
-    waitAhbReuse(interpOutputAhbFor(ctx, index), "interpOutput");
-    return index;
+    const uint32_t count = std::clamp(ctx.interpOutputCount, 1u, kMaxInterpOutputBuffers);
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::milliseconds(kInterpOutputAcquireTimeoutMs);
+    auto hasFreeSlot = [&]() {
+        for (uint32_t i = 0; i < count; ++i) {
+            AHardwareBuffer* ahb = interpOutputAhbFor(ctx, i);
+            if (ahb == nullptr) {
+                continue;
+            }
+            if (g_presentLeases.find(ahb) != g_presentLeases.end() ||
+                g_interpWriting.find(ahb) != g_interpWriting.end()) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    std::unique_lock<std::mutex> lock(g_presentLeaseMutex);
+    for (;;) {
+        const uint32_t next = ctx.interpOutputNext.load(std::memory_order_relaxed);
+        uint32_t chosen = UINT32_MAX;
+        for (uint32_t n = 0; n < count; ++n) {
+            const uint32_t idx = (next + n) % count;
+            AHardwareBuffer* ahb = interpOutputAhbFor(ctx, idx);
+            if (ahb == nullptr) {
+                continue;
+            }
+            if (g_presentLeases.find(ahb) != g_presentLeases.end() ||
+                g_interpWriting.find(ahb) != g_interpWriting.end()) {
+                continue;
+            }
+            g_interpWriting.insert(ahb);
+            ctx.interpOutputNext.store((idx + 1u) % count, std::memory_order_relaxed);
+            chosen = idx;
+            break;
+        }
+        if (chosen != UINT32_MAX) {
+            const int64_t waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            lock.unlock();
+            if (waitMs >= 4) {
+                LOGW("stage3.3c: interpOutput acquire slot=%u slots=%u wait=%lldms",
+                     chosen, count, static_cast<long long>(waitMs));
+            }
+            return chosen;
+        }
+        if (!g_interpPoolCv.wait_until(lock, deadline, hasFreeSlot)) {
+            lock.unlock();
+            static std::atomic<uint64_t> s_timeouts{0};
+            const uint64_t timeouts = s_timeouts.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (timeouts == 1 || (timeouts % 60) == 0) {
+                LOGW("stage3.3c: interpOutput acquire timeout slots=%u timeout=%dms drops=%llu",
+                     count, kInterpOutputAcquireTimeoutMs,
+                     static_cast<unsigned long long>(timeouts));
+            }
+            return UINT32_MAX;
+        }
+    }
 }
 
 struct PresentFrame {
@@ -2652,11 +2779,30 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         }
         resources->realOutput = allocateOwnedColorAhb(
             resources->presentWidth, resources->presentHeight, resources->presentAhbFormat);
-        resources->interpOutput = allocateOwnedColorAhb(
-            resources->presentWidth, resources->presentHeight, resources->presentAhbFormat);
-        // 双缓冲插帧输出 AHB：避免前一张中间帧被 Presenter 读取时阻塞下一张写入。
-        resources->interpOutput1 = allocateOwnedColorAhb(
-            resources->presentWidth, resources->presentHeight, resources->presentAhbFormat);
+        // 插帧输出 AHB 池：<=1080p 使用 4 槽降低 Presenter 读取期间的租约阻塞，
+        // 更高分辨率控制显存/内存占用只保留 2 槽；额外槽分配失败时降级为已成功数量。
+        const bool useFourInterpBuffers =
+            static_cast<uint64_t>(resources->presentWidth) * resources->presentHeight <=
+            1920ULL * 1080ULL;
+        const uint32_t desiredInterpBuffers = useFourInterpBuffers ? 4u : 2u;
+        resources->interpOutputCount = 0;
+        for (uint32_t i = 0; i < desiredInterpBuffers; ++i) {
+            try {
+                resources->interpOutputs[i].ahb = allocateOwnedColorAhb(
+                    resources->presentWidth, resources->presentHeight,
+                    resources->presentAhbFormat);
+                resources->interpOutputCount = i + 1u;
+            } catch (const std::exception& e) {
+                if (i < 2u) {
+                    throw;
+                }
+                LOGW("interpOutput pool limited to %u buffers: extra AHB allocation failed (%s)",
+                     resources->interpOutputCount, e.what());
+                break;
+            }
+        }
+        LOGI("interpOutput AHB pool slots=%u present=%ux%u",
+             resources->interpOutputCount, resources->presentWidth, resources->presentHeight);
         if (engine == kEngineLsfg) {
             resources->outputs.emplace_back(
                 allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat));
@@ -2774,22 +2920,29 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
                     releaseFrayxelAsyncExtrasLocked(*resources);
                 }
             }
-            auto interp = importOwnedColorAhb(g_vk->device, g_vk->memProps,
-                                              resources->interpOutput.get(),
-                                              resources->presentWidth,
-                                              resources->presentHeight,
-                                              resources->presentVkFormat);
-            resources->interpOutputImage = interp.image;
-            resources->interpOutputMemory = interp.memory;
-            resources->interpOutputView = interp.view;
-            auto interp1 = importOwnedColorAhb(g_vk->device, g_vk->memProps,
-                                               resources->interpOutput1.get(),
-                                               resources->presentWidth,
-                                               resources->presentHeight,
-                                               resources->presentVkFormat);
-            resources->interpOutput1Image = interp1.image;
-            resources->interpOutput1Memory = interp1.memory;
-            resources->interpOutput1View = interp1.view;
+            for (uint32_t i = 0; i < resources->interpOutputCount; ++i) {
+                try {
+                    auto interp = importOwnedColorAhb(g_vk->device, g_vk->memProps,
+                                                      resources->interpOutputs[i].ahb.get(),
+                                                      resources->presentWidth,
+                                                      resources->presentHeight,
+                                                      resources->presentVkFormat);
+                    resources->interpOutputs[i].image = interp.image;
+                    resources->interpOutputs[i].memory = interp.memory;
+                    resources->interpOutputs[i].view = interp.view;
+                } catch (const std::exception& e) {
+                    if (i < 2u) {
+                        throw;
+                    }
+                    LOGW("interpOutput pool limited to %u buffers: extra AHB import failed (%s)",
+                         i, e.what());
+                    resources->interpOutputCount = i;
+                    for (uint32_t j = i; j < kMaxInterpOutputBuffers; ++j) {
+                        resources->interpOutputs[j].ahb.reset();
+                    }
+                    break;
+                }
+            }
             if (engine == kEngineLsfg) {
                 auto lsfgOut = importOwnedColorAhb(g_vk->device, g_vk->memProps,
                                                    resources->outputs[0].get(), ctxWidth, ctxHeight,
@@ -3764,7 +3917,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         { g_context->rgbaSampler, g_context->lsfgOutputView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { VK_NULL_HANDLE, g_context->fsrIntermediateView, VK_IMAGE_LAYOUT_GENERAL },
         { g_context->rgbaSampler, g_context->fsrIntermediateView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-        { VK_NULL_HANDLE, g_context->interpOutputView, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, interpOutputViewFor(*g_context, 0), VK_IMAGE_LAYOUT_GENERAL },
     };
     VkWriteDescriptorSet upscaleWrites[5]{};
     uint32_t upscaleWriteCount = 0;
@@ -3966,9 +4119,14 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
         AHardwareBuffer_acquire(srcAhb);
         frame.ahb.reset(srcAhb);
         auto lease = std::make_shared<PresentReadLease>();
+        bool hadReservation = false;
         {
             std::lock_guard<std::mutex> leaseLock(g_presentLeaseMutex);
             g_presentLeases[srcAhb] = lease;
+            hadReservation = g_interpWriting.erase(srcAhb) > 0;
+        }
+        if (hadReservation) {
+            g_interpPoolCv.notify_all();
         }
         frame.lease = std::move(lease);
     } catch (const std::exception& e) {
@@ -4367,6 +4525,10 @@ bool upscaleImageFromLocked(VkImage srcImage,
         return false;
     }
     const uint32_t interpBuf = acquireInterpOutputBuffer(*g_context);
+    if (interpBuf == UINT32_MAX) {
+        return false;
+    }
+    InterpOutputReservationGuard interpReservation(interpOutputAhbFor(*g_context, interpBuf));
     g_context->lastInterpOutputIndex.store(interpBuf, std::memory_order_release);
     const VkImage interpDstImage = interpOutputImageFor(*g_context, interpBuf);
     const VkImageView interpDstView = interpOutputViewFor(*g_context, interpBuf);
@@ -4872,6 +5034,18 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
             std::deque<PendingInterp> pending;
             auto flushPendingInterp = [&](const PendingInterp& item) {
                 const uint32_t interpBuf = acquireInterpOutputBuffer(*ctx);
+                if (interpBuf == UINT32_MAX) {
+                    if (item.npuSlot >= 0) {
+                        NpuUpscaler::releaseSlot(item.npuSlot);
+                    }
+                    if (job.logThisFrame) {
+                        LOGW("Frayxel NPU present: skip interp idx=%u: interpOutput pool timeout",
+                             item.index);
+                    }
+                    return;
+                }
+                InterpOutputReservationGuard interpReservation(
+                    interpOutputAhbFor(*ctx, interpBuf));
                 if (item.npuSlot >= 0 && NpuUpscaler::isConfigured()) {
                     VkCommandBuffer cmd = ctx->fxPresentCmd;
                     VkFence fence = ctx->fxPresentFence;
@@ -4971,7 +5145,16 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
                         pending.pop_front();
                     }
                     const uint32_t interpBuf = acquireInterpOutputBuffer(*ctx);
-                    gpuFallbackInterp(i, interpBuf);
+                    if (interpBuf == UINT32_MAX) {
+                        if (job.logThisFrame) {
+                            LOGW("Frayxel NPU present: skip interp idx=%u: interpOutput pool timeout",
+                                 i);
+                        }
+                    } else {
+                        InterpOutputReservationGuard interpReservation(
+                            interpOutputAhbFor(*ctx, interpBuf));
+                        gpuFallbackInterp(i, interpBuf);
+                    }
                 } else {
                     pending.push_back(PendingInterp{i, npuSlot});
                 }
