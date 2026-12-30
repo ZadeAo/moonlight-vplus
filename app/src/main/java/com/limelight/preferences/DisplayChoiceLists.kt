@@ -97,11 +97,12 @@ internal object DisplayChoiceLists {
     fun frameRateValues(
         baseValues: List<String>,
         maxRefreshRate: Float,
-        retainedValues: List<String> = emptyList()
+        retainedValues: List<String> = emptyList(),
+        customValues: List<String> = emptyList()
     ): List<String> {
         val displayRate = maxRefreshRate.takeIf { it.isFinite() && it > 0f }
             ?.roundToInt()?.toString()
-        return (baseValues + retainedValues + listOfNotNull(displayRate))
+        return (baseValues + customValues + retainedValues + listOfNotNull(displayRate))
             .mapNotNull { it.toIntOrNull()?.takeIf { fps -> fps > 0 } }
             .distinct()
             .sorted()

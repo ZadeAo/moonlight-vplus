@@ -32,6 +32,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -49,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -59,7 +63,10 @@ import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -77,21 +84,26 @@ import com.limelight.utils.appAccentSoftColor
 object CustomFrameRatesDialog {
 
     /**
-     * @param frameRates 全部候选帧率(整数字符串,升序)
+     * @param frameRates 固定候选帧率(不含自定义项)
+     * @param customFrameRates 用户自定义帧率(会并入候选并持久化)
      * @param initialSelected 进入时已加入常用的帧率
      * @param onCommit 点击保存时回调最终的常用集合;取消不会调用
+     * @param onCommitCustom 点击保存时回调最终的自定义帧率集合;取消不会调用
      */
     fun show(
         context: Context,
         frameRates: List<String>,
+        customFrameRates: List<String>,
         initialSelected: Set<String>,
         onCommit: (Set<String>) -> Unit,
+        onCommitCustom: (List<String>) -> Unit,
         onClosed: () -> Unit,
         requestInitialFocus: Boolean = false
     ): Dialog {
         val dialog = ComponentDialog(context, R.style.AppComposeDialogStyle)
         var confirmedByUser = false
         var current = initialSelected
+        var currentCustom = customFrameRates
         val controllerFocusRequest = mutableIntStateOf(0)
         val touchNavigationActive = mutableStateOf(!requestInitialFocus)
         val axisNavigation = MenuAxisNavigationState()
@@ -103,10 +115,12 @@ object CustomFrameRatesDialog {
             setContent {
                 CustomFrameRatesDialogContent(
                     frameRates = frameRates,
+                    customFrameRates = customFrameRates,
                     initialSelected = initialSelected,
                     controllerFocusRequest = controllerFocusRequest.intValue,
                     onTouchNavigation = { touchNavigationActive.value = true },
                     onChanged = { current = it },
+                    onCustomChanged = { currentCustom = it },
                     onCancel = { dialog.cancel() },
                     onConfirm = {
                         confirmedByUser = true
@@ -170,7 +184,11 @@ object CustomFrameRatesDialog {
                 activeCustomDialogController = null
             }
             // 取消、返回或宿主销毁导致的 dismiss 都不保存
-            if (confirmedByUser) onCommit(current)
+            if (confirmedByUser) {
+                // 先持久化自定义列表，onCommit 才能按最终候选列表判断是否全选
+                onCommitCustom(currentCustom)
+                onCommit(current)
+            }
             onClosed()
         }
         dialog.show()
@@ -187,14 +205,57 @@ object CustomFrameRatesDialog {
 @Composable
 private fun CustomFrameRatesDialogContent(
     frameRates: List<String>,
+    customFrameRates: List<String>,
     initialSelected: Set<String>,
     controllerFocusRequest: Int,
     onTouchNavigation: () -> Unit,
     onChanged: (Set<String>) -> Unit,
+    onCustomChanged: (List<String>) -> Unit,
     onCancel: () -> Unit,
     onConfirm: () -> Unit
 ) {
     var selected by remember { mutableStateOf(initialSelected) }
+    var customRates by remember { mutableStateOf(customFrameRates) }
+    var fpsText by remember { mutableStateOf("") }
+    var inputErrorRes by remember { mutableStateOf<Int?>(null) }
+    val allFrameRates = remember(frameRates, customRates) {
+        (frameRates + customRates)
+            .mapNotNull { it.toIntOrNull()?.takeIf { fps -> fps > 0 }?.toString() }
+            .distinct()
+            .sortedBy { it.toInt() }
+    }
+    val customSet = customRates.toSet()
+
+    fun submitCustomFrameRate() {
+        val value = fpsText.trim().toIntOrNull()
+        val error = when {
+            value == null -> R.string.custom_frame_rate_error_invalid
+            value !in 1..1000 -> R.string.custom_frame_rate_error_range
+            value.toString() in allFrameRates -> R.string.custom_frame_rate_error_duplicate
+            else -> null
+        }
+        inputErrorRes = error
+        if (error != null || value == null) return
+        val fps = value.toString()
+        val nextCustom = (customRates + fps).distinct().sortedBy { it.toInt() }
+        val nextSelected = selected + fps
+        customRates = nextCustom
+        selected = nextSelected
+        fpsText = ""
+        onCustomChanged(nextCustom)
+        onChanged(nextSelected)
+    }
+
+    fun deleteCustomFrameRate(fps: String) {
+        val nextCustom = customRates - fps
+        val nextSelected = selected - fps
+        customRates = nextCustom
+        selected = nextSelected
+        inputErrorRes = null
+        onCustomChanged(nextCustom)
+        onChanged(nextSelected)
+    }
+
     var handledControllerFocusRequest by remember { mutableIntStateOf(0) }
     val firstRowFocus = remember { FocusRequester() }
     var firstRowPlaced by remember { mutableStateOf(false) }
@@ -269,23 +330,109 @@ private fun CustomFrameRatesDialogContent(
                 fontSize = 12.sp,
                 lineHeight = 17.sp
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                BasicTextField(
+                    value = fpsText,
+                    onValueChange = {
+                        fpsText = it.filter(Char::isDigit).take(4)
+                        inputErrorRes = null
+                    },
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        color = colorResource(R.color.app_dialog_text_primary),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    cursorBrush = SolidColor(appAccentColor()),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { submitCustomFrameRate() }),
+                    modifier = Modifier.weight(1f),
+                    decorationBox = { innerTextField ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 38.dp)
+                                .clip(AppShapes.medium)
+                                .background(colorResource(R.color.app_dialog_surface))
+                                .border(
+                                    1.dp,
+                                    if (inputErrorRes != null) {
+                                        colorResource(R.color.app_action_sheet_danger)
+                                    } else {
+                                        colorResource(R.color.app_dialog_outline)
+                                    },
+                                    AppShapes.medium
+                                )
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (fpsText.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.custom_frame_rate_input_hint),
+                                    color = colorResource(R.color.app_dialog_text_disabled),
+                                    fontSize = 13.5.sp
+                                )
+                            }
+                            innerTextField()
+                        }
+                    }
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(AppShapes.medium)
+                        .background(appAccentSoftColor())
+                        .handleGamepadConfirm(::submitCustomFrameRate)
+                        .clickable(onClick = ::submitCustomFrameRate)
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = stringResource(R.string.custom_frame_rate_add),
+                        color = appAccentColor(),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            inputErrorRes?.let { errorRes ->
+                Text(
+                    text = stringResource(errorRes),
+                    color = colorResource(R.color.app_action_sheet_danger),
+                    fontSize = 12.sp
+                )
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
                 verticalArrangement = Arrangement.spacedBy(7.dp)
             ) {
-                items(frameRates, key = { it }) { fps ->
-                    val isFirst = fps == frameRates.first()
+                items(allFrameRates, key = { it }) { fps ->
+                    val isFirst = fps == allFrameRates.first()
                     FrameRateRow(
                         fps = fps,
                         checked = fps in selected,
+                        isCustom = fps in customSet,
                         modifier = if (isFirst) {
                             Modifier
                                 .focusRequester(firstRowFocus)
                                 .onGloballyPositioned { firstRowPlaced = true }
                         } else Modifier,
                         onToggle = {
-                            selected = if (fps in selected) selected - fps else selected + fps
-                            onChanged(selected)
+                            val nextSelected =
+                                if (fps in selected) selected - fps else selected + fps
+                            selected = nextSelected
+                            onChanged(nextSelected)
+                        },
+                        onDelete = if (fps in customSet) {
+                            { deleteCustomFrameRate(fps) }
+                        } else {
+                            null
                         }
                     )
                 }
@@ -299,8 +446,10 @@ private fun CustomFrameRatesDialogContent(
 private fun FrameRateRow(
     fps: String,
     checked: Boolean,
+    isCustom: Boolean,
     modifier: Modifier,
-    onToggle: () -> Unit
+    onToggle: () -> Unit,
+    onDelete: (() -> Unit)? = null
 ) {
     val rowShape = AppShapes.medium
     val accent = appAccentColor()
@@ -315,36 +464,72 @@ private fun FrameRateRow(
         targetValue = if (showFocus) accent else colorResource(R.color.app_dialog_outline),
         label = "fpsRowBorder"
     )
+    val deleteAction = onDelete
     Row(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxWidth()
             .clip(rowShape)
             .background(bg)
             .border(if (showFocus) 1.5.dp else 1.dp, borderColor, rowShape)
-            .handleGamepadConfirm(onToggle)
-            .clickable(interactionSource = interaction, indication = LocalIndication.current, onClick = onToggle)
             .padding(start = 11.dp, end = 9.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = fps,
-                color = colorResource(R.color.app_dialog_text_primary),
-                fontSize = 15.5.sp,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = stringResource(R.string.custom_frame_rate_add_favorite),
-                color = colorResource(R.color.app_dialog_text_secondary),
-                fontSize = 11.sp
+        Row(
+            modifier = modifier
+                .weight(1f)
+                .handleGamepadConfirm(onToggle)
+                .clickable(
+                    interactionSource = interaction,
+                    indication = LocalIndication.current,
+                    onClick = onToggle
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = fps,
+                    color = colorResource(R.color.app_dialog_text_primary),
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = stringResource(
+                        if (isCustom) {
+                            R.string.custom_frame_rate_custom_label
+                        } else {
+                            R.string.custom_frame_rate_add_favorite
+                        }
+                    ),
+                    color = colorResource(R.color.app_dialog_text_secondary),
+                    fontSize = 11.sp
+                )
+            }
+            // 点击由整行处理,开关本身只显示状态
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                colors = SwitchDefaults.colors(checkedTrackColor = accent)
             )
         }
-        // 点击由整行处理,开关本身只显示状态
-        Switch(
-            checked = checked,
-            onCheckedChange = null,
-            colors = SwitchDefaults.colors(checkedTrackColor = accent)
-        )
+        if (deleteAction != null) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(AppShapes.medium)
+                    .background(colorResource(R.color.app_dialog_surface))
+                    .handleGamepadConfirm(deleteAction)
+                    .clickable(onClick = deleteAction),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_delete),
+                    contentDescription = stringResource(R.string.custom_frame_rate_delete_contentdesc, fps),
+                    tint = colorResource(R.color.app_action_sheet_danger),
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+        }
     }
 }

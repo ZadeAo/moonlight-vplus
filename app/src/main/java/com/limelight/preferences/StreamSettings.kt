@@ -1449,7 +1449,8 @@ class StreamSettings : ThemedAppCompatActivity() {
             val choiceValues = DisplayChoiceLists.frameRateValues(
                 resources.getStringArray(R.array.fps_values).toList(),
                 limits.maxRefreshRate,
-                listOf(saved)
+                listOf(saved),
+                CustomFrameRatesStore.loadCustom(requireContext())
             )
             pref.replaceChoices(
                 choiceValues.map { value ->
@@ -1468,19 +1469,39 @@ class StreamSettings : ThemedAppCompatActivity() {
             val context = requireContext()
             val saved = savedSelection(pref, PreferenceConfiguration.DEFAULT_FPS)
             val favorites = CustomFrameRatesStore.loadFavorites(context)
-            val allFrameRates = DisplayChoiceLists.frameRateValues(
-                resources.getStringArray(R.array.fps_values).toList(),
-                displayLimits().maxRefreshRate,
+            val customFrameRates = CustomFrameRatesStore.loadCustom(context)
+            val fpsValues = resources.getStringArray(R.array.fps_values).toList()
+            val maxRefreshRate = displayLimits().maxRefreshRate
+            val baseFrameRates = DisplayChoiceLists.frameRateValues(
+                fpsValues,
+                maxRefreshRate,
                 listOf(saved)
+            )
+            val allFrameRates = DisplayChoiceLists.frameRateValues(
+                fpsValues,
+                maxRefreshRate,
+                listOf(saved),
+                customFrameRates
             )
             customFrameRatesDialog = CustomFrameRatesDialog.show(
                 context,
-                frameRates = allFrameRates,
+                frameRates = baseFrameRates,
+                customFrameRates = customFrameRates,
                 initialSelected = favorites?.takeIf { it.isNotEmpty() } ?: allFrameRates.toSet(),
                 onCommit = { selected ->
-                    // 全选或全不选都等同于未配置(清除),游戏菜单展示全部
-                    val toSave = if (selected.isEmpty() || allFrameRates.all { it in selected }) null else selected
+                    // 全选或全不选都等同于未配置(清除),游戏菜单展示全部；按最终自定义列表判断
+                    val finalFrameRates = DisplayChoiceLists.frameRateValues(
+                        fpsValues,
+                        maxRefreshRate,
+                        listOf(saved),
+                        CustomFrameRatesStore.loadCustom(context)
+                    )
+                    val toSave =
+                        if (selected.isEmpty() || finalFrameRates.all { it in selected }) null else selected
                     CustomFrameRatesStore.saveFavorites(context, toSave)
+                },
+                onCommitCustom = { custom ->
+                    CustomFrameRatesStore.saveCustom(context, custom)
                 },
                 requestInitialFocus = restoreHardwareFocus,
                 onClosed = {

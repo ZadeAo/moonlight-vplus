@@ -722,7 +722,8 @@ internal class BitrateCardController(
         val frameRates = DisplayChoiceLists.frameRateValues(
             game.resources.getStringArray(R.array.fps_values).toList(),
             limits.maxRefreshRate,
-            listOf(game.prefConfig.fps.toString(), selected)
+            listOf(game.prefConfig.fps.toString(), selected),
+            com.limelight.preferences.CustomFrameRatesStore.loadCustom(game)
         )
         return frameRates.map { value ->
             val emphasized = limits.exceedsRefreshRate(value)

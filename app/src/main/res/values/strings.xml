@@ -2577,8 +2577,15 @@ Tap again to replace it.</string>
     <string name="display_custom_resolution_action">Manage resolutions…</string>
     <string name="display_custom_frame_rate_action">Edit favorite frame rates…</string>
     <string name="title_custom_frame_rates">Favorite frame rates</string>
-    <string name="custom_frame_rate_hint">Favorites only change what the in-game menu shows. They never change the current stream frame rate, and Settings always keeps the full list.</string>
+    <string name="custom_frame_rate_hint">Favorites only change what the in-game menu shows. They never change the current stream frame rate, and Settings always keeps the full list. You can also add custom frame rates below.</string>
     <string name="custom_frame_rate_add_favorite">Add to favorites</string>
+    <string name="custom_frame_rate_custom_label">Custom frame rate</string>
+    <string name="custom_frame_rate_input_hint">Custom FPS (1–1000)</string>
+    <string name="custom_frame_rate_add">Add</string>
+    <string name="custom_frame_rate_error_invalid">Enter a frame rate</string>
+    <string name="custom_frame_rate_error_range">Frame rate must be between 1 and 1000</string>
+    <string name="custom_frame_rate_error_duplicate">This frame rate already exists</string>
+    <string name="custom_frame_rate_delete_contentdesc">Delete %1$s FPS</string>
     <string name="frame_rate_show_all">All frame rates…</string>
     <string name="title_float_ball_settings">Floating ball</string>
     <string name="float_ball_appearance">Display</string>

@@ -11,6 +11,25 @@ import android.content.Context
 object CustomFrameRatesStore {
     private const val PREFS_FILE = "custom_frame_rates"
     private const val PREFS_KEY = "favorite_frame_rates"
+    private const val CUSTOM_KEY = "custom_frame_rates"
+
+    /** 用户自行添加的帧率，按数值升序；只保留 1..1000 的整数。 */
+    @Synchronized
+    fun loadCustom(context: Context): List<String> =
+        prefs(context).getStringSet(CUSTOM_KEY, null)
+            ?.mapNotNull { it.toIntOrNull()?.takeIf { fps -> fps in 1..1000 }?.toString() }
+            ?.distinct()
+            ?.sortedBy { it.toInt() }
+            .orEmpty()
+
+    @Synchronized
+    fun saveCustom(context: Context, custom: List<String>) {
+        val values = custom
+            .mapNotNull { it.toIntOrNull()?.takeIf { fps -> fps in 1..1000 }?.toString() }
+            .distinct()
+            .toSet()
+        prefs(context).edit().putStringSet(CUSTOM_KEY, HashSet(values)).apply()
+    }
 
     @Synchronized
     fun loadFavorites(context: Context): Set<String>? =
