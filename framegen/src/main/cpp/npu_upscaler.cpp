@@ -6,14 +6,18 @@
 #include "fsr4_npu_input.comp.spv.h"
 #include "fsr4_npu_output.comp.spv.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <sched.h>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 #define LOG_TAG "FramegenNpu"
 #define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__))
@@ -769,7 +773,65 @@ void pushSlotReady(int slot) {
     g.htpCv.notify_one();
 }
 
+void pinHtpWorkerToNonPrime() {
+    const long ncpusValue = sysconf(_SC_NPROCESSORS_CONF);
+    const int cpuCount =
+        (ncpusValue > 0 && ncpusValue <= 32) ? static_cast<int>(ncpusValue) : 8;
+    if (cpuCount < 4) {
+        return;
+    }
+    long freqs[32]{};
+    long maxFreq = 0;
+    int freqCount = 0;
+    for (int i = 0; i < cpuCount; ++i) {
+        char path[96]{};
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE* file = std::fopen(path, "r");
+        if (file == nullptr) {
+            continue;
+        }
+        long khz = 0;
+        if (std::fscanf(file, "%ld", &khz) == 1 && khz > 0) {
+            freqs[i] = khz;
+            maxFreq = std::max(maxFreq, khz);
+            ++freqCount;
+        }
+        std::fclose(file);
+    }
+
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    int pinned = 0;
+    uint32_t mask = 0;
+    if (freqCount >= 4 && maxFreq > 0) {
+        for (int i = 0; i < cpuCount; ++i) {
+            if (freqs[i] > 0 && freqs[i] < maxFreq) {
+                CPU_SET(i, &cpuset);
+                mask |= (1U << i);
+                ++pinned;
+            }
+        }
+    }
+    if (pinned < 2 && cpuCount >= 8) {
+        CPU_ZERO(&cpuset);
+        pinned = 0;
+        mask = 0;
+        const int limit = std::min(cpuCount - 2, 6);
+        for (int i = 0; i < limit; ++i) {
+            CPU_SET(i, &cpuset);
+            mask |= (1U << i);
+            ++pinned;
+        }
+    }
+    if (pinned >= 2 && sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+        LOGI("Pinned NPU HTP worker thread to %d non-Prime CPUs (mask=0x%x, max_prime=%ldkHz)",
+             pinned, mask, maxFreq);
+    }
+}
+
 void htpWorkerLoop() {
+    pinHtpWorkerToNonPrime();
     State& g = state();
     for (;;) {
         int slot = -1;

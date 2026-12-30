@@ -32,7 +32,10 @@ extern "C" int frayxel_vk_host_bind(VkDevice dev, VkInstance instance,
 #include <cstdlib>
 #include <deque>
 #include <dlfcn.h>
+#include <cstdio>
 #include <cstring>
+#include <sched.h>
+#include <unistd.h>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -1319,6 +1322,11 @@ void copyPixelsToWindowBuffer(const uint8_t* src,
 
     if (srcW == dstW && srcH == dstH) {
         const size_t copyRowBytes = static_cast<size_t>(dstW) * pixelBytes;
+        if (srcRowBytes == copyRowBytes && dstRowBytes == copyRowBytes) {
+            // 源/目标行宽一致且无 padding 时合并成一次连续拷贝，减少 1080 次 memcpy 调用。
+            std::memcpy(dstBase, src, copyRowBytes * static_cast<size_t>(dstH));
+            return;
+        }
         const uint8_t* srcRow = src;
         uint8_t* dstRow = dstBase;
         for (int32_t y = 0; y < dstH; ++y) {
@@ -1486,7 +1494,66 @@ void presentFrameToWindow(PresentFrame frame,
     }
 }
 
+void pinCurrentThreadToNonPrime(const char* workerName) {
+    const long ncpusValue = sysconf(_SC_NPROCESSORS_CONF);
+    const int cpuCount =
+        (ncpusValue > 0 && ncpusValue <= 32) ? static_cast<int>(ncpusValue) : 8;
+    if (cpuCount < 4) {
+        return;
+    }
+    long freqs[32]{};
+    long maxFreq = 0;
+    int freqCount = 0;
+    for (int i = 0; i < cpuCount; ++i) {
+        char path[96]{};
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE* file = std::fopen(path, "r");
+        if (file == nullptr) {
+            continue;
+        }
+        long khz = 0;
+        if (std::fscanf(file, "%ld", &khz) == 1 && khz > 0) {
+            freqs[i] = khz;
+            maxFreq = std::max(maxFreq, khz);
+            ++freqCount;
+        }
+        std::fclose(file);
+    }
+
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    int pinned = 0;
+    uint32_t mask = 0;
+    if (freqCount >= 4 && maxFreq > 0) {
+        for (int i = 0; i < cpuCount; ++i) {
+            if (freqs[i] > 0 && freqs[i] < maxFreq) {
+                CPU_SET(i, &cpuset);
+                mask |= (1U << i);
+                ++pinned;
+            }
+        }
+    }
+    // 与 NPU worker 相同的回退：8 核 SoC 上排除最高的 2 个 Prime CPU。
+    if (pinned < 2 && cpuCount >= 8) {
+        CPU_ZERO(&cpuset);
+        pinned = 0;
+        mask = 0;
+        const int limit = std::min(cpuCount - 2, 6);
+        for (int i = 0; i < limit; ++i) {
+            CPU_SET(i, &cpuset);
+            mask |= (1U << i);
+            ++pinned;
+        }
+    }
+    if (pinned >= 2 && sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+        LOGI("Pinned %s thread to %d non-Prime CPUs (mask=0x%x, max_prime=%ldkHz)",
+             workerName != nullptr ? workerName : "worker", pinned, mask, maxFreq);
+    }
+}
+
 void presenterLoop(uint64_t epoch) {
+    pinCurrentThreadToNonPrime("presenter");
     const auto isCurrentEpoch = [epoch]() {
         return g_presenterEpoch.load(std::memory_order_acquire) == epoch;
     };
