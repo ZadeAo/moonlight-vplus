@@ -1,7 +1,9 @@
 #include "framegen_pipeline.hpp"
 
 #include <android/data_space.h>
+#include <android/looper.h>
 #include <android/log.h>
+#include <android/surface_control.h>
 #include <volk.h>
 #include <vulkan/vulkan_core.h>
 
@@ -78,6 +80,9 @@ struct FrayxelAsyncJob {
     uint32_t validMask{0};
     uint32_t multiplier{2};
     uint64_t sourceFrame{0};
+    // 当前解码帧时间戳与和上一帧的间隔（CLOCK_MONOTONIC ns，0 表示未知）。
+    int64_t frameTimestampNs{0};
+    int64_t frameIntervalNs{0};
     bool staged{false};
     bool submittedOk{false};
     bool bypassFramegen{false};
@@ -91,6 +96,8 @@ struct FrayxelPresentJob {
     uint32_t validMask{0};
     uint32_t multiplier{2};
     uint64_t sourceFrame{0};
+    int64_t frameTimestampNs{0};
+    int64_t frameIntervalNs{0};
     bool bypassFramegen{false};
     bool realReady{true};
     bool logThisFrame{false};
@@ -951,6 +958,8 @@ uint32_t acquireInterpOutputBuffer(ContextResources& ctx) {
     }
 }
 
+struct SurfaceControlHolder;
+
 struct PresentFrame {
     ANativeWindow* window{nullptr};
     std::vector<uint8_t> rgba;
@@ -967,7 +976,175 @@ struct PresentFrame {
     std::string tag;
     // 相位时钟给出的展示目标时间；为空时沿用按输出帧率均匀节拍的旧逻辑。
     std::chrono::steady_clock::time_point dueAt{};
+    // 该输出帧对应的内容时间戳（解码帧时间戳线性插值得到，CLOCK_MONOTONIC ns）。
+    int64_t contentTimestampNs{0};
+    // ASurfaceControl 直通路径：目标 vsync 边界时间（CLOCK_MONOTONIC ns）与窗口控制句柄。
+    int64_t desiredPresentNs{0};
+    int32_t dataspace{static_cast<int32_t>(ADATASPACE_SRGB)};
+    std::shared_ptr<SurfaceControlHolder> surfaceControl;
 };
+
+// Presenter 节拍诊断窗口：对比实际 post 间隔与内容时间戳间隔，验证渲染是否均匀。
+struct PresentPacingStats {
+    int64_t lastPostNs{0};
+    int64_t lastContentNs{0};
+    uint64_t postSamples{0};
+    int64_t postSumNs{0};
+    int64_t postMinNs{0};
+    int64_t postMaxNs{0};
+    uint64_t contentSamples{0};
+    int64_t contentSumNs{0};
+    int64_t contentMinNs{0};
+    int64_t contentMaxNs{0};
+    uint64_t lateSamples{0};
+    int64_t lateMaxNs{0};
+
+    void resetWindow() {
+        postSamples = 0;
+        postSumNs = 0;
+        postMinNs = 0;
+        postMaxNs = 0;
+        contentSamples = 0;
+        contentSumNs = 0;
+        contentMinNs = 0;
+        contentMaxNs = 0;
+        lateSamples = 0;
+        lateMaxNs = 0;
+    }
+};
+
+// ASurfaceControl 直通输出：直接提交现成 AHB 并设置 desiredPresentTime，由 SurfaceFlinger
+// 按真实 vsync 网格上屏，不再走 ANativeWindow_lock CPU 拷贝，也不再在等待期间持有 AHB 租约。
+extern std::atomic<int64_t> g_vsyncLastNs;
+extern std::atomic<int64_t> g_vsyncPeriodNs;
+
+struct SurfaceControlApi {
+    using CreateFromWindowFn = decltype(&ASurfaceControl_createFromWindow);
+    using ReleaseFn = decltype(&ASurfaceControl_release);
+    using TxCreateFn = decltype(&ASurfaceTransaction_create);
+    using TxDeleteFn = decltype(&ASurfaceTransaction_delete);
+    using TxApplyFn = decltype(&ASurfaceTransaction_apply);
+    using TxSetBufferFn = decltype(&ASurfaceTransaction_setBuffer);
+    using TxSetDesiredPresentTimeFn = decltype(&ASurfaceTransaction_setDesiredPresentTime);
+    using TxSetBufferDataSpaceFn = decltype(&ASurfaceTransaction_setBufferDataSpace);
+    using TxSetGeometryFn = decltype(&ASurfaceTransaction_setGeometry);
+    using TxSetVisibilityFn = decltype(&ASurfaceTransaction_setVisibility);
+    using TxSetOnCompleteFn = decltype(&ASurfaceTransaction_setOnComplete);
+    using TxGetLatchTimeFn = decltype(&ASurfaceTransactionStats_getLatchTime);
+
+    CreateFromWindowFn createFromWindow{nullptr};
+    ReleaseFn release{nullptr};
+    TxCreateFn txCreate{nullptr};
+    TxDeleteFn txDelete{nullptr};
+    TxApplyFn txApply{nullptr};
+    TxSetBufferFn setBuffer{nullptr};
+    TxSetDesiredPresentTimeFn setDesiredPresentTime{nullptr};
+    TxSetBufferDataSpaceFn setBufferDataSpace{nullptr};
+    TxSetGeometryFn setGeometry{nullptr};
+    TxSetVisibilityFn setVisibility{nullptr};
+    TxSetOnCompleteFn setOnComplete{nullptr};
+    TxGetLatchTimeFn getLatchTime{nullptr};
+    bool loaded{false};
+    bool ready{false};
+};
+
+SurfaceControlApi g_surfaceControlApi;
+
+bool ensureSurfaceControlApiLoaded() {
+    if (g_surfaceControlApi.loaded) {
+        return g_surfaceControlApi.ready;
+    }
+    g_surfaceControlApi.loaded = true;
+    void* lib = dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL);
+    auto resolve = [lib](const char* name) -> void* {
+        void* sym = dlsym(RTLD_DEFAULT, name);
+        if (sym == nullptr && lib != nullptr) {
+            sym = dlsym(lib, name);
+        }
+        return sym;
+    };
+    auto& api = g_surfaceControlApi;
+    api.createFromWindow = reinterpret_cast<SurfaceControlApi::CreateFromWindowFn>(
+        resolve("ASurfaceControl_createFromWindow"));
+    api.release = reinterpret_cast<SurfaceControlApi::ReleaseFn>(
+        resolve("ASurfaceControl_release"));
+    api.txCreate = reinterpret_cast<SurfaceControlApi::TxCreateFn>(
+        resolve("ASurfaceTransaction_create"));
+    api.txDelete = reinterpret_cast<SurfaceControlApi::TxDeleteFn>(
+        resolve("ASurfaceTransaction_delete"));
+    api.txApply = reinterpret_cast<SurfaceControlApi::TxApplyFn>(
+        resolve("ASurfaceTransaction_apply"));
+    api.setBuffer = reinterpret_cast<SurfaceControlApi::TxSetBufferFn>(
+        resolve("ASurfaceTransaction_setBuffer"));
+    api.setDesiredPresentTime =
+        reinterpret_cast<SurfaceControlApi::TxSetDesiredPresentTimeFn>(
+            resolve("ASurfaceTransaction_setDesiredPresentTime"));
+    api.setBufferDataSpace =
+        reinterpret_cast<SurfaceControlApi::TxSetBufferDataSpaceFn>(
+            resolve("ASurfaceTransaction_setBufferDataSpace"));
+    api.setGeometry = reinterpret_cast<SurfaceControlApi::TxSetGeometryFn>(
+        resolve("ASurfaceTransaction_setGeometry"));
+    api.setVisibility = reinterpret_cast<SurfaceControlApi::TxSetVisibilityFn>(
+        resolve("ASurfaceTransaction_setVisibility"));
+    api.setOnComplete = reinterpret_cast<SurfaceControlApi::TxSetOnCompleteFn>(
+        resolve("ASurfaceTransaction_setOnComplete"));
+    api.getLatchTime = reinterpret_cast<SurfaceControlApi::TxGetLatchTimeFn>(
+        resolve("ASurfaceTransactionStats_getLatchTime"));
+    api.ready = api.createFromWindow != nullptr && api.release != nullptr &&
+                api.txCreate != nullptr && api.txDelete != nullptr &&
+                api.txApply != nullptr && api.setBuffer != nullptr &&
+                api.setDesiredPresentTime != nullptr &&
+                api.setBufferDataSpace != nullptr && api.setGeometry != nullptr &&
+                api.setVisibility != nullptr && api.setOnComplete != nullptr;
+    if (!api.ready) {
+        LOGW("stage3.3c: ASurfaceControl API unavailable; fallback ANativeWindow copy");
+    }
+    return api.ready;
+}
+
+struct SurfaceControlHolder {
+    ASurfaceControl* control{nullptr};
+    ~SurfaceControlHolder() {
+        if (control != nullptr && g_surfaceControlApi.release != nullptr) {
+            g_surfaceControlApi.release(control);
+        }
+    }
+};
+
+std::shared_ptr<SurfaceControlHolder> g_surfaceControlHolder;
+std::atomic<bool> g_surfaceControlDirectEnabled{false};
+
+struct SurfacePendingFrame {
+    PresentFrame frame;
+    uint64_t epoch{0};
+    int64_t desiredPresentNs{0};
+};
+
+std::mutex g_surfacePendingMutex;
+std::unordered_map<uint64_t, SurfacePendingFrame> g_surfacePendingFrames;
+uint64_t g_surfacePendingSeq{0};
+
+std::mutex g_surfacePacingMutex;
+PresentPacingStats g_surfaceLatchPacing;
+uint64_t g_surfaceLatchFrames{0};
+
+// 与 peanuts vka_present.c 一致：desiredPresentTime 传目标 vsync 前半个刷新周期，
+// 确保 SurfaceFlinger 选中的是目标那一次刷新而不是下一次。
+int64_t surfacePresentDesiredTxNs(int64_t desiredPresentNs) {
+    const int64_t period = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    if (period >= 3'000'000LL && period <= 25'000'000LL) {
+        return desiredPresentNs - period / 2;
+    }
+    return desiredPresentNs;
+}
+
+int64_t surfaceControlApplyLeadNs() {
+    const int64_t period = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    if (period >= 3'000'000LL && period <= 25'000'000LL) {
+        return period;
+    }
+    return 4'000'000LL;
+}
 
 struct LastPresentedFrame {
     ANativeWindow* window{nullptr};
@@ -1080,6 +1257,207 @@ std::chrono::nanoseconds presenterIntervalForTarget(int32_t targetFps) {
 
 bool isUnsetTimePoint(std::chrono::steady_clock::time_point value) {
     return value.time_since_epoch().count() == 0;
+}
+
+// 真实 vsync 网格：通过 NDK AChoreographer 回调拿到 CLOCK_MONOTONIC 域的 vsync 时间，
+// 参考 peanuts-native 的 RefreshMeter/vkgrid：用去极值均值估计真实刷新周期，再用
+// 稳定的网格锚点过滤个别抖动/离格时间戳，对外只发布对齐后的网格边界。
+std::atomic<int64_t> g_vsyncLastNs{0};
+std::atomic<int64_t> g_vsyncPeriodNs{0};
+std::atomic<uint64_t> g_vsyncSamples{0};
+std::atomic<bool> g_vsyncMonitorStarted{false};
+using VsPost64Fn = void (*)(void*, void (*)(int64_t, void*), void*);
+using VsPost32Fn = void (*)(void*, void (*)(long, void*), void*);
+void* g_vsyncChoreographer = nullptr;
+VsPost64Fn g_vsyncPost64 = nullptr;
+VsPost32Fn g_vsyncPost32 = nullptr;
+
+constexpr int kVsyncGapWindow = 32;
+int64_t g_vsyncRawLastNs = 0;
+int64_t g_vsyncRawGaps[kVsyncGapWindow]{};
+uint32_t g_vsyncRawGapCount = 0;
+uint32_t g_vsyncRawGapNext = 0;
+int64_t g_vsyncGridAnchorNs = 0;
+int64_t g_vsyncGridPeriodNs = 0;
+int64_t g_vsyncGridLastNs = 0;
+uint32_t g_vsyncOffGridCount = 0;
+
+void scheduleNextVsyncCallback();
+
+int64_t estimateVsyncPeriodNs() {
+    if (g_vsyncRawGapCount < 8u) {
+        return 0;
+    }
+    int64_t sorted[kVsyncGapWindow]{};
+    std::copy(g_vsyncRawGaps, g_vsyncRawGaps + g_vsyncRawGapCount, sorted);
+    std::sort(sorted, sorted + g_vsyncRawGapCount);
+    // 去掉两端各 1/8 的异常值（回调偶发抖动会制造短间隔/长间隔），对中间取均值。
+    const uint32_t trim = g_vsyncRawGapCount / 8u;
+    int64_t sum = 0;
+    uint32_t n = 0;
+    for (uint32_t i = trim; i + trim < g_vsyncRawGapCount; ++i) {
+        sum += sorted[i];
+        ++n;
+    }
+    return n > 0 ? sum / static_cast<int64_t>(n) : 0;
+}
+
+void recordVsyncTimestamp(int64_t frameTimeNs) {
+    if (frameTimeNs > 0) {
+        if (g_vsyncRawLastNs > 0 && frameTimeNs > g_vsyncRawLastNs) {
+            const int64_t delta = frameTimeNs - g_vsyncRawLastNs;
+            if (delta >= 3'000'000LL && delta <= 25'000'000LL) {
+                g_vsyncRawGaps[g_vsyncRawGapNext] = delta;
+                g_vsyncRawGapNext = (g_vsyncRawGapNext + 1u) % kVsyncGapWindow;
+                if (g_vsyncRawGapCount < static_cast<uint32_t>(kVsyncGapWindow)) {
+                    ++g_vsyncRawGapCount;
+                }
+            }
+        }
+        g_vsyncRawLastNs = frameTimeNs;
+
+        int64_t period = estimateVsyncPeriodNs();
+        if (period < 3'000'000LL || period > 25'000'000LL) {
+            period = 0;
+        }
+        if (period > 0) {
+            // 刷新模式变化超过 1% 时重建网格锚点；小抖动不重锚，避免网格相位来回跳。
+            if (g_vsyncGridPeriodNs == 0 ||
+                std::llabs(period - g_vsyncGridPeriodNs) * 100 > g_vsyncGridPeriodNs) {
+                g_vsyncGridPeriodNs = period;
+                g_vsyncGridAnchorNs = frameTimeNs;
+                g_vsyncGridLastNs = frameTimeNs;
+                g_vsyncOffGridCount = 0;
+                g_vsyncPeriodNs.store(period, std::memory_order_release);
+                g_vsyncLastNs.store(frameTimeNs, std::memory_order_release);
+                static int64_t s_lastLogPeriod = 0;
+                if (s_lastLogPeriod == 0 ||
+                    std::llabs(period - s_lastLogPeriod) > 20'000LL) {
+                    s_lastLogPeriod = period;
+                    LOGI("stage3.3c: vsync grid period=%lldns (%.3f Hz)",
+                         static_cast<long long>(period),
+                         1e9 / static_cast<double>(period));
+                }
+            } else if (g_vsyncGridAnchorNs > 0) {
+                const int64_t rel = frameTimeNs - g_vsyncGridAnchorNs;
+                const int64_t k = rel >= 0
+                    ? (rel + g_vsyncGridPeriodNs / 2) / g_vsyncGridPeriodNs
+                    : -((-rel + g_vsyncGridPeriodNs / 2) / g_vsyncGridPeriodNs);
+                const int64_t aligned =
+                    g_vsyncGridAnchorNs + k * g_vsyncGridPeriodNs;
+                if (std::llabs(frameTimeNs - aligned) <= g_vsyncGridPeriodNs / 4) {
+                    g_vsyncOffGridCount = 0;
+                    if (aligned > g_vsyncGridLastNs) {
+                        g_vsyncGridLastNs = aligned;
+                    }
+                    g_vsyncLastNs.store(g_vsyncGridLastNs, std::memory_order_release);
+                } else if (++g_vsyncOffGridCount >= 8u) {
+                    // 连续离格：视为网格/刷新模式变化，重新锚定（类似 peanuts vkpanel_sample）。
+                    g_vsyncGridAnchorNs = frameTimeNs;
+                    g_vsyncGridLastNs = frameTimeNs;
+                    g_vsyncOffGridCount = 0;
+                    g_vsyncLastNs.store(frameTimeNs, std::memory_order_release);
+                }
+            }
+        }
+        g_vsyncSamples.fetch_add(1, std::memory_order_relaxed);
+    }
+    scheduleNextVsyncCallback();
+}
+
+void onVsyncCallback64(int64_t frameTimeNs, void*) {
+    recordVsyncTimestamp(frameTimeNs);
+}
+
+void onVsyncCallback32(long frameTimeNs, void*) {
+    recordVsyncTimestamp(static_cast<int64_t>(frameTimeNs));
+}
+
+void scheduleNextVsyncCallback() {
+    if (g_vsyncChoreographer == nullptr) {
+        return;
+    }
+    if (g_vsyncPost64 != nullptr) {
+        g_vsyncPost64(g_vsyncChoreographer, onVsyncCallback64, nullptr);
+    } else if (g_vsyncPost32 != nullptr) {
+        g_vsyncPost32(g_vsyncChoreographer, onVsyncCallback32, nullptr);
+    }
+}
+
+void vsyncMonitorThreadMain() {
+    ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    if (looper == nullptr) {
+        LOGW("stage3.3c: vsync monitor ALooper_prepare failed");
+        return;
+    }
+    void* libAndroid = dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL);
+    auto resolve = [libAndroid](const char* name) -> void* {
+        void* sym = dlsym(RTLD_DEFAULT, name);
+        if (sym == nullptr && libAndroid != nullptr) {
+            sym = dlsym(libAndroid, name);
+        }
+        return sym;
+    };
+    using GetInstanceFn = void* (*)();
+    auto getInstance =
+        reinterpret_cast<GetInstanceFn>(resolve("AChoreographer_getInstance"));
+    g_vsyncPost64 = reinterpret_cast<VsPost64Fn>(
+        resolve("AChoreographer_postFrameCallback64"));
+    g_vsyncPost32 = reinterpret_cast<VsPost32Fn>(
+        resolve("AChoreographer_postFrameCallback"));
+    if (getInstance == nullptr ||
+        (g_vsyncPost64 == nullptr && g_vsyncPost32 == nullptr)) {
+        LOGW("stage3.3c: vsync monitor unavailable (AChoreographer symbols missing)");
+        return;
+    }
+    g_vsyncChoreographer = getInstance();
+    if (g_vsyncChoreographer == nullptr) {
+        LOGW("stage3.3c: vsync monitor AChoreographer_getInstance failed");
+        return;
+    }
+    scheduleNextVsyncCallback();
+    for (;;) {
+        int events = 0;
+        void* data = nullptr;
+        ALooper_pollOnce(-1, nullptr, &events, &data);
+    }
+}
+
+void ensureVsyncMonitorStarted() {
+    bool expected = false;
+    if (!g_vsyncMonitorStarted.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    std::thread(vsyncMonitorThreadMain).detach();
+}
+
+bool snapToVsyncBoundaryAtOrAfter(std::chrono::steady_clock::time_point earliest,
+                                  std::chrono::steady_clock::time_point& boundary) {
+    const int64_t last = g_vsyncLastNs.load(std::memory_order_acquire);
+    const int64_t period = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    if (last <= 0 || period < 3'000'000LL) {
+        return false;
+    }
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (nowNs - last > 200'000'000LL || last > nowNs + 50'000'000LL) {
+        return false;
+    }
+    const int64_t earliestNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        earliest.time_since_epoch()).count();
+    int64_t k = 1;
+    if (earliestNs > last) {
+        k = (earliestNs - last + period - 1) / period;
+        if (k < 1) {
+            k = 1;
+        }
+    }
+    const int64_t vsyncNs = last + k * period;
+    boundary = std::chrono::steady_clock::time_point(
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::nanoseconds(vsyncNs)));
+    return true;
 }
 
 void pacePresenterFrame(std::chrono::steady_clock::time_point& nextPresentAt,
@@ -1439,11 +1817,179 @@ bool copyAhbToWindowBuffer(const PresentFrame& frame, ANativeWindow_Buffer& dst)
     return true;
 }
 
+void onSurfaceTransactionComplete(void* context, ASurfaceTransactionStats* stats) {
+    const uint64_t seq =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(context));
+    SurfacePendingFrame entry;
+    {
+        std::lock_guard<std::mutex> lock(g_surfacePendingMutex);
+        auto it = g_surfacePendingFrames.find(seq);
+        if (it == g_surfacePendingFrames.end()) {
+            return;
+        }
+        entry = std::move(it->second);
+        g_surfacePendingFrames.erase(it);
+    }
+
+    int64_t latchNs = 0;
+    if (g_surfaceControlApi.getLatchTime != nullptr && stats != nullptr) {
+        latchNs = g_surfaceControlApi.getLatchTime(stats);
+    }
+    if (latchNs <= 0) {
+        latchNs = entry.desiredPresentNs;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_surfacePacingMutex);
+        ++g_surfaceLatchFrames;
+        PresentPacingStats& s = g_surfaceLatchPacing;
+        if (s.lastPostNs > 0 && latchNs > s.lastPostNs) {
+            const int64_t dt = latchNs - s.lastPostNs;
+            s.postSamples += 1;
+            s.postSumNs += dt;
+            if (s.postMinNs == 0 || dt < s.postMinNs) {
+                s.postMinNs = dt;
+            }
+            if (dt > s.postMaxNs) {
+                s.postMaxNs = dt;
+            }
+        }
+        s.lastPostNs = latchNs;
+        const int64_t contentTsNs = entry.frame.contentTimestampNs;
+        if (contentTsNs > 0) {
+            if (s.lastContentNs > 0 && contentTsNs > s.lastContentNs) {
+                const int64_t dt = contentTsNs - s.lastContentNs;
+                s.contentSamples += 1;
+                s.contentSumNs += dt;
+                if (s.contentMinNs == 0 || dt < s.contentMinNs) {
+                    s.contentMinNs = dt;
+                }
+                if (dt > s.contentMaxNs) {
+                    s.contentMaxNs = dt;
+                }
+            }
+            s.lastContentNs = contentTsNs;
+        }
+        if (entry.desiredPresentNs > 0) {
+            const int64_t lateNs = latchNs - entry.desiredPresentNs;
+            if (lateNs > 1'000'000LL) {
+                s.lateSamples += 1;
+                if (lateNs > s.lateMaxNs) {
+                    s.lateMaxNs = lateNs;
+                }
+            }
+        }
+        if (g_surfaceLatchFrames % 120u == 0u && s.postSamples > 0u) {
+            const double postAvgMs =
+                static_cast<double>(s.postSumNs) /
+                static_cast<double>(s.postSamples) / 1e6;
+            const double contentAvgMs = s.contentSamples > 0u
+                ? static_cast<double>(s.contentSumNs) /
+                      static_cast<double>(s.contentSamples) / 1e6
+                : 0.0;
+            const int64_t vsyncPeriodNs =
+                g_vsyncPeriodNs.load(std::memory_order_acquire);
+            LOGI("stage3.3c: pacing summary(surface) frames=%llu postInt "
+                 "avg=%.2fmin=%.2fmax=%.2fms contentInt avg=%.2fmin=%.2fmax=%.2fms "
+                 "late>1ms=%llu lateMax=%.2fms vsync=%d period=%.3fms",
+                 static_cast<unsigned long long>(g_surfaceLatchFrames),
+                 postAvgMs,
+                 static_cast<double>(s.postMinNs) / 1e6,
+                 static_cast<double>(s.postMaxNs) / 1e6,
+                 contentAvgMs,
+                 static_cast<double>(s.contentMinNs) / 1e6,
+                 static_cast<double>(s.contentMaxNs) / 1e6,
+                 static_cast<unsigned long long>(s.lateSamples),
+                 static_cast<double>(s.lateMaxNs) / 1e6,
+                 vsyncPeriodNs > 0 ? 1 : 0,
+                 static_cast<double>(vsyncPeriodNs) / 1e6);
+            s.resetWindow();
+        }
+    }
+
+    if (g_presenterEpoch.load(std::memory_order_acquire) == entry.epoch) {
+        recordPresentedFrame(entry.frame, 0);
+    }
+    releasePresentFrame(entry.frame);
+}
+
+bool applySurfaceControlTransaction(PresentFrame&& frame, uint64_t epoch) {
+    auto& api = g_surfaceControlApi;
+    if (!api.ready || frame.surfaceControl == nullptr ||
+        frame.surfaceControl->control == nullptr || frame.ahb == nullptr ||
+        frame.desiredPresentNs <= 0) {
+        releasePresentFrame(frame);
+        return true;
+    }
+    const int64_t desiredPresentNs = frame.desiredPresentNs;
+    const int64_t applyAtNs = desiredPresentNs - surfaceControlApplyLeadNs();
+    const auto zeroDuration = std::chrono::steady_clock::duration::zero();
+    const auto sliceCap =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::milliseconds(2));
+    for (;;) {
+        if (g_presenterEpoch.load(std::memory_order_acquire) != epoch) {
+            releasePresentFrame(frame);
+            return true;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const int64_t nowNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                now.time_since_epoch()).count();
+        if (nowNs >= applyAtNs) {
+            break;
+        }
+        // 防御异常远未来时间戳，限制单帧等待上限。
+        const int64_t maxWaitNs = 50'000'000LL;
+        if (applyAtNs - nowNs > maxWaitNs) {
+            break;
+        }
+        const auto remaining = std::chrono::nanoseconds(applyAtNs - nowNs);
+        std::this_thread::sleep_for(remaining < sliceCap ? remaining : sliceCap);
+    }
+    if (g_presenterEpoch.load(std::memory_order_acquire) != epoch) {
+        releasePresentFrame(frame);
+        return true;
+    }
+
+    ASurfaceTransaction* tx = api.txCreate();
+    if (tx == nullptr) {
+        LOGE("stage3.3c: ASurfaceTransaction_create failed; dropping frame tag=%s",
+             frame.tag.c_str());
+        releasePresentFrame(frame);
+        return true;
+    }
+
+    ASurfaceControl* control = frame.surfaceControl->control;
+    AHardwareBuffer* ahb = frame.ahb.get();
+    ARect src{0, 0, frame.width, frame.height};
+    ARect dst{0, 0, frame.displayWidth, frame.displayHeight};
+    const ADataSpace dataspace = static_cast<ADataSpace>(frame.dataspace);
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_surfacePendingMutex);
+        seq = ++g_surfacePendingSeq;
+        g_surfacePendingFrames.emplace(
+            seq, SurfacePendingFrame{std::move(frame), epoch, desiredPresentNs});
+    }
+    api.setBuffer(tx, control, ahb, -1);
+    api.setBufferDataSpace(tx, control, dataspace);
+    api.setGeometry(tx, control, src, dst, 0);
+    api.setVisibility(tx, control, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+    api.setDesiredPresentTime(tx, surfacePresentDesiredTxNs(desiredPresentNs));
+    api.setOnComplete(tx, reinterpret_cast<void*>(static_cast<uintptr_t>(seq)),
+                      onSurfaceTransactionComplete);
+    api.txApply(tx);
+    api.txDelete(tx);
+    return true;
+}
+
 void presentFrameToWindow(PresentFrame frame,
                           uint64_t epoch,
                           std::chrono::steady_clock::time_point& nextPresentAt,
                           std::chrono::nanoseconds paceInterval,
-                          std::chrono::steady_clock::duration& presentWorkEstimate) {
+                          std::chrono::steady_clock::duration& presentWorkEstimate,
+                          PresentPacingStats& pacingStats) {
     if (frame.window == nullptr || (frame.rgba.empty() && frame.ahb == nullptr) ||
         frame.width <= 0 || frame.height <= 0) {
         releasePresentFrame(frame);
@@ -1453,6 +1999,39 @@ void presentFrameToWindow(PresentFrame frame,
     if (g_presenterEpoch.load(std::memory_order_acquire) != epoch) {
         releasePresentFrame(frame);
         return;
+    }
+
+    // ASurfaceControl 直通：不锁窗口 buffer、不做 CPU 拷贝，直接提交 AHB 并交给
+    // SurfaceFlinger 按 desiredPresentTime 对齐真实 vsync 网格；AHB 租约在事务
+    // OnComplete 回调中释放，彻底避免等待期间占住生产者 buffer。
+    if (frame.ahb != nullptr && frame.surfaceControl != nullptr &&
+        frame.surfaceControl->control != nullptr && g_surfaceControlApi.ready &&
+        g_surfaceControlDirectEnabled.load(std::memory_order_acquire)) {
+        if (frame.desiredPresentNs <= 0) {
+            const auto now = std::chrono::steady_clock::now();
+            const int64_t nowNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    now.time_since_epoch()).count();
+            const int64_t last = g_vsyncLastNs.load(std::memory_order_acquire);
+            const int64_t period = g_vsyncPeriodNs.load(std::memory_order_acquire);
+            if (last > 0 && period >= 3'000'000LL && nowNs - last <= 200'000'000LL &&
+                last <= nowNs + 50'000'000LL) {
+                const int64_t minBoundary = nowNs + surfaceControlApplyLeadNs();
+                int64_t boundary = 0;
+                if (minBoundary <= last) {
+                    boundary = last + period;
+                } else {
+                    boundary = last +
+                        ((minBoundary - last + period - 1) / period) * period;
+                }
+                frame.desiredPresentNs = boundary;
+            }
+        }
+        if (frame.desiredPresentNs > 0) {
+            if (applySurfaceControlTransaction(std::move(frame), epoch)) {
+                return;
+            }
+        }
     }
 
     const bool hasDue = !isUnsetTimePoint(frame.dueAt);
@@ -1588,6 +2167,46 @@ void presentFrameToWindow(PresentFrame frame,
         nextPresentAt = {};
     }
 
+    const int64_t postNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        postEnd.time_since_epoch()).count();
+    if (pacingStats.lastPostNs > 0 && postNs > pacingStats.lastPostNs) {
+        const int64_t dt = postNs - pacingStats.lastPostNs;
+        pacingStats.postSamples += 1;
+        pacingStats.postSumNs += dt;
+        if (pacingStats.postMinNs == 0 || dt < pacingStats.postMinNs) {
+            pacingStats.postMinNs = dt;
+        }
+        if (dt > pacingStats.postMaxNs) {
+            pacingStats.postMaxNs = dt;
+        }
+    }
+    pacingStats.lastPostNs = postNs;
+    if (frame.contentTimestampNs > 0) {
+        if (pacingStats.lastContentNs > 0 &&
+            frame.contentTimestampNs > pacingStats.lastContentNs) {
+            const int64_t dt = frame.contentTimestampNs - pacingStats.lastContentNs;
+            pacingStats.contentSamples += 1;
+            pacingStats.contentSumNs += dt;
+            if (pacingStats.contentMinNs == 0 || dt < pacingStats.contentMinNs) {
+                pacingStats.contentMinNs = dt;
+            }
+            if (dt > pacingStats.contentMaxNs) {
+                pacingStats.contentMaxNs = dt;
+            }
+        }
+        pacingStats.lastContentNs = frame.contentTimestampNs;
+    }
+    if (hasDue) {
+        const int64_t lateNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            postEnd - frame.dueAt).count();
+        if (lateNs > 1'000'000LL) {
+            pacingStats.lateSamples += 1;
+            if (lateNs > pacingStats.lateMaxNs) {
+                pacingStats.lateMaxNs = lateNs;
+            }
+        }
+    }
+
     const int64_t totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         totalWork).count();
     const int64_t paceLateMs = hasDue
@@ -1627,6 +2246,31 @@ void presentFrameToWindow(PresentFrame frame,
              frame.width, frame.height,
              frame.displayWidth, frame.displayHeight,
              dst.width, dst.height, dst.stride);
+    }
+    if (logSample && pacingStats.postSamples > 0) {
+        const double postAvgMs =
+            static_cast<double>(pacingStats.postSumNs) /
+            static_cast<double>(pacingStats.postSamples) / 1e6;
+        const double contentAvgMs = pacingStats.contentSamples > 0
+            ? static_cast<double>(pacingStats.contentSumNs) /
+                  static_cast<double>(pacingStats.contentSamples) / 1e6
+            : 0.0;
+        const int64_t vsyncPeriodNs = g_vsyncPeriodNs.load(std::memory_order_acquire);
+        LOGI("stage3.3c: pacing summary frames=%llu postInt avg=%.2fmin=%.2fmax=%.2fms "
+             "contentInt avg=%.2fmin=%.2fmax=%.2fms late>1ms=%llu lateMax=%.2fms "
+             "vsync=%d period=%.3fms",
+             static_cast<unsigned long long>(presentCount),
+             postAvgMs,
+             static_cast<double>(pacingStats.postMinNs) / 1e6,
+             static_cast<double>(pacingStats.postMaxNs) / 1e6,
+             contentAvgMs,
+             static_cast<double>(pacingStats.contentMinNs) / 1e6,
+             static_cast<double>(pacingStats.contentMaxNs) / 1e6,
+             static_cast<unsigned long long>(pacingStats.lateSamples),
+             static_cast<double>(pacingStats.lateMaxNs) / 1e6,
+             vsyncPeriodNs > 0 ? 1 : 0,
+             static_cast<double>(vsyncPeriodNs) / 1e6);
+        pacingStats.resetWindow();
     }
 }
 
@@ -1690,6 +2334,7 @@ void pinCurrentThreadToNonPrime(const char* workerName) {
 
 void presenterLoop(uint64_t epoch) {
     pinCurrentThreadToNonPrime("presenter");
+    ensureVsyncMonitorStarted();
     const auto isCurrentEpoch = [epoch]() {
         return g_presenterEpoch.load(std::memory_order_acquire) == epoch;
     };
@@ -1697,6 +2342,7 @@ void presenterLoop(uint64_t epoch) {
     std::chrono::steady_clock::duration presentWorkEstimate =
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::milliseconds(3));
+    PresentPacingStats pacingStats;
     for (;;) {
         PresentFrame frame;
         {
@@ -1759,7 +2405,7 @@ void presenterLoop(uint64_t epoch) {
         const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
         presentFrameToWindow(std::move(frame), epoch, nextPresentAt,
                              presenterIntervalForTarget(targetFps),
-                             presentWorkEstimate);
+                             presentWorkEstimate, pacingStats);
     }
     g_presenterExitedEpoch.store(epoch, std::memory_order_release);
     LOGI("stage3.3c: presenter thread exit epoch=%llu",
@@ -1816,6 +2462,21 @@ void stopPresenterThread() {
             LOGW("stage3.3c: presenter thread detached while still exiting epoch=%llu",
                  static_cast<unsigned long long>(oldEpoch));
         }
+    }
+    {
+        std::unordered_map<uint64_t, SurfacePendingFrame> pending;
+        {
+            std::lock_guard<std::mutex> lock(g_surfacePendingMutex);
+            pending.swap(g_surfacePendingFrames);
+        }
+        for (auto& kv : pending) {
+            releasePresentFrame(kv.second.frame);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_surfacePacingMutex);
+        g_surfaceLatchPacing = PresentPacingStats{};
+        g_surfaceLatchFrames = 0;
     }
     releaseAllPresentLeases();
     clearPresentBufferPool();
@@ -3654,6 +4315,8 @@ void reset(int64_t sessionId) {
             g_outputWindowBuffersRequested = false;
             g_presentCount.store(0, std::memory_order_relaxed);
         }
+        g_surfaceControlHolder.reset();
+        g_surfaceControlDirectEnabled.store(false, std::memory_order_release);
     }
 }
 
@@ -3805,6 +4468,22 @@ void setOutputWindow(ANativeWindow* nativeWindow) {
     g_outputWindowHintAttemptedFps = 0;
     g_outputWindowBuffersRequested = false;
     g_presentCount.store(0, std::memory_order_relaxed);
+
+    std::shared_ptr<SurfaceControlHolder> newHolder;
+    if (nativeWindow != nullptr && ensureSurfaceControlApiLoaded()) {
+        ASurfaceControl* control =
+            g_surfaceControlApi.createFromWindow(nativeWindow, "framegen-output");
+        if (control != nullptr) {
+            newHolder = std::make_shared<SurfaceControlHolder>();
+            newHolder->control = control;
+            LOGI("stage3.3c: ASurfaceControl direct present enabled (desiredPresentTime)");
+        } else {
+            LOGW("stage3.3c: ASurfaceControl_createFromWindow failed; fallback window copy");
+        }
+    }
+    g_surfaceControlHolder = std::move(newHolder);
+    g_surfaceControlDirectEnabled.store(
+        g_surfaceControlHolder != nullptr, std::memory_order_release);
     LOGI("stage3.3c: setOutputWindow window=%p", nativeWindow);
     applyOutputWindowHintsLocked(false);
 }
@@ -4452,7 +5131,9 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
                                  const char* tag,
                                  uint64_t sourceFrame,
                                  uint32_t sourceOrder,
-                                 std::chrono::steady_clock::time_point dueAt = {}) {
+                                 std::chrono::steady_clock::time_point dueAt = {},
+                                 int64_t contentTimestampNs = 0,
+                                 int64_t desiredPresentNs = 0) {
     std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
     if (g_outputWindow == nullptr || srcAhb == nullptr) {
         return false;
@@ -4509,6 +5190,9 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
     frame.displayWidth = displayW;
     frame.displayHeight = displayH;
     frame.bytesPerPixel = bytesPerPixel;
+    frame.dataspace = windowDataspace;
+    frame.desiredPresentNs = desiredPresentNs;
+    frame.surfaceControl = g_surfaceControlHolder;
     try {
         frame.tag = tag != nullptr ? tag : "";
         AHardwareBuffer_acquire(srcAhb);
@@ -4538,6 +5222,7 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
         frame.sourceFrame = sourceFrame;
         frame.sourceOrder = sourceOrder;
         frame.dueAt = dueAt;
+        frame.contentTimestampNs = contentTimestampNs;
         ensurePresenterThreadLocked();
         std::lock_guard<std::mutex> lock(g_presentMutex);
         const size_t maxPresentQueue = static_cast<size_t>(
@@ -5291,39 +5976,149 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
     // 相位时钟：按目标输出帧率给出每张插帧/配对真实帧的目标展示时间，
     // 让同一输入帧产生的多张输出在时间轴上均匀铺开，而不是集中突发上屏。
     std::chrono::steady_clock::time_point nextPhaseAt{};
+    int64_t nominalPhasePostNs = 0;
+    int64_t lastBoundaryNs = 0;
     uint64_t appliedPhaseGeneration =
         g_presentPhaseGeneration.load(std::memory_order_acquire);
-    auto assignPhaseDue = [&]() -> std::chrono::steady_clock::time_point {
+    // 在 vsync 边界之后留一点余量再完成 post，确保它稳定落到下一次 SurfaceFlinger
+    // 合成（而不是卡在边界前后随机选中当前或下一次 vsync）；这样每张图与真实刷新
+    // 严格 1:1 对齐，不会因为名义刷新周期与面板实际周期差产生周期性顿挫。
+    constexpr int64_t kPostAfterVsyncNs = 3'000'000LL;
+    auto assignPhaseDue = [&](int64_t* outDesiredPresentNs)
+        -> std::chrono::steady_clock::time_point {
+        if (outDesiredPresentNs != nullptr) {
+            *outDesiredPresentNs = 0;
+        }
         const auto interval = presenterIntervalForTarget(
             g_outputFrameRate.load(std::memory_order_acquire));
         if (interval <= std::chrono::nanoseconds::zero()) {
             return {};
         }
         const auto now = std::chrono::steady_clock::now();
-        // 给 Presenter 留出窗口锁 + AHB 拷贝 + post 的提前量，并吸收 NPU 生成耗时的抖动。
-        // 若 dueAt 贴近入队时刻，每批首帧都会晚于节拍上屏，4 倍插帧时形成周期性空洞；
-        // 预留约 1.25 个输出间隔后 Presenter 可提前准备并准点 post。
-        const auto presentLead = interval * 5 / 4;
-        const auto earliestDue = now + presentLead;
+        const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            now.time_since_epoch()).count();
+        const int64_t intervalNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count();
         const uint64_t phaseGeneration =
             g_presentPhaseGeneration.load(std::memory_order_acquire);
         const bool queueReset = phaseGeneration != appliedPhaseGeneration;
         if (queueReset) {
             appliedPhaseGeneration = phaseGeneration;
+            nominalPhasePostNs = 0;
+            lastBoundaryNs = 0;
+            nextPhaseAt = {};
         }
-        // 迟到或超前超过 3 个输出间隔时重新锚定：既避免落后时钟造成突发，
-        // 也防止生产者快于消耗时 dueAt 持续漂移到未来，让 Presenter 越来越晚/长期持锁等待。
-        if (isUnsetTimePoint(nextPhaseAt) || queueReset ||
-            now - nextPhaseAt > interval * 3 || nextPhaseAt > now + interval * 3) {
-            nextPhaseAt = earliestDue;
+        const bool surfaceDirect = outDesiredPresentNs != nullptr &&
+            g_surfaceControlDirectEnabled.load(std::memory_order_acquire);
+        const int64_t lastVsync = g_vsyncLastNs.load(std::memory_order_acquire);
+        const int64_t vsyncPeriod = g_vsyncPeriodNs.load(std::memory_order_acquire);
+        const bool vsyncGridReady =
+            lastVsync > 0 && vsyncPeriod >= 3'000'000LL &&
+            nowNs - lastVsync <= 200'000'000LL &&
+            lastVsync <= nowNs + 50'000'000LL;
+        if (!vsyncGridReady) {
+            // 没有真实 vsync 信息时退回旧的名义相位时钟。
+            nominalPhasePostNs = 0;
+            lastBoundaryNs = 0;
+            const auto presentLead = interval * 5 / 4;
+            const auto earliestDue = now + presentLead;
+            if (isUnsetTimePoint(nextPhaseAt) ||
+                now - nextPhaseAt > interval * 3 ||
+                nextPhaseAt > now + interval * 3) {
+                nextPhaseAt = earliestDue;
+            }
+            if (nextPhaseAt < earliestDue) {
+                nextPhaseAt = earliestDue;
+            }
+            const auto due = nextPhaseAt;
+            nextPhaseAt += interval;
+            return due;
         }
-        if (nextPhaseAt < earliestDue) {
-            // 生产偶尔迟到时把相位小幅前移而不是直接贴到当前时刻，保留足够的拷贝提前量。
-            nextPhaseAt = earliestDue;
+
+        // 用累计名义时间轴（不是每帧吸附后的边界）做最近 vsync 对齐：这样即使名义
+        // 120Hz 与测得面板周期(如 8.286ms)有微小差异，也按 nearest 网格推进，不会因
+        // 几十微秒误差被 ceil 跳过整整一个 vsync。
+        // ASurfaceControl 直通路径的 desiredPresentTime 直接就是 vsync 边界；旧拷贝路径
+        // 仍需在边界后 3ms 完成 post。两种模式都把目标约束在足够预留的网格点上。
+        const int64_t leadNs =
+            surfaceDirect ? surfaceControlApplyLeadNs() : (intervalNs / 4);
+        const int64_t minPostNs = nowNs + leadNs;
+        if (nominalPhasePostNs <= 0) {
+            nominalPhasePostNs = minPostNs;
+        } else {
+            nominalPhasePostNs += intervalNs;
         }
-        const auto due = nextPhaseAt;
-        nextPhaseAt += interval;
-        return due;
+        if (nominalPhasePostNs < minPostNs - intervalNs) {
+            nominalPhasePostNs = minPostNs;
+        }
+        const int64_t maxAheadNs = nowNs + intervalNs * 3;
+        if (nominalPhasePostNs > maxAheadNs) {
+            nominalPhasePostNs = minPostNs;
+        }
+        auto nearestGridNs = [&](int64_t targetNs) -> int64_t {
+            const int64_t rel = targetNs - lastVsync;
+            const int64_t k = rel >= 0
+                ? (rel + vsyncPeriod / 2) / vsyncPeriod
+                : -((-rel + vsyncPeriod / 2) / vsyncPeriod);
+            return lastVsync + k * vsyncPeriod;
+        };
+        auto ceilGridNs = [&](int64_t targetNs) -> int64_t {
+            if (targetNs <= lastVsync) {
+                return lastVsync + vsyncPeriod;
+            }
+            const int64_t rel = targetNs - lastVsync;
+            return lastVsync + ((rel + vsyncPeriod - 1) / vsyncPeriod) * vsyncPeriod;
+        };
+        const int64_t postOffsetNs = surfaceDirect ? 0 : kPostAfterVsyncNs;
+        int64_t desiredBoundaryNs = nominalPhasePostNs - postOffsetNs;
+        int64_t boundaryNs = nearestGridNs(desiredBoundaryNs);
+        const int64_t minBoundaryNs = minPostNs - postOffsetNs;
+        if (boundaryNs < minBoundaryNs) {
+            boundaryNs = ceilGridNs(minBoundaryNs);
+        }
+        if (lastBoundaryNs > 0 && boundaryNs <= lastBoundaryNs) {
+            boundaryNs = lastBoundaryNs + vsyncPeriod;
+        }
+        if (boundaryNs > nowNs + intervalNs * 3 + vsyncPeriod) {
+            nominalPhasePostNs = minPostNs;
+            boundaryNs = ceilGridNs(minBoundaryNs);
+            if (lastBoundaryNs > 0 && boundaryNs <= lastBoundaryNs) {
+                boundaryNs = lastBoundaryNs + vsyncPeriod;
+            }
+        }
+        lastBoundaryNs = boundaryNs;
+        const int64_t chosenPostNs = boundaryNs + postOffsetNs;
+        if (chosenPostNs > nominalPhasePostNs) {
+            nominalPhasePostNs = chosenPostNs;
+        }
+        if (outDesiredPresentNs != nullptr && surfaceDirect) {
+            *outDesiredPresentNs = boundaryNs;
+        }
+        return std::chrono::steady_clock::time_point(
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::nanoseconds(chosenPostNs)));
+    };
+    auto computeInterpContentTimestampNs = [&](uint32_t interpIndex,
+                                               uint32_t multiplier,
+                                               int64_t frameTimestampNs,
+                                               int64_t frameIntervalNs) -> int64_t {
+        if (frameTimestampNs <= 0) {
+            return 0;
+        }
+        int64_t span = frameIntervalNs;
+        if (span <= 0) {
+            const int64_t nominal = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                presenterIntervalForTarget(
+                    g_outputFrameRate.load(std::memory_order_acquire))).count();
+            span = nominal * static_cast<int64_t>(std::max(2U, multiplier));
+        }
+        if (span <= 0) {
+            return frameTimestampNs;
+        }
+        const uint32_t m = std::max(2U, multiplier);
+        const int64_t prevTs = frameTimestampNs - span;
+        return prevTs + (span * static_cast<int64_t>(interpIndex + 1U)) /
+                            static_cast<int64_t>(m);
     };
     for (;;) {
         FrayxelPresentJob job;
@@ -5352,17 +6147,22 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
 
             auto enqueueInterpResult = [&](uint32_t interpIndex, uint32_t interpBuf) {
                 const auto t0 = std::chrono::steady_clock::now();
-                const auto dueAt = assignPhaseDue();
+                int64_t desiredPresentNs = 0;
+                const auto dueAt = assignPhaseDue(&desiredPresentNs);
+                const int64_t contentTs = computeInterpContentTimestampNs(
+                    interpIndex, multiplier, job.frameTimestampNs, job.frameIntervalNs);
                 if (enqueueAhbToPresenterLocked(
                         interpOutputAhbFor(*ctx, interpBuf), "interp-up",
-                        job.sourceFrame, interpIndex + 1U, dueAt)) {
+                        job.sourceFrame, interpIndex + 1U, dueAt, contentTs,
+                        desiredPresentNs)) {
                     enqueuedInterp += 1;
                 }
                 const int64_t enqueueMs = elapsedMs(t0, std::chrono::steady_clock::now());
                 if (job.logThisFrame || (enqueueMs >= 4 && shouldLogSlowEvent())) {
-                    LOGI("Frayxel NPU present: interp idx=%u src=%llu enqueue=%lldms",
+                    LOGI("Frayxel NPU present: interp idx=%u src=%llu enqueue=%lldms contentTs=%lld",
                          interpIndex, static_cast<unsigned long long>(job.sourceFrame),
-                         static_cast<long long>(enqueueMs));
+                         static_cast<long long>(enqueueMs),
+                         static_cast<long long>(contentTs));
                 }
             };
 
@@ -5583,12 +6383,14 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
                 const char* tag = job.bypassFramegen
                     ? "real-bypass"
                     : (disabledReal ? "real-fallback" : (enqueuedInterp > 0 ? "real-pair" : "real"));
+                int64_t desiredPresentNs = 0;
                 const auto dueAt = enqueuedInterp > 0
-                    ? assignPhaseDue()
+                    ? assignPhaseDue(&desiredPresentNs)
                     : std::chrono::steady_clock::time_point{};
                 enqueueAhbToPresenterLocked(
                     realAhb, tag, job.sourceFrame,
-                    enqueuedInterp > 0 ? job.multiplier : 0U, dueAt);
+                    enqueuedInterp > 0 ? job.multiplier : 0U, dueAt,
+                    job.frameTimestampNs, desiredPresentNs);
             }
         }
         {
@@ -5746,6 +6548,7 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                 std::lock_guard<std::mutex> lock(ctx->fxPresentMutex);
                 ctx->fxPresentJobs.push_back(FrayxelPresentJob{
                     slot, job.validMask, job.multiplier, job.sourceFrame,
+                    job.frameTimestampNs, job.frameIntervalNs,
                     job.bypassFramegen, true, job.logThisFrame});
             }
             ctx->fxPresentCv.notify_one();
@@ -6400,7 +7203,9 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
                                 bool logThisFrame,
                                 bool bypassFramegen,
                                 uint32_t multiplier,
-                                uint32_t outputMask) {
+                                uint32_t outputMask,
+                                int64_t frameTimestampNs,
+                                int64_t frameIntervalNs) {
     if (g_vk == nullptr || g_vk->device == VK_NULL_HANDLE ||
         ctx.fxAsyncCmds[0] == VK_NULL_HANDLE || ctx.fxAsyncCmds[1] == VK_NULL_HANDLE ||
         ctx.dsSets[0] == VK_NULL_HANDLE || ctx.dsSets[1] == VK_NULL_HANDLE ||
@@ -6721,6 +7526,8 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
             .validMask = validMask,
             .multiplier = multiplier,
             .sourceFrame = sourceFrame,
+            .frameTimestampNs = frameTimestampNs,
+            .frameIntervalNs = frameIntervalNs,
             .staged = staged && submittedOk,
             .submittedOk = submittedOk,
             .bypassFramegen = bypassFramegen,
@@ -6915,8 +7722,13 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     const uint32_t outputMask =
         generations == 0U ? 0U : ((1U << generations) - 1U);
     if (ctx.fxAsyncEnabled) {
+        const int64_t frameIntervalNs =
+            (prevTimestampNs > 0 && effectiveTimestampNs > prevTimestampNs)
+                ? (effectiveTimestampNs - prevTimestampNs)
+                : 0;
         return dispatchFrayxelAsyncLocked(
-            ctx, decoderImport, logThisFrame, bypassFramegen, multiplier, outputMask);
+            ctx, decoderImport, logThisFrame, bypassFramegen, multiplier, outputMask,
+            effectiveTimestampNs, frameIntervalNs);
     }
     const VkImage inputImage = ctx.input0Image;
     const VkImage decoderImage = decoderImport.image;
