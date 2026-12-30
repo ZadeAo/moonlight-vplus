@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <mutex>
 #include <vector>
 
 #ifndef VK_HUAWEI_HDR_VIVID_EXTENSION_NAME
@@ -89,29 +88,6 @@ class BundleWriter {
   jmethodID put_array = nullptr;
 };
 
-void *open_selected_vulkan_loader() {
-  // Share the app's Vulkan driver selection with the framegen module. The
-  // selected loader is cached process-wide, so it is never dlclosed here.
-  static std::once_flag once;
-  static void *library = nullptr;
-  std::call_once(once, []() {
-    void *driver = dlopen("libvkdriver.so", RTLD_NOW | RTLD_LOCAL);
-    if (driver != nullptr) {
-      using open_loader_fn = void *(*)();
-      auto open_loader = reinterpret_cast<open_loader_fn>(
-          dlsym(driver, "mlvk_driver_open_loader"));
-      if (open_loader != nullptr) {
-        library = open_loader();
-      }
-      if (library == nullptr) dlclose(driver);
-    }
-    if (library == nullptr) {
-      library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    }
-  });
-  return library;
-}
-
 struct VulkanProbe {
   void *library = nullptr;
   VkInstance instance = VK_NULL_HANDLE;
@@ -121,6 +97,7 @@ struct VulkanProbe {
     if (instance != VK_NULL_HANDLE && destroy_instance != nullptr) {
       destroy_instance(instance, nullptr);
     }
+    if (library != nullptr) dlclose(library);
   }
 };
 
@@ -144,7 +121,7 @@ jobject query_pyrowave_capabilities(JNIEnv *env, bool runtime_available) {
 
   try {
     VulkanProbe probe;
-    probe.library = open_selected_vulkan_loader();
+    probe.library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (probe.library == nullptr) return fail("loader_unavailable");
     const auto proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(probe.library, "vkGetInstanceProcAddr"));
     if (proc == nullptr) return fail("query_failed");

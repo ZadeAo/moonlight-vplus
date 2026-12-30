@@ -204,7 +204,6 @@ class StreamSettings : ThemedAppCompatActivity() {
         private const val REQUEST_CODE_CREATE_CONFIG_SYNC = 5
         private const val REQUEST_CODE_OPEN_CONFIG_SYNC = 6
         private const val REQUEST_CODE_OPEN_CONFIG_SYNC_DIRECTORY = 7
-        private const val REQUEST_CODE_PICK_VULKAN_DRIVER_ZIP = 8
 
         /**
          * 获取分类对应的 Phosphor 矢量图标资源 ID（与鸿蒙项目一致）。
@@ -3003,7 +3002,6 @@ class StreamSettings : ThemedAppCompatActivity() {
             updateExternalSyncDirectorySummary()
             updateConfigSyncStatusSummary()
             refreshCrownPreferenceSummary()
-            updateVulkanDriverPreferenceSummary()
             // These summaries may change while another activity is open, without a
             // preference change notification to refresh an active search.
             if (visibilityController.isSearching()) {
@@ -3650,7 +3648,6 @@ class StreamSettings : ThemedAppCompatActivity() {
                             pyrowaveVividProbed = true
                             if (isAdded) {
                                 updateHdrEntries(formatPref?.value == "pyrowave")
-                                updateVulkanDriverPreferenceSummary()
                             }
                         }
                     }
@@ -3863,37 +3860,6 @@ class StreamSettings : ThemedAppCompatActivity() {
         override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
             @Suppress("DEPRECATION")
             super.onActivityResult(requestCode, resultCode, data)
-            if (requestCode == REQUEST_CODE_PICK_VULKAN_DRIVER_ZIP && resultCode == RESULT_OK) {
-                val zipUri = data?.data
-                if (zipUri != null) {
-                    val ctx = requireContext()
-                    Toast.makeText(ctx, R.string.toast_vulkan_driver_importing, Toast.LENGTH_SHORT).show()
-                    thread(name = "VulkanDriverImport") {
-                        val resultText = try {
-                            val driver = VulkanDriverStore.installFromZip(ctx, zipUri)
-                            if (!com.limelight.framegen.VulkanDriverNative.isAvailable()) {
-                                ctx.getString(R.string.toast_vulkan_driver_unavailable)
-                            } else {
-                                val applied = VulkanDriverStore.select(ctx, driver.folderName)
-                                val installed = ctx.getString(R.string.toast_vulkan_driver_installed, driver.label)
-                                if (applied) installed
-                                else installed + "\n" + ctx.getString(R.string.toast_vulkan_driver_needs_restart)
-                            }
-                        } catch (e: Exception) {
-                            Log.e("VulkanDriver", "import driver zip failed", e)
-                            ctx.getString(
-                                R.string.toast_vulkan_driver_import_failed,
-                                e.message ?: e.javaClass.simpleName
-                            )
-                        }
-                        activity?.runOnUiThread {
-                            if (isAdded) updateVulkanDriverPreferenceSummary()
-                            Toast.makeText(ctx, resultText, Toast.LENGTH_LONG).show()
-                        }
-                    }
-                }
-                return
-            }
             if (requestCode == REQUEST_CODE_OPEN_CONFIG_SYNC_DIRECTORY && resultCode == RESULT_OK) {
                 handleSyncDirectoryResult(data)
                 return
@@ -3980,13 +3946,11 @@ class StreamSettings : ThemedAppCompatActivity() {
             setupFramegenSelfTestPreference()
             setupFramegenEnginePreference()
             setupFramegenLosslessDllPreference()
-            setupVulkanDriverPreference()
             setupFramegenEnabledPreference()
             setupFramegenAdaptivePreference()
             setupFramegenQualityPreference()
             refreshDeveloperFeatureGateState()
             updateFramegenDllPreferenceSummary()
-            updateVulkanDriverPreferenceSummary()
         }
 
         private fun getSelectedStreamWidth(prefs: SharedPreferences): Int {
@@ -4075,141 +4039,6 @@ class StreamSettings : ThemedAppCompatActivity() {
                     .showStyled()
                 true
             }
-        }
-
-        private fun setupVulkanDriverPreference() {
-            findPreference<Preference>(VulkanDriverStore.PREF_ENTRY)?.setOnPreferenceClickListener {
-                showVulkanDriverDialog()
-                true
-            }
-        }
-
-        private fun updateVulkanDriverPreferenceSummary() {
-            val pref = findPreference<Preference>(VulkanDriverStore.PREF_ENTRY) ?: return
-            val ctx = requireContext()
-            val driver = VulkanDriverStore.selected(ctx)
-            val selectedLabel = driver?.label ?: ctx.getString(R.string.vulkan_driver_system)
-            val status = if (driver != null) {
-                com.limelight.framegen.VulkanDriverNative.status()
-            } else {
-                null
-            }
-            pref.summary = when {
-                VulkanDriverStore.isRestartRequired(ctx) ->
-                    ctx.getString(R.string.summary_vulkan_driver_pending, selectedLabel)
-                driver == null -> ctx.getString(R.string.summary_vulkan_driver)
-                status == "fallback" ->
-                    ctx.getString(R.string.summary_vulkan_driver_fallback, driver.label)
-                else -> ctx.getString(R.string.summary_vulkan_driver_selected, driver.label)
-            }
-        }
-
-        private fun showVulkanDriverDialog() {
-            val ctx = requireContext()
-            val drivers = VulkanDriverStore.installed(ctx)
-            val selectedFolder = VulkanDriverStore.selected(ctx)?.folderName
-            val items = ArrayList<String>()
-            items.add(
-                ctx.getString(R.string.vulkan_driver_system) +
-                    if (selectedFolder == null) " ✓" else ""
-            )
-            drivers.forEach { driver ->
-                items.add(driver.label + if (driver.folderName == selectedFolder) " ✓" else "")
-            }
-            items.add(ctx.getString(R.string.vulkan_driver_import_zip))
-            if (drivers.isNotEmpty()) {
-                items.add(ctx.getString(R.string.vulkan_driver_delete))
-            }
-
-            appDialogBuilder(ctx)
-                .setTitle(R.string.title_vulkan_driver)
-                .setItems(items.toTypedArray()) { _, which ->
-                    when {
-                        which == 0 -> selectVulkanDriver(null)
-                        which <= drivers.size -> selectVulkanDriver(drivers[which - 1])
-                        which == drivers.size + 1 -> pickVulkanDriverZip()
-                        else -> showVulkanDriverDeleteDialog(drivers)
-                    }
-                }
-                .setNegativeButton(android.R.string.cancel, null)
-                .showStyled()
-        }
-
-        private fun selectVulkanDriver(driver: InstalledVulkanDriver?) {
-            val ctx = requireContext()
-            val available = com.limelight.framegen.VulkanDriverNative.isAvailable()
-            val applied = if (available) VulkanDriverStore.select(ctx, driver?.folderName) else false
-            updateVulkanDriverPreferenceSummary()
-            val message = when {
-                !available -> ctx.getString(R.string.toast_vulkan_driver_unavailable)
-                !applied -> ctx.getString(R.string.toast_vulkan_driver_needs_restart)
-                else -> {
-                    val label = driver?.label ?: ctx.getString(R.string.vulkan_driver_system)
-                    ctx.getString(R.string.toast_vulkan_driver_selected, label)
-                }
-            }
-            Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
-        }
-
-        private fun pickVulkanDriverZip() {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
-                putExtra(
-                    Intent.EXTRA_MIME_TYPES,
-                    arrayOf(
-                        "application/zip",
-                        "application/x-zip-compressed",
-                        "application/octet-stream"
-                    )
-                )
-            }
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, REQUEST_CODE_PICK_VULKAN_DRIVER_ZIP)
-        }
-
-        private fun showVulkanDriverDeleteDialog(drivers: List<InstalledVulkanDriver>) {
-            val ctx = requireContext()
-            appDialogBuilder(ctx)
-                .setTitle(R.string.vulkan_driver_delete_title)
-                .setItems(drivers.map { it.label }.toTypedArray()) { _, which ->
-                    val driver = drivers[which]
-                    appDialogBuilder(ctx)
-                        .setTitle(R.string.vulkan_driver_delete_title)
-                        .setMessage(
-                            ctx.getString(R.string.message_vulkan_driver_delete_confirm, driver.label)
-                        )
-                        .setPositiveButton(android.R.string.ok) { _, _ ->
-                            thread(name = "VulkanDriverRemove") {
-                                val outcome: Pair<Exception?, Boolean> = try {
-                                    VulkanDriverStore.remove(ctx, driver)
-                                    null to VulkanDriverStore.isRestartRequired(ctx)
-                                } catch (t: Exception) {
-                                    Log.e("VulkanDriver", "remove driver failed", t)
-                                    t to false
-                                }
-                                activity?.runOnUiThread {
-                                    if (isAdded) updateVulkanDriverPreferenceSummary()
-                                    val (error, needsRestart) = outcome
-                                    val message = when {
-                                        error != null -> ctx.getString(
-                                            R.string.toast_vulkan_driver_remove_failed,
-                                            error.message ?: error.javaClass.simpleName
-                                        )
-                                        needsRestart ->
-                                            ctx.getString(R.string.toast_vulkan_driver_removed, driver.label) + "\n" +
-                                                ctx.getString(R.string.toast_vulkan_driver_needs_restart)
-                                        else -> ctx.getString(R.string.toast_vulkan_driver_removed, driver.label)
-                                    }
-                                    Toast.makeText(ctx, message, Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        }
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .showStyled()
-                }
-                .setNegativeButton(android.R.string.cancel, null)
-                .showStyled()
         }
 
         private fun setupFramegenEnabledPreference() {

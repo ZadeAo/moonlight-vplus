@@ -106,23 +106,6 @@ class FramegenInterceptor {
             }
         }
 
-        /**
-         * Sets the custom Vulkan driver directory (a folder with meta.json and the
-         * driver .so) for the next Vulkan initialization in this process. Passing
-         * null/blank selects the system driver. Returns false when a Vulkan loader
-         * was already opened (the new selection then needs an app restart).
-         */
-        @JvmStatic
-        fun configureVulkanDriver(driverDir: String?): Boolean =
-            VulkanDriverNative.setDriverDir(driverDir)
-
-        /**
-         * Returns "unopened", "custom", "system" or "fallback" (custom driver failed
-         * to load and the system driver is used instead), or null when unavailable.
-         */
-        @JvmStatic
-        fun vulkanDriverStatus(): String? = VulkanDriverNative.status()
-
         @JvmStatic
         fun configureEngine(
             engine: String?,

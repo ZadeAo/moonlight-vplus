@@ -42,7 +42,6 @@ internal object SettingsResetManager {
                     ) { appContext.getSharedPreferences(it, Context.MODE_PRIVATE) }
                     PreferenceConfiguration.initializeDeviceDefaults(appContext)
                     commit(PreferenceManager.getDefaultSharedPreferences(appContext).edit())
-                    VulkanDriverStore.applySelection(appContext)
                     sync.trackResettablePreferences()
                 }
             }
@@ -130,7 +129,6 @@ internal object SettingsResetManager {
         BackgroundSource.KEY_SOURCE,
         BackgroundSource.KEY_API_URL,
         OscSettingsButtonStore.STYLE_KEY,
-        VulkanDriverStore.PREF_SELECTED_FOLDER,
         "background_image_type",
         "current_config_id",
         "crown_alignment_snap_enabled"
