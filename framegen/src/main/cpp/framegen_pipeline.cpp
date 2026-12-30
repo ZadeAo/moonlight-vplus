@@ -855,6 +855,7 @@ std::atomic<int32_t> g_outputScalePercent{100};
 std::atomic<int32_t> g_presentMode{0};
 std::atomic<int32_t> g_slowLsfgThresholdMs{18};
 std::atomic<bool> g_allowHighInputBypass{false};
+std::atomic<int32_t> g_cadenceBreakMs{60};
 std::atomic<uint64_t> g_adaptiveResetRequest{0};
 AdaptiveFramegenState g_adaptive;
 uint64_t g_adaptiveAppliedReset{0};
@@ -3198,11 +3199,13 @@ void setTuningConfig(int32_t internalWidth,
                      int32_t presentMode,
                      int32_t slowLsfgThresholdMs,
                      int32_t presentQueueMax,
-                     bool allowHighInputBypass) {
+                     bool allowHighInputBypass,
+                     int32_t cadenceBreakMs) {
     const int32_t clampedWidth = std::clamp(internalWidth, 0, 3840);
     const int32_t clampedPresentMode = presentMode == 1 ? 1 : 0;
     const int32_t clampedSlowThreshold = std::clamp(slowLsfgThresholdMs, 0, 100);
     const int32_t clampedQueueMax = std::clamp(presentQueueMax, 1, 12);
+    const int32_t clampedCadenceBreakMs = std::clamp(cadenceBreakMs, 0, 240);
 
     const int32_t prevWidth = g_internalFramegenWidth.exchange(clampedWidth, std::memory_order_acq_rel);
     const int32_t prevMode = g_presentMode.exchange(clampedPresentMode, std::memory_order_acq_rel);
@@ -3210,17 +3213,20 @@ void setTuningConfig(int32_t internalWidth,
     const int32_t prevQueue = g_presentQueueMax.exchange(clampedQueueMax, std::memory_order_acq_rel);
     const bool prevAllowHighInputBypass =
         g_allowHighInputBypass.exchange(allowHighInputBypass, std::memory_order_acq_rel);
+    const int32_t prevCadenceBreakMs =
+        g_cadenceBreakMs.exchange(clampedCadenceBreakMs, std::memory_order_acq_rel);
     if (prevWidth != clampedWidth ||
         prevMode != clampedPresentMode ||
         prevSlow != clampedSlowThreshold ||
         prevQueue != clampedQueueMax ||
-        prevAllowHighInputBypass != allowHighInputBypass) {
-        LOGI("stage3.3d: tuning width=%d mode=%d slowMs=%d queueMax=%d highBypass=%d "
-             "(prev width=%d mode=%d slowMs=%d queueMax=%d highBypass=%d)",
+        prevAllowHighInputBypass != allowHighInputBypass ||
+        prevCadenceBreakMs != clampedCadenceBreakMs) {
+        LOGI("stage3.3d: tuning width=%d mode=%d slowMs=%d queueMax=%d highBypass=%d cadenceMs=%d "
+             "(prev width=%d mode=%d slowMs=%d queueMax=%d highBypass=%d cadenceMs=%d)",
              clampedWidth, clampedPresentMode, clampedSlowThreshold, clampedQueueMax,
-             static_cast<int>(allowHighInputBypass),
+             static_cast<int>(allowHighInputBypass), clampedCadenceBreakMs,
              prevWidth, prevMode, prevSlow, prevQueue,
-             static_cast<int>(prevAllowHighInputBypass));
+             static_cast<int>(prevAllowHighInputBypass), prevCadenceBreakMs);
     }
 }
 
@@ -6214,9 +6220,11 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
                 ? static_cast<double>(targetFps)
                 : std::max(30.0, static_cast<double>(targetFps) * 0.5);
             const double expectedGapMs = 1000.0 / expectedSourceFps;
-            const double breakGapMs = allowHighInputBypass
+            const double autoBreakGapMs = allowHighInputBypass
                 ? std::max(90.0, expectedGapMs * 10.0)
                 : std::max(60.0, expectedGapMs * 3.5);
+            const int32_t configuredBreakMs = std::max(0, g_cadenceBreakMs.load(std::memory_order_acquire));
+            const double breakGapMs = std::max(autoBreakGapMs, static_cast<double>(configuredBreakMs));
             cadenceBreak = inputGapMs > breakGapMs;
         }
     }
@@ -6706,9 +6714,11 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
                 ? static_cast<double>(targetFps)
                 : std::max(30.0, static_cast<double>(targetFps) * 0.5);
             const double expectedGapMs = 1000.0 / expectedSourceFps;
-            const double breakGapMs = allowHighInputBypass
+            const double autoBreakGapMs = allowHighInputBypass
                 ? std::max(90.0, expectedGapMs * 10.0)
                 : std::max(60.0, expectedGapMs * 3.5);
+            const int32_t configuredBreakMs = std::max(0, g_cadenceBreakMs.load(std::memory_order_acquire));
+            const double breakGapMs = std::max(autoBreakGapMs, static_cast<double>(configuredBreakMs));
             cadenceBreak = inputGapMs > breakGapMs;
         }
     }

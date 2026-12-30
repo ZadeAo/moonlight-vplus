@@ -376,6 +376,18 @@
                 android:title="@string/title_framegen_present_real_first"
                 android:summary="@string/summary_framegen_present_real_first"
                 android:defaultValue="false" />
+            <com.limelight.preferences.SeekBarPreference
+                android:key="seekbar_framegen_cadence_break_ms"
+                android:dialogMessage="@string/summary_framegen_cadence_break_ms"
+                seekbar:min="0"
+                android:max="240"
+                android:defaultValue="60"
+                seekbar:step="5"
+                seekbar:keyStep="5"
+                seekbar:divisor="1"
+                android:summary="@string/summary_framegen_cadence_break_ms"
+                android:text="ms"
+                android:title="@string/title_framegen_cadence_break_ms" />
         </PreferenceScreen>
         <Preference
             android:key="pref_framegen_selftest"

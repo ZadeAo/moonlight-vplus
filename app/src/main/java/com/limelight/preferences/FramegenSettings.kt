@@ -17,6 +17,7 @@ object FramegenSettings {
     const val PREF_OUTPUT_SCALE = "list_framegen_output_scale"
     const val PREF_INTERNAL_WIDTH = "seekbar_framegen_internal_width"
     const val PREF_SLOW_THRESHOLD_MS = "seekbar_framegen_slow_threshold_ms"
+    const val PREF_CADENCE_BREAK_MS = "seekbar_framegen_cadence_break_ms"
     const val PREF_PRESENT_REAL_FIRST = "checkbox_framegen_present_real_first"
     const val PREF_LOSSLESS_DLL_STAGED_PATH = "pref_framegen_lossless_dll_staged_path"
 
@@ -47,6 +48,8 @@ object FramegenSettings {
     const val OUTPUT_SCALE_200 = 200
     const val DEFAULT_OUTPUT_SCALE_PERCENT = OUTPUT_SCALE_100
     const val DEFAULT_SLOW_THRESHOLD_MS = 18
+    const val DEFAULT_CADENCE_BREAK_MS = 60
+    const val MAX_CADENCE_BREAK_MS = 240
     const val DEFAULT_PRESENT_QUEUE_MAX = 2
     const val MAX_CAPTURE_PIXELS = 2560 * 2560
 
@@ -65,6 +68,10 @@ object FramegenSettings {
 
     fun isAdaptiveEnabled(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(PREF_ADAPTIVE_ENABLED, false)
+
+    fun cadenceBreakMs(prefs: SharedPreferences): Int =
+        prefs.getInt(PREF_CADENCE_BREAK_MS, DEFAULT_CADENCE_BREAK_MS)
+            .coerceIn(0, MAX_CADENCE_BREAK_MS)
 
     fun engine(prefs: SharedPreferences): String =
         prefs.getString(PREF_ENGINE, ENGINE_FRAYXEL)

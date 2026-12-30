@@ -26,7 +26,8 @@ data class FramegenRuntimeConfig(
     val outputScalePercent: Int,
     val presentMode: Int,
     val slowFrameThresholdMs: Int,
-    val presentQueueMax: Int
+    val presentQueueMax: Int,
+    val cadenceBreakMs: Int
 )
 
 object FramegenRuntimePlanner {
@@ -152,7 +153,8 @@ object FramegenRuntimePlanner {
             presentQueueMax = maxOf(
                 FramegenSettings.DEFAULT_PRESENT_QUEUE_MAX,
                 effectiveOutputsPerInput
-            )
+            ),
+            cadenceBreakMs = FramegenSettings.cadenceBreakMs(prefs)
         )
     }
 

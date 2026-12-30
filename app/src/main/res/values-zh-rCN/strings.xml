@@ -717,7 +717,7 @@
     <string name="title_setup_guide">安装向导</string>
     <string name="title_troubleshooting">解决方案向导</string>
     <string name="summary_troubleshooting">查看有关诊断和修复常见流传输问题的提示。</string>
-    <string name="summary_frame_pacing">指定如何平衡视频延迟和流畅度。</string>
+    <string name="summary_frame_pacing">各模式区别：\n• 优先最低延迟：解码后立即释放，延迟最低，最不抗抖动\n• 平衡：Choreographer 按屏幕刷新节拍呈现\n• 精确同步（推荐）：按主机 PTS 与显示 vsync 精确对齐，最平滑但有缓冲延迟\n• 优先视频流畅度：增加缓冲换取最平滑，延迟明显升高\n• 有FPS限制的平衡：帧率高于屏幕时把串流 FPS 降到刷新率-1\n• 实验性低延迟：Choreographer 高优先级并提前约半帧释放\n开启插帧增强时建议选「优先最低延迟」，最终展示节奏由帧生成输出相位调度接管。</string>
     <string name="pacing_balanced_alt">有FPS限制的平衡</string>
     <string name="pacing_latency">优先最低延迟</string>
     <string name="pacing_experimental_low_latency">实验性超低延迟</string>
@@ -1819,7 +1819,7 @@
     <string name="title_framegen_frayxel_async">Frayxel 异步双槽输出</string>
     <string name="summary_framegen_frayxel_async">用两套输出副本隐藏 Frayxel 与超分等待，改善帧节奏流畅度；会额外占用第二套输入/输出帧缓冲显存，分配失败会自动回退同步模式。下次串流生效。</string>
     <string name="title_framegen_enabled">插帧增强</string>
-    <string name="summary_framegen_enabled">在手机端生成额外帧，让串流更顺滑。Frayxel 支持 2×～6× 且无需导入 Lossless.dll；请选择与屏幕刷新率匹配的倍率。</string>
+    <string name="summary_framegen_enabled">在手机端生成额外帧，让串流更顺滑。Frayxel 支持 2×～6× 且无需导入 Lossless.dll；请选择与屏幕刷新率匹配的倍率。\n提示：开启后建议将「串流帧节奏」改为「优先最低延迟」，让解码帧尽快进入帧生成，最终展示节奏交给插帧输出相位调度。</string>
     <string name="summary_framegen_enabled_locked">请先解锁开发者功能，再启用插帧增强。</string>
     <string name="summary_framegen_enabled_needs_dll">请先导入插帧引擎文件，然后在下一次串流中启用。</string>
     <string name="title_framegen_adaptive_enabled">弱网补帧</string>
@@ -1867,6 +1867,8 @@
     <string name="summary_framegen_slow_threshold_ms">插帧耗时持续超过阈值时回退为直接渲染。数值越小越容易回退。仅自定义模式可调，默认：18 ms。</string>
     <string name="title_framegen_present_real_first">优先呈现真实帧</string>
     <string name="summary_framegen_present_real_first">先呈现真实帧，再呈现生成帧。仅在画面节奏不稳时尝试，默认关闭。</string>
+    <string name="title_framegen_cadence_break_ms">输入间隔中断阈值</string>
+    <string name="summary_framegen_cadence_break_ms">输入帧间隔超过该值时判定为 cadence break 并抑制一帧插帧。实际阈值取自动推导值与本设置的较大值；调高可容忍更多输入抖动，但真实卡顿后恢复更慢；0 表示自动；默认：60 ms。仅目标输出帧率 ≥ 100 时生效。</string>
 
     <!-- 王冠配置分享与 Store -->
     <string name="crown_config_action_import_legacy">导入旧版 .mdat</string>

@@ -183,7 +183,8 @@ class FramegenInterceptor {
             presentMode: Int,
             slowLsfgThresholdMs: Int,
             presentQueueMax: Int,
-            allowHighInputBypass: Boolean = false
+            allowHighInputBypass: Boolean = false,
+            cadenceBreakMs: Int = 60
         ) {
             if (!isAvailable()) return
             try {
@@ -192,7 +193,8 @@ class FramegenInterceptor {
                     if (presentMode == 1) 1 else 0,
                     slowLsfgThresholdMs.coerceIn(0, 100),
                     presentQueueMax.coerceIn(1, 12),
-                    allowHighInputBypass
+                    allowHighInputBypass,
+                    cadenceBreakMs.coerceIn(0, 240)
                 )
             } catch (t: Throwable) {
                 Log.w(TAG, "failed to configure framegen tuning", t)
@@ -377,7 +379,8 @@ class FramegenInterceptor {
             presentMode: Int,
             slowLsfgThresholdMs: Int,
             presentQueueMax: Int,
-            allowHighInputBypass: Boolean
+            allowHighInputBypass: Boolean,
+            cadenceBreakMs: Int
         )
 
         @JvmStatic

@@ -3626,7 +3626,8 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
                 internalWidth = config.internalWidth,
                 presentMode = config.presentMode,
                 slowFrameThresholdMs = config.slowFrameThresholdMs,
-                presentQueueMax = config.presentQueueMax
+                presentQueueMax = config.presentQueueMax,
+                cadenceBreakMs = config.cadenceBreakMs
             )
         )
     }
@@ -3649,7 +3650,8 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             config.presentMode,
             config.slowFrameThresholdMs,
             config.presentQueueMax,
-            config.allowAdaptiveWithoutDoubling
+            config.allowAdaptiveWithoutDoubling,
+            config.cadenceBreakMs
         )
     }
 

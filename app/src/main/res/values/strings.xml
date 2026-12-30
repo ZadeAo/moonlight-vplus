@@ -893,7 +893,7 @@
     <string name="videoformat_h264always">Prefer H.264</string>
 
     <string name="title_frame_pacing">Stream frame pacing</string>
-    <string name="summary_frame_pacing">Specify how to balance video latency and smoothness</string>
+    <string name="summary_frame_pacing">Mode differences:\n• Prefer lowest latency: release decoded frames immediately; lowest latency, least tolerant of jitter\n• Balanced: present with Choreographer on the display refresh cadence\n• Precise Sync (Recommended): align to host PTS and display vsync; smoothest, adds buffering latency\n• Prefer smoothest video: buffer more for maximum smoothness; latency rises significantly\n• Balanced with FPS limit: cap stream FPS to refresh rate − 1 when above the display rate\n• Experimental ultra-low latency: higher-priority Choreographer with ~half-frame early release\nWith frame generation enabled, choose Prefer lowest latency; the frame-generation output phase clock controls final presentation timing.</string>
     <string name="pacing_latency">Prefer lowest latency</string>
     <string name="pacing_balanced">Balanced</string>
     <string name="pacing_balanced_alt">Balanced with FPS limit</string>
@@ -1577,7 +1577,7 @@
     <string name="title_framegen_frayxel_async">Frayxel async dual-slot output</string>
     <string name="summary_framegen_frayxel_async">Use two output slots to hide Frayxel and upscaler waits for smoother frame pacing. Allocates a second set of input/output frame buffers; falls back to sync mode if allocation fails. Applies on next stream start.</string>
     <string name="title_framegen_enabled">Frame generation</string>
-    <string name="summary_framegen_enabled">Generate extra frames on the phone for smoother streaming. Frayxel supports 2×–6× and needs no Lossless.dll; pick a multiplier that matches your display refresh rate.</string>
+    <string name="summary_framegen_enabled">Generate extra frames on the phone for smoother streaming. Frayxel supports 2×–6× and needs no Lossless.dll; pick a multiplier that matches your display refresh rate.\nTip: with frame generation enabled, set Stream frame pacing to Prefer lowest latency so decoded frames reach frame generation immediately; the output phase clock controls final presentation timing.</string>
     <string name="summary_framegen_enabled_locked">Unlock developer features first to enable frame generation.</string>
     <string name="summary_framegen_enabled_needs_dll">Import the frame generation engine file first, then enable this for your next stream.</string>
     <string name="title_framegen_adaptive_enabled">Compensate for dropped frames</string>
@@ -1625,6 +1625,8 @@ Tap again to replace it.</string>
     <string name="summary_framegen_slow_threshold_ms">Fall back to direct rendering when frame generation remains slower than this threshold. Lower values trigger fallback sooner. Custom mode only; default: 18 ms.</string>
     <string name="title_framegen_present_real_first">Present real frames first</string>
     <string name="summary_framegen_present_real_first">Present the real frame before the generated frame. Try this only if motion looks uneven; off by default.</string>
+    <string name="title_framegen_cadence_break_ms">Input cadence break threshold</string>
+    <string name="summary_framegen_cadence_break_ms">Input frame gaps above this value trigger a cadence break and suppress interpolation for one frame. The effective threshold is the larger of this value and the automatic value. Higher values tolerate more input jitter; 0 = automatic; default: 60 ms. Applies only when target output FPS ≥ 100.</string>
     <string name="unpaired_devices_shown">Unpaired devices shown</string>
     <string name="unpaired_devices_hidden">Unpaired devices hidden</string>
     <string name="new_unpaired_device_shown">New unpaired device detected, showing unpaired devices</string>

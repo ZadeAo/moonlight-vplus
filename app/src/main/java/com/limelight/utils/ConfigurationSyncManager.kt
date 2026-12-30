@@ -3508,6 +3508,7 @@ class ConfigurationSyncManager(private val context: Context) {
             "seekbar_float_ball_auto_hide_delay",
             "seekbar_framegen_internal_width",
             "seekbar_framegen_slow_threshold_ms",
+            "seekbar_framegen_cadence_break_ms",
             PreferenceConfiguration.GAME_MENU_OPACITY_PREF_STRING,
             "seekbar_hdr_peak_brightness_nits",
             "seekbar_keyboard_toggle_fingers_native_touch",

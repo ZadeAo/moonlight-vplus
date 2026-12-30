@@ -391,7 +391,7 @@
     <string name="resolution_1080p">1080P</string>
     <string name="resolution_1440p">1440P</string>
     <string name="title_frame_pacing">串流影格節奏</string>
-    <string name="summary_frame_pacing">選擇視訊影格的呈現節奏。精準影格節奏可結合視訊時間戳（PTS）恢復影格間隔，大多數裝置建議使用。</string>
+    <string name="summary_frame_pacing">各模式區別：\n• 低延遲：解碼後立即釋放，延遲最低，最不耐抖動\n• 平衡：Choreographer 依螢幕刷新節拍呈現\n• 精準影格節奏（建議）：依主機 PTS 與顯示 vsync 精確對齊，最平滑但有緩衝延遲\n• 流暢優先：增加緩衝換取最平滑，延遲明顯增加\n• 限制輸出影格率：高於螢幕更新率時把串流 FPS 降到刷新率-1\n• 實驗性超低延遲：Choreographer 高優先級並提前約半幀釋放\n開啟插幀增強時建議選「低延遲（優先回應速度）」，最終展示節奏交由插幀輸出相位調度接管。</string>
     <string name="pacing_balanced">平衡（兼顧延遲與流暢）</string>
     <string name="pacing_smoothness">流暢優先（延遲可能較高）</string>
     <string name="pacing_latency">低延遲（優先回應速度）</string>
@@ -518,7 +518,7 @@
     <string name="title_framegen_frayxel_async">Frayxel 非同步雙槽輸出</string>
     <string name="summary_framegen_frayxel_async">用兩套輸出副本隱藏 Frayxel 與超分等待，改善影格節奏流暢度；會額外佔用第二套輸入/輸出影格緩衝顯存，配置失敗會自動回退同步模式。下次串流生效。</string>
     <string name="title_framegen_enabled">插幀增強</string>
-    <string name="summary_framegen_enabled">在手機端生成額外幀，讓串流更順滑。Frayxel 支援 2×～6× 且無需匯入 Lossless.dll；請選擇與螢幕刷新率匹配的倍率。</string>
+    <string name="summary_framegen_enabled">在手機端生成額外幀，讓串流更順滑。Frayxel 支援 2×～6× 且無需匯入 Lossless.dll；請選擇與螢幕刷新率匹配的倍率。\n提示：開啟後建議將「串流影格節奏」改為「低延遲（優先回應速度）」，讓解碼影格盡快進入插幀，最終展示節奏交由插幀輸出相位調度。</string>
     <string name="summary_framegen_enabled_locked">請先解鎖開發者功能，再啟用插幀增強。</string>
     <string name="summary_framegen_enabled_needs_dll">請先匯入插幀引擎檔案，然後在下一次串流中啟用。</string>
     <string name="title_framegen_adaptive_enabled">弱網補幀</string>
@@ -566,6 +566,8 @@
     <string name="summary_framegen_slow_threshold_ms">插幀耗時持續超過門檻時回退為直接渲染。數值越小越容易回退。僅自訂模式可調，預設：18 ms。</string>
     <string name="title_framegen_present_real_first">優先呈現真實影格</string>
     <string name="summary_framegen_present_real_first">先呈現真實影格，再呈現生成影格。僅在畫面節奏不穩時嘗試，預設關閉。</string>
+    <string name="title_framegen_cadence_break_ms">輸入間隔中斷門檻</string>
+    <string name="summary_framegen_cadence_break_ms">輸入影格間隔超過此值時判定為 cadence break 並抑制一格插幀。實際門檻取自動推導值與本設定的較大值；調高可容忍更多輸入抖動，但真實卡頓後恢復較慢；0 表示自動；預設：60 ms。僅目標輸出影格率 ≥ 100 時生效。</string>
     <string name="title_screen_combination_mode">主機顯示器排列</string>
     <string name="summary_screen_combination_mode">選擇 Foundation Sunshine 如何排列或組合主機顯示器，需要相容的 Foundation Sunshine 主機。</string>
     <string name="screen_combination_mode_dialog_subtitle">Sunshine 基地適用</string>
