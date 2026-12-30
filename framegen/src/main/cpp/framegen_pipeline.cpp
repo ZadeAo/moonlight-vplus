@@ -10,6 +10,7 @@
 #include "extract/extract.hpp"
 #include "extract/trans.hpp"
 #include "fsr_upscaler.hpp"
+#include "npu_upscaler.hpp"
 #include "frayxel_rt_vk.h"
 
 extern "C" int frayxel_vk_host_bind(VkDevice dev, VkInstance instance,
@@ -162,6 +163,11 @@ struct VulkanContext {
 std::mutex g_queueSubmitMutex;
 std::mutex g_enqueueMutex;
 std::atomic<bool> g_gpuTimedOut{false};
+
+VkResult npuSubmitHook(VkQueue queue, const VkSubmitInfo* submit, VkFence fence) {
+    std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+    return vkQueueSubmit(queue, 1, submit, fence);
+}
 
 // 用“空提交 + fence”探测队列是否空闲，避免 vkDeviceWaitIdle/vkQueueWaitIdle
 // 在 GPU/驱动挂死时无限阻塞调用线程（共享 executor 或持 g_contextMutex 的线程）。
@@ -625,6 +631,9 @@ std::atomic<int32_t> g_frayxelMode{0};
 std::atomic<bool> g_frayxelAsync{false};
 std::atomic<int64_t> g_activeSessionId{0};
 std::atomic<int32_t> g_upscaler{kUpscalerFsr1};
+std::atomic<bool> g_npuUpscale{false};
+std::mutex g_npuDirMutex;
+std::string g_npuFsr4Dir;
 std::atomic<ProbeState> g_probeState{ProbeState::kUninitialized};
 std::atomic<ContextBootState> g_contextBootState{ContextBootState::kUninitialized};
 std::atomic<bool> g_hdrEnabled{false};
@@ -1626,7 +1635,10 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
     if (vkEnumerateInstanceVersion != nullptr) {
         uint32_t loaderVersion = VK_API_VERSION_1_1;
         if (vkEnumerateInstanceVersion(&loaderVersion) == VK_SUCCESS &&
-            loaderVersion >= VK_API_VERSION_1_2) {
+            loaderVersion >= VK_API_VERSION_1_3) {
+            instanceApiVersion = VK_API_VERSION_1_3;
+        } else if (vkEnumerateInstanceVersion(&loaderVersion) == VK_SUCCESS &&
+                   loaderVersion >= VK_API_VERSION_1_2) {
             instanceApiVersion = VK_API_VERSION_1_2;
         }
     }
@@ -1739,9 +1751,19 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
         .pQueuePriorities = &queuePriority,
     };
 
-    // Frayxel 需要 shaderStorageImageWriteWithoutFormat / ExtendedFormats 与 shaderFloat16。
+    // Frayxel 需要 shaderStorageImageWriteWithoutFormat / ExtendedFormats 与 shaderFloat16；
+    // FSR4 Lite NPU 中间 pass 额外使用 integer dot product（DP4a）。
+    VkPhysicalDeviceProperties gpuProps{};
+    vkGetPhysicalDeviceProperties(ctx->physicalDevice, &gpuProps);
+    const bool deviceVk13 = gpuProps.apiVersion >= VK_API_VERSION_1_3;
+    VkPhysicalDeviceVulkan13Features available13{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+    };
     VkPhysicalDeviceVulkan12Features available12{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = (ctx->apiVersion >= VK_API_VERSION_1_2 && deviceVk13)
+            ? static_cast<void*>(&available13)
+            : nullptr,
     };
     VkPhysicalDeviceShaderFloat16Int8Features availableF16Ext{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
@@ -1759,8 +1781,6 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
     } else {
         vkGetPhysicalDeviceFeatures(ctx->physicalDevice, &availableFeatures.features);
     }
-    VkPhysicalDeviceProperties gpuProps{};
-    vkGetPhysicalDeviceProperties(ctx->physicalDevice, &gpuProps);
     const bool supportsWriteWithoutFormat =
         availableFeatures.features.shaderStorageImageWriteWithoutFormat == VK_TRUE;
     const bool supportsExtendedFormats =
@@ -1778,8 +1798,17 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
     enabledFeatures.shaderStorageImageExtendedFormats =
         supportsExtendedFormats ? VK_TRUE : VK_FALSE;
 
+    VkPhysicalDeviceVulkan13Features enabled13{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .shaderIntegerDotProduct =
+            (deviceVk13 && available13.shaderIntegerDotProduct == VK_TRUE) ? VK_TRUE : VK_FALSE,
+    };
     VkPhysicalDeviceVulkan12Features enabled12{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = deviceVk13 ? static_cast<void*>(&enabled13) : nullptr,
+        .storageBuffer8BitAccess =
+            (ctx->apiVersion >= VK_API_VERSION_1_2 && available12.storageBuffer8BitAccess == VK_TRUE)
+                ? VK_TRUE : VK_FALSE,
         .shaderFloat16 = supportsShaderFloat16 ? VK_TRUE : VK_FALSE,
     };
     VkPhysicalDeviceShaderFloat16Int8Features enabledF16Ext{
@@ -1791,12 +1820,10 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
         .pNext = nullptr,
         .samplerYcbcrConversion = VK_TRUE,
     };
-    if (supportsShaderFloat16) {
-        if (ctx->apiVersion >= VK_API_VERSION_1_2) {
-            ycbcrFeatures.pNext = &enabled12;
-        } else if (useF16Extension) {
-            ycbcrFeatures.pNext = &enabledF16Ext;
-        }
+    if (ctx->apiVersion >= VK_API_VERSION_1_2) {
+        ycbcrFeatures.pNext = &enabled12;
+    } else if (supportsShaderFloat16 && useF16Extension) {
+        ycbcrFeatures.pNext = &enabledF16Ext;
     }
 
     std::vector<const char*> enabledExts(std::begin(kRequiredExts), std::end(kRequiredExts));
@@ -2348,6 +2375,40 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
                 }
             }
         }
+        {
+            NpuUpscaler::setSubmitHook(npuSubmitHook);
+            const bool npuRequested = g_npuUpscale.load(std::memory_order_acquire);
+            std::string npuDir;
+            {
+                std::lock_guard<std::mutex> lock(g_npuDirMutex);
+                npuDir = g_npuFsr4Dir;
+            }
+            if (npuRequested) {
+                const bool outputEligible =
+                    !resources->hdrPassthrough &&
+                    resources->presentWidth == 1920 && resources->presentHeight == 1080 &&
+                    resources->presentVkFormat == VK_FORMAT_R8G8B8A8_UNORM;
+                if (!outputEligible || npuDir.empty()) {
+                    LOGW("NPU upscale skipped: output=%ux%u fmt=%d hdr=%d dir=%s",
+                         resources->presentWidth, resources->presentHeight,
+                         static_cast<int>(resources->presentVkFormat),
+                         static_cast<int>(resources->hdrPassthrough),
+                         npuDir.empty() ? "<empty>" : npuDir.c_str());
+                } else {
+                    NpuUpscaler::VulkanInfo info{};
+                    info.instance = g_vk->instance;
+                    info.physicalDevice = g_vk->physicalDevice;
+                    info.device = g_vk->device;
+                    info.queue = g_vk->queue;
+                    info.queueFamilyIndex = g_vk->queueFamilyIndex;
+                    info.instanceProcAddr = g_vk->instanceProcAddr;
+                    info.deviceProcAddr = g_vk->deviceProcAddr;
+                    if (!NpuUpscaler::configure(info, npuDir)) {
+                        LOGW("NPU upscale requested but FSR4 Lite NPU is unavailable; using GPU upscaler");
+                    }
+                }
+            }
+        }
         if (decoderDesc.width > 0 && streamWidth > 0) {
             resources->srcUvScaleX = std::min(
                 1.0F,
@@ -2695,9 +2756,11 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
                                               1'000'000'000ULL, "bootstrap cleanup");
         }
         if (vkIdle) {
+            NpuUpscaler::shutdown();
             g_vk.reset();
         } else {
             LOGW("bootstrap cleanup: GPU stalled; leaking Vulkan device");
+            NpuUpscaler::abandon();
             g_vk.release();
         }
         g_contextBootState.store(ContextBootState::kFailed, std::memory_order_release);
@@ -2796,9 +2859,11 @@ void reset(int64_t sessionId) {
                                           1'000'000'000ULL, "reset");
     }
     if (vkIdle) {
+        NpuUpscaler::shutdown();
         g_vk.reset();
     } else {
         LOGW("reset: GPU stalled; leaking Vulkan device");
+        NpuUpscaler::abandon();
         g_vk.release();
     }
     g_probeState.store(ProbeState::kUninitialized, std::memory_order_release);
@@ -2850,6 +2915,19 @@ void setUpscaler(int32_t upscaler) {
     const int32_t prev = g_upscaler.exchange(clamped, std::memory_order_acq_rel);
     if (prev != clamped) {
         LOGI("setUpscaler: %d -> %d (effective on next bootstrap)", prev, clamped);
+    }
+}
+
+void setNpuUpscale(bool enabled, const char* fsr4Dir) {
+    const bool prev = g_npuUpscale.exchange(enabled, std::memory_order_acq_rel);
+    std::string dir = fsr4Dir != nullptr ? fsr4Dir : "";
+    {
+        std::lock_guard<std::mutex> lock(g_npuDirMutex);
+        g_npuFsr4Dir = dir;
+    }
+    if (prev != enabled || enabled) {
+        LOGI("setNpuUpscale: enabled=%d dir=%s (effective on next bootstrap)",
+             static_cast<int>(enabled), dir.empty() ? "<empty>" : dir.c_str());
     }
 }
 
@@ -4068,6 +4146,87 @@ bool upscaleImageFromLocked(VkImage srcImage,
         g_context->vkFormat == g_context->presentVkFormat &&
         g_context->width == g_context->presentWidth &&
         g_context->height == g_context->presentHeight;
+    // 原画 1:1 仍优先走直拷；否则在独立上采样命令中尝试 FSR4 Lite NPU 同步路径。
+    if (!fused && !useCopy && NpuUpscaler::isConfigured() &&
+        NpuUpscaler::isEligible(g_context->width, g_context->height, g_context->vkFormat,
+                                g_context->presentWidth, g_context->presentHeight,
+                                g_context->presentVkFormat, g_context->hdrPassthrough) &&
+        ensureUpscaleObjectsLocked()) {
+        VkDevice npuDevice = g_vk->device;
+        VkCommandBuffer npuCmd = g_context->upscaleCmd;
+        VkFence npuFence = g_context->upscaleFence;
+        vkResetCommandBuffer(npuCmd, 0);
+        vkResetFences(npuDevice, 1, &npuFence);
+        VkCommandBufferBeginInfo npuBi{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .pNext = nullptr,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            .pInheritanceInfo = nullptr,
+        };
+        vkBeginCommandBuffer(npuCmd, &npuBi);
+        const bool npuRecorded = NpuUpscaler::recordUpscale(
+            npuCmd,
+            srcImage, srcView, g_context->vkFormat,
+            g_context->width, g_context->height, externalSource,
+            g_context->interpOutputImage, g_context->interpOutputView, g_context->presentVkFormat,
+            g_context->presentWidth, g_context->presentHeight);
+        if (npuRecorded && vkEndCommandBuffer(npuCmd) == VK_SUCCESS) {
+            VkSubmitInfo npuSi{
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .pNext = nullptr,
+                .waitSemaphoreCount = 0,
+                .pWaitSemaphores = nullptr,
+                .pWaitDstStageMask = nullptr,
+                .commandBufferCount = 1,
+                .pCommandBuffers = &npuCmd,
+                .signalSemaphoreCount = 0,
+                .pSignalSemaphores = nullptr,
+            };
+            VkResult npuSubmit = VK_SUCCESS;
+            {
+                std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+                npuSubmit = vkQueueSubmit(g_vk->queue, 1, &npuSi, npuFence);
+            }
+            if (npuSubmit == VK_SUCCESS) {
+                const auto npuT0 = std::chrono::steady_clock::now();
+                VkResult npuWait = VK_TIMEOUT;
+                if (cancelFlag == nullptr) {
+                    npuWait = vkWaitForFences(npuDevice, 1, &npuFence, VK_TRUE, 1'000'000'000ULL);
+                } else {
+                    const auto npuDeadline = npuT0 + std::chrono::seconds(1);
+                    while (!cancelFlag->load(std::memory_order_acquire)) {
+                        npuWait = vkWaitForFences(npuDevice, 1, &npuFence, VK_TRUE, 10'000'000ULL);
+                        if (npuWait == VK_SUCCESS || npuWait != VK_TIMEOUT) break;
+                        if (std::chrono::steady_clock::now() >= npuDeadline) break;
+                    }
+                    if (cancelFlag->load(std::memory_order_acquire)) {
+                        if (outWaitMs != nullptr) {
+                            *outWaitMs = elapsedMs(npuT0, std::chrono::steady_clock::now());
+                        }
+                        return false;
+                    }
+                }
+                const int64_t npuWaitMs = elapsedMs(npuT0, std::chrono::steady_clock::now());
+                if (npuWait == VK_SUCCESS) {
+                    if (outWaitMs != nullptr) {
+                        *outWaitMs = npuWaitMs;
+                    }
+                    if (logThisFrame || (npuWaitMs >= 4 && shouldLogSlowEvent())) {
+                        LOGI("stage3.3u: upscale ok wait=%lldms src=%ux%u dst=%ux%u upscaler=npu",
+                             static_cast<long long>(npuWaitMs),
+                             g_context->width, g_context->height,
+                             g_context->presentWidth, g_context->presentHeight);
+                    }
+                    return true;
+                }
+                LOGW("stage3.3u: NPU upscale fence wait failed res=%d; falling back", npuWait);
+            } else {
+                LOGW("stage3.3u: NPU upscale submit failed res=%d; falling back", npuSubmit);
+            }
+        } else {
+            vkEndCommandBuffer(npuCmd);
+        }
+    }
     const bool upscaleObjectsReady = useSgsr
         ? (g_context->sgsrPipeline != VK_NULL_HANDLE && sets.sgsr != VK_NULL_HANDLE)
         : (g_context->upscalePipeline != VK_NULL_HANDLE &&
@@ -5714,6 +5873,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             validMask = fxResult.validMask & outputMask;
             const bool realFirst = g_presentMode.load(std::memory_order_acquire) == 1;
             if (validMask != 0U && !realFirst && !ctx.realUpscaleEnabled &&
+                !NpuUpscaler::isConfigured() &&
                 !ctx.fxDisabled.load(std::memory_order_acquire)) {
                 uint32_t firstBit = 0;
                 for (uint32_t bit = 0; bit < FX_MAX_OUTPUTS; ++bit) {

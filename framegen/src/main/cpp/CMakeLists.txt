@@ -66,11 +66,17 @@ add_library(moonlight-framegen SHARED
     pyrowave_vulkan_decoder.cpp
     pyrowave_dynamic_hdr.cpp
     fsr_upscaler.cpp
+    npu_upscaler.cpp
+    npu/fsr412_lite.c
+    npu/fsr4_qnn.c
     frayxel_glue.cpp
     frayxel/vk.cpp
     "${LSFGVK_ROOT}/src/config/config.cpp"
     "${LSFGVK_ROOT}/src/extract/extract.cpp"
     "${LSFGVK_ROOT}/src/extract/trans.cpp")
+
+target_compile_definitions(moonlight-framegen PRIVATE NX_FSR4_NPU=1)
+target_include_directories(moonlight-framegen PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/npu")
 
 # Frayxel（MIT，来自 Frayxel-Frame-Generation，经 peanuts-native/xiaomiao 适配）
 # 以 VK_NO_PROTOTYPES 编译，所有 Vulkan 调用通过线程本地的 fx_vk_host 表转发。
@@ -151,6 +157,8 @@ framegen_compile_shader(rgba_sgsr_upscale10a2)
 framegen_compile_shader(rgba_copy)
 framegen_compile_shader(rgba_copy16f)
 framegen_compile_shader(rgba_copy10a2)
+framegen_compile_shader(fsr4_npu_input)
+framegen_compile_shader(fsr4_npu_output)
 
 target_include_directories(moonlight-framegen PRIVATE "${SHADER_GEN_DIR}")
 
@@ -166,7 +174,9 @@ target_link_libraries(moonlight-framegen PRIVATE
     dxbc
     ${android-lib}
     ${log-lib}
-    ${nativewindow-lib})
+    ${nativewindow-lib}
+    dl
+    m)
 
 # 隐藏符号默认；只导出 JNI_OnLoad + Java_* 入口（在 jni_bridge.cpp 里显式 JNIEXPORT）。
 set_target_properties(moonlight-framegen PROPERTIES

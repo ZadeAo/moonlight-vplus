@@ -3631,7 +3631,7 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         )
     }
 
-    private fun applyFramegenNativeConfig(config: FramegenRuntimeConfig) {
+    private fun applyFramegenNativeConfig(config: FramegenRuntimeConfig, npuDir: String?) {
         FramegenInterceptor.configureEngine(
             config.engine,
             config.frayxelMultiplier,
@@ -3639,6 +3639,7 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             config.frayxelAsync
         )
         FramegenInterceptor.configureUpscaler(config.upscaler)
+        FramegenInterceptor.configureNpuUpscale(config.npuUpscale, npuDir)
         FramegenInterceptor.configureOutputScale(config.outputScalePercent)
         config.losslessDllPath?.let { FramegenInterceptor.configureLosslessDllPath(it) }
         FramegenInterceptor.configureHdrMode(config.inputHdrMode, config.inputHdrFullRange)
@@ -3665,7 +3666,12 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             }
             val startedAtMs = SystemClock.uptimeMillis()
             FramegenInterceptor.nativeResetFrameCounter(sessionId)
-            applyFramegenNativeConfig(config)
+            val npuDir = if (config.npuUpscale) {
+                com.limelight.framegen.NpuAssets.ensureExtracted(applicationContext)
+            } else {
+                null
+            }
+            applyFramegenNativeConfig(config, npuDir)
             FramegenInterceptor.configureOutputSurface(outputSurface)
             val ok = FramegenInterceptor.prewarmContext(prefConfig.width, prefConfig.height)
             if (framegenSurfaceGeneration.get() == generation) {

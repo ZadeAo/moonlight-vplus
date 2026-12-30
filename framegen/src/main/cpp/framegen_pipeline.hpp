@@ -41,6 +41,7 @@ void setEngineConfig(int32_t engine,
                      int32_t frayxelMode,
                      bool frayxelAsync = false);
 void setUpscaler(int32_t upscaler);
+void setNpuUpscale(bool enabled, const char* fsr4Dir);
 void setOutputScalePercent(int32_t percent);
 void setHdrMode(int32_t mode, bool fullRange);
 void setOutputFrameRate(int32_t fps);

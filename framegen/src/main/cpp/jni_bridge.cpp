@@ -217,6 +217,19 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeSetUpscaler(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_framegen_FramegenInterceptor_nativeSetNpuUpscale(
+        JNIEnv *env, jclass /* clazz */, jboolean enabled, jstring jFsr4Dir) {
+    const char* dir = nullptr;
+    if (jFsr4Dir != nullptr) {
+        dir = env->GetStringUTFChars(jFsr4Dir, nullptr);
+    }
+    FramegenPipeline::setNpuUpscale(enabled == JNI_TRUE, dir);
+    if (dir != nullptr) {
+        env->ReleaseStringUTFChars(jFsr4Dir, dir);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativeSetOutputScalePercent(
         JNIEnv * /*env*/, jclass /* clazz */, jint percent) {
     FramegenPipeline::setOutputScalePercent(static_cast<int32_t>(percent));

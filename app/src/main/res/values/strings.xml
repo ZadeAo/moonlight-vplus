@@ -1588,6 +1588,8 @@
     <string name="summary_framegen_output_scale">Upscale the final frames submitted to the SurfaceView above the stream resolution; 100%% disables enhancement. Higher values look sharper but use more GPU and memory. Applies on next stream start.</string>
     <string name="title_framegen_upscaler">Upscaler</string>
     <string name="summary_framegen_upscaler">Algorithm used to upscale generated frames to the presentation resolution.</string>
+    <string name="title_framegen_npu_upscale">Use NPU upscaling</string>
+    <string name="summary_framegen_npu_upscale">Run FSR 4.1 Lite super resolution on the Qualcomm HTP NPU for interpolated frames (SDR, 1920x1080 output). Falls back to the GPU upscaler when unavailable.</string>
     <string name="framegen_upscaler_fsr1">FSR 1.0 (EASU + RCAS)</string>
     <string name="framegen_upscaler_sgsr">SGSR 1 (Snapdragon GSR)</string>
     <string name="framegen_quality_performance">Performance (25%, recommended)</string>
