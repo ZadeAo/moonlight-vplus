@@ -71,7 +71,25 @@ if not exist "%APK%" (
     exit /b 1
 )
 
-set "OUT=%PARENT%\moonlight-vplus-release.apk"
+set "BUILD_TIME="
+for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "Get-Date -Format 'yyyyMMdd-HHmmss'"`) do set "BUILD_TIME=%%I"
+if not defined BUILD_TIME (
+    echo [ERROR] Failed to get build timestamp.
+    exit /b 1
+)
+
+set "GIT_HASH="
+for /f "usebackq delims=" %%I in (`git rev-parse --short^=8 HEAD 2^>nul`) do set "GIT_HASH=%%I"
+set "GIT_TAG="
+for /f "usebackq delims=" %%I in (`git describe --tags --exact-match HEAD 2^>nul`) do set "GIT_TAG=%%I"
+if defined GIT_TAG set "GIT_TAG=%GIT_TAG:/=-%"
+
+set "OUT_NAME=moonlight-vplus-release"
+if defined GIT_TAG set "OUT_NAME=%OUT_NAME%-%GIT_TAG%"
+if defined GIT_HASH set "OUT_NAME=%OUT_NAME%-%GIT_HASH%"
+set "OUT_NAME=%OUT_NAME%-%BUILD_TIME%.apk"
+
+set "OUT=%PARENT%\%OUT_NAME%"
 copy /y "%APK%" "%OUT%" >nul
 if errorlevel 1 (
     echo [ERROR] Failed to copy APK to "%OUT%"
