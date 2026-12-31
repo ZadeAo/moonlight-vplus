@@ -7,20 +7,36 @@ import kotlin.math.roundToInt
 object FramegenSettings {
     const val PREF_ENABLED = "checkbox_framegen_enabled"
     const val PREF_ADAPTIVE_ENABLED = "checkbox_framegen_adaptive_enabled"
+    const val PREF_RATE_MODE = "list_framegen_rate_mode"
+    const val PREF_ADAPTIVE_PTS_ENABLED = "checkbox_framegen_adaptive_pts_enabled"
+    const val PREF_ADAPTIVE_TARGET_FPS = "seekbar_framegen_adaptive_target_fps"
+    const val PREF_PACING_MODE = "list_framegen_pacing_mode"
+    const val PREF_INPUT_JITTER_BUFFER = "list_framegen_input_jitter_buffer"
+    const val PREF_DYNAMIC_WINDOW_S = "seekbar_framegen_dynamic_window_s"
+    const val PREF_DYNAMIC_PERCENTILE = "seekbar_framegen_dynamic_percentile"
+    const val PREF_DYNAMIC_MAX_DELAY_MS = "seekbar_framegen_dynamic_max_delay_ms"
     const val PREF_ENGINE = "list_framegen_engine"
     const val PREF_FRAYXEL_MULTIPLIER = "list_framegen_frayxel_multiplier"
     const val PREF_FRAYXEL_MODE = "list_framegen_frayxel_mode"
     const val PREF_FRAYXEL_ASYNC = "checkbox_framegen_frayxel_async"
     const val PREF_QUALITY_PRESET = "list_framegen_quality_preset"
     const val PREF_UPSCALER = "list_framegen_upscaler"
+    const val PREF_NPU_UPSCALE = "checkbox_framegen_npu_upscale"
     const val PREF_OUTPUT_SCALE = "list_framegen_output_scale"
     const val PREF_INTERNAL_WIDTH = "seekbar_framegen_internal_width"
     const val PREF_SLOW_THRESHOLD_MS = "seekbar_framegen_slow_threshold_ms"
+    const val PREF_CADENCE_BREAK_MS = "seekbar_framegen_cadence_break_ms"
     const val PREF_PRESENT_REAL_FIRST = "checkbox_framegen_present_real_first"
     const val PREF_LOSSLESS_DLL_STAGED_PATH = "pref_framegen_lossless_dll_staged_path"
 
     const val ENGINE_FRAYXEL = "frayxel"
     const val ENGINE_LSFG = "lsfg"
+
+    const val RATE_MODE_FIXED = "fixed"
+    const val RATE_MODE_ADAPTIVE = "adaptive"
+
+    const val PACING_MODE_FIXED = "fixed"
+    const val PACING_MODE_DYNAMIC = "dynamic"
 
     const val FRAYXEL_MODE_STANDARD = "standard"
     const val FRAYXEL_MODE_BALANCED = "balanced"
@@ -46,6 +62,16 @@ object FramegenSettings {
     const val OUTPUT_SCALE_200 = 200
     const val DEFAULT_OUTPUT_SCALE_PERCENT = OUTPUT_SCALE_100
     const val DEFAULT_SLOW_THRESHOLD_MS = 18
+    const val DEFAULT_ADAPTIVE_TARGET_FPS = 120
+    const val MIN_ADAPTIVE_TARGET_FPS = 30
+    const val MAX_ADAPTIVE_TARGET_FPS = 240
+    const val DEFAULT_CADENCE_BREAK_MS = 60
+    const val MAX_CADENCE_BREAK_MS = 240
+    const val DEFAULT_DYNAMIC_WINDOW_S = 30
+    const val MAX_DYNAMIC_WINDOW_S = 300
+    const val DEFAULT_DYNAMIC_PERCENTILE = 95
+    const val DEFAULT_DYNAMIC_MAX_DELAY_MS = 100
+    const val MAX_DYNAMIC_MAX_DELAY_MS = 1000
     const val DEFAULT_PRESENT_QUEUE_MAX = 2
     const val MAX_CAPTURE_PIXELS = 2560 * 2560
 
@@ -64,6 +90,67 @@ object FramegenSettings {
 
     fun isAdaptiveEnabled(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(PREF_ADAPTIVE_ENABLED, false)
+
+    /** 帧生成模式：固定倍率或自适应目标帧率（二选一）。兼容旧版自适应开关。 */
+    fun rateMode(prefs: SharedPreferences): String {
+        val stored = prefs.getString(PREF_RATE_MODE, null)
+        if (stored == RATE_MODE_FIXED || stored == RATE_MODE_ADAPTIVE) {
+            return stored
+        }
+        return if (prefs.getBoolean(PREF_ADAPTIVE_PTS_ENABLED, false)) {
+            RATE_MODE_ADAPTIVE
+        } else {
+            RATE_MODE_FIXED
+        }
+    }
+
+    fun migrateLegacyRateMode(prefs: SharedPreferences) {
+        if (prefs.getString(PREF_RATE_MODE, null) == null &&
+            prefs.getBoolean(PREF_ADAPTIVE_PTS_ENABLED, false)
+        ) {
+            prefs.edit().putString(PREF_RATE_MODE, RATE_MODE_ADAPTIVE).apply()
+        }
+    }
+
+    /** 自适应非均匀插帧：按真实输入 PTS 动态计算生成数量和插值相位。 */
+    fun isAdaptivePtsEnabled(prefs: SharedPreferences): Boolean =
+        rateMode(prefs) == RATE_MODE_ADAPTIVE
+
+    fun adaptiveTargetFps(prefs: SharedPreferences): Int =
+        prefs.getInt(PREF_ADAPTIVE_TARGET_FPS, DEFAULT_ADAPTIVE_TARGET_FPS)
+            .coerceIn(MIN_ADAPTIVE_TARGET_FPS, MAX_ADAPTIVE_TARGET_FPS)
+
+    /** 帧生成输入抖动缓冲：0=最低延迟+重同步，1/2=额外缓冲 1/2 个输入帧。 */
+    fun inputJitterBufferFrames(prefs: SharedPreferences): Int =
+        prefs.getString(PREF_INPUT_JITTER_BUFFER, null)
+            ?.toIntOrNull()
+            ?.coerceIn(0, 2)
+            ?: 0
+
+    /** 插帧节奏控制模式：固定延迟（沿用输入抖动缓冲）或动态延迟（窗口抖动分位）。 */
+    fun pacingMode(prefs: SharedPreferences): String {
+        val stored = prefs.getString(PREF_PACING_MODE, null)
+        return if (stored == PACING_MODE_DYNAMIC) PACING_MODE_DYNAMIC else PACING_MODE_FIXED
+    }
+
+    fun isDynamicPacing(prefs: SharedPreferences): Boolean =
+        pacingMode(prefs) == PACING_MODE_DYNAMIC
+
+    fun dynamicWindowSeconds(prefs: SharedPreferences): Int =
+        prefs.getInt(PREF_DYNAMIC_WINDOW_S, DEFAULT_DYNAMIC_WINDOW_S)
+            .coerceIn(0, MAX_DYNAMIC_WINDOW_S)
+
+    fun dynamicPercentile(prefs: SharedPreferences): Int =
+        prefs.getInt(PREF_DYNAMIC_PERCENTILE, DEFAULT_DYNAMIC_PERCENTILE)
+            .coerceIn(0, 100)
+
+    fun dynamicMaxDelayMs(prefs: SharedPreferences): Int =
+        prefs.getInt(PREF_DYNAMIC_MAX_DELAY_MS, DEFAULT_DYNAMIC_MAX_DELAY_MS)
+            .coerceIn(0, MAX_DYNAMIC_MAX_DELAY_MS)
+
+    fun cadenceBreakMs(prefs: SharedPreferences): Int =
+        prefs.getInt(PREF_CADENCE_BREAK_MS, DEFAULT_CADENCE_BREAK_MS)
+            .coerceIn(0, MAX_CADENCE_BREAK_MS)
 
     fun engine(prefs: SharedPreferences): String =
         prefs.getString(PREF_ENGINE, ENGINE_FRAYXEL)
@@ -96,6 +183,10 @@ object FramegenSettings {
         prefs.getString(PREF_UPSCALER, null)
             ?.takeIf { it == UPSCALER_FSR1 || it == UPSCALER_SGSR }
             ?: UPSCALER_FSR1
+
+    /** 尝试在 Qualcomm HTP NPU 上运行 FSR 4.1 Lite 超分（仅 1080p SDR 插帧帧生效）。 */
+    fun npuUpscale(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(PREF_NPU_UPSCALE, false)
 
     /** 画质增强：最终提交给 SurfaceView 前的输出分辨率相对串流分辨率的百分比。 */
     fun outputScalePercent(prefs: SharedPreferences): Int =

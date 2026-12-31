@@ -41,14 +41,22 @@ void setEngineConfig(int32_t engine,
                      int32_t frayxelMode,
                      bool frayxelAsync = false);
 void setUpscaler(int32_t upscaler);
+void setNpuUpscale(bool enabled, const char* fsr4Dir);
 void setOutputScalePercent(int32_t percent);
 void setHdrMode(int32_t mode, bool fullRange);
 void setOutputFrameRate(int32_t fps);
+void setAdaptivePtsEnabled(bool enabled);
+void setInputJitterBuffer(int32_t frames);
+void setFramegenPacing(int32_t mode,
+                       int32_t windowSeconds,
+                       int32_t percentile,
+                       int32_t maxDelayMs);
 void setTuningConfig(int32_t internalWidth,
                      int32_t presentMode,
                      int32_t slowLsfgThresholdMs,
                      int32_t presentQueueMax,
-                     bool allowHighInputBypass);
+                     bool allowHighInputBypass,
+                     int32_t cadenceBreakMs = 60);
 void setOutputWindow(ANativeWindow* nativeWindow);
 
 } // namespace FramegenPipeline

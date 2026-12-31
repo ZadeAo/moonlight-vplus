@@ -14,7 +14,8 @@ class FramegenAdaptiveController {
         val internalWidth: Int,
         val presentMode: Int,
         val slowFrameThresholdMs: Int,
-        val presentQueueMax: Int
+        val presentQueueMax: Int,
+        val cadenceBreakMs: Int
     )
 
     private enum class Mode {
@@ -190,7 +191,8 @@ class FramegenAdaptiveController {
             presentMode,
             slowFrameThresholdMs,
             presentQueueMax,
-            currentConfig.allowAdaptiveWithoutDoubling
+            currentConfig.allowAdaptiveWithoutDoubling,
+            currentConfig.cadenceBreakMs
         )
 
         val previousMode = mode

@@ -217,6 +217,19 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeSetUpscaler(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_framegen_FramegenInterceptor_nativeSetNpuUpscale(
+        JNIEnv *env, jclass /* clazz */, jboolean enabled, jstring jFsr4Dir) {
+    const char* dir = nullptr;
+    if (jFsr4Dir != nullptr) {
+        dir = env->GetStringUTFChars(jFsr4Dir, nullptr);
+    }
+    FramegenPipeline::setNpuUpscale(enabled == JNI_TRUE, dir);
+    if (dir != nullptr) {
+        env->ReleaseStringUTFChars(jFsr4Dir, dir);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativeSetOutputScalePercent(
         JNIEnv * /*env*/, jclass /* clazz */, jint percent) {
     FramegenPipeline::setOutputScalePercent(static_cast<int32_t>(percent));
@@ -237,16 +250,40 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeSetOutputFrameRate(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_framegen_FramegenInterceptor_nativeSetAdaptivePtsEnabled(
+        JNIEnv * /*env*/, jclass /* clazz */, jboolean enabled) {
+    FramegenPipeline::setAdaptivePtsEnabled(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_framegen_FramegenInterceptor_nativeSetInputJitterBuffer(
+        JNIEnv * /*env*/, jclass /* clazz */, jint frames) {
+    FramegenPipeline::setInputJitterBuffer(static_cast<int32_t>(frames));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_framegen_FramegenInterceptor_nativeSetFramegenPacing(
+        JNIEnv * /*env*/, jclass /* clazz */,
+        jint mode, jint windowSeconds, jint percentile, jint maxDelayMs) {
+    FramegenPipeline::setFramegenPacing(
+        static_cast<int32_t>(mode),
+        static_cast<int32_t>(windowSeconds),
+        static_cast<int32_t>(percentile),
+        static_cast<int32_t>(maxDelayMs));
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativeSetTuningConfig(
         JNIEnv * /*env*/, jclass /* clazz */,
         jint internalWidth, jint presentMode, jint slowLsfgThresholdMs, jint presentQueueMax,
-        jboolean allowHighInputBypass) {
+        jboolean allowHighInputBypass, jint cadenceBreakMs) {
     FramegenPipeline::setTuningConfig(
         static_cast<int32_t>(internalWidth),
         static_cast<int32_t>(presentMode),
         static_cast<int32_t>(slowLsfgThresholdMs),
         static_cast<int32_t>(presentQueueMax),
-        allowHighInputBypass == JNI_TRUE);
+        allowHighInputBypass == JNI_TRUE,
+        static_cast<int32_t>(cadenceBreakMs));
 }
 
 extern "C" JNIEXPORT void JNICALL

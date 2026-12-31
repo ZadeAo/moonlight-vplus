@@ -137,6 +137,16 @@ class FramegenInterceptor {
         }
 
         @JvmStatic
+        fun configureNpuUpscale(enabled: Boolean, fsr4Dir: String?) {
+            if (!isAvailable()) return
+            try {
+                nativeSetNpuUpscale(enabled, if (enabled) fsr4Dir else null)
+            } catch (t: Throwable) {
+                Log.w(TAG, "failed to configure NPU upscaler", t)
+            }
+        }
+
+        @JvmStatic
         fun configureOutputScale(percent: Int) {
             if (!isAvailable()) return
             try {
@@ -168,12 +178,54 @@ class FramegenInterceptor {
         }
 
         @JvmStatic
+        fun configureAdaptivePts(enabled: Boolean) {
+            if (!isAvailable()) return
+            try {
+                nativeSetAdaptivePtsEnabled(enabled)
+            } catch (t: Throwable) {
+                Log.w(TAG, "failed to configure adaptive PTS frame generation", t)
+            }
+        }
+
+        @JvmStatic
+        fun configureInputJitterBuffer(frames: Int) {
+            if (!isAvailable()) return
+            try {
+                nativeSetInputJitterBuffer(frames.coerceIn(0, 2))
+            } catch (t: Throwable) {
+                Log.w(TAG, "failed to configure input jitter buffer", t)
+            }
+        }
+
+        /** 插帧节奏控制：mode 0=固定延迟，1=动态延迟（窗口抖动分位，最大延迟封顶）。 */
+        @JvmStatic
+        fun configureFramegenPacing(
+            pacingMode: String?,
+            windowSeconds: Int,
+            percentile: Int,
+            maxDelayMs: Int
+        ) {
+            if (!isAvailable()) return
+            try {
+                nativeSetFramegenPacing(
+                    if (pacingMode == "dynamic") 1 else 0,
+                    windowSeconds.coerceIn(0, 300),
+                    percentile.coerceIn(0, 100),
+                    maxDelayMs.coerceIn(0, 1000)
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "failed to configure framegen pacing", t)
+            }
+        }
+
+        @JvmStatic
         fun configureTuning(
             internalWidth: Int,
             presentMode: Int,
             slowLsfgThresholdMs: Int,
             presentQueueMax: Int,
-            allowHighInputBypass: Boolean = false
+            allowHighInputBypass: Boolean = false,
+            cadenceBreakMs: Int = 60
         ) {
             if (!isAvailable()) return
             try {
@@ -182,7 +234,8 @@ class FramegenInterceptor {
                     if (presentMode == 1) 1 else 0,
                     slowLsfgThresholdMs.coerceIn(0, 100),
                     presentQueueMax.coerceIn(1, 12),
-                    allowHighInputBypass
+                    allowHighInputBypass,
+                    cadenceBreakMs.coerceIn(0, 240)
                 )
             } catch (t: Throwable) {
                 Log.w(TAG, "failed to configure framegen tuning", t)
@@ -350,6 +403,9 @@ class FramegenInterceptor {
         private external fun nativeSetUpscaler(upscaler: Int)
 
         @JvmStatic
+        private external fun nativeSetNpuUpscale(enabled: Boolean, fsr4Dir: String?)
+
+        @JvmStatic
         private external fun nativeSetOutputScalePercent(percent: Int)
 
         @JvmStatic
@@ -359,12 +415,27 @@ class FramegenInterceptor {
         private external fun nativeSetOutputFrameRate(fps: Int)
 
         @JvmStatic
+        private external fun nativeSetAdaptivePtsEnabled(enabled: Boolean)
+
+        @JvmStatic
+        private external fun nativeSetInputJitterBuffer(frames: Int)
+
+        @JvmStatic
+        private external fun nativeSetFramegenPacing(
+            mode: Int,
+            windowSeconds: Int,
+            percentile: Int,
+            maxDelayMs: Int
+        )
+
+        @JvmStatic
         private external fun nativeSetTuningConfig(
             internalWidth: Int,
             presentMode: Int,
             slowLsfgThresholdMs: Int,
             presentQueueMax: Int,
-            allowHighInputBypass: Boolean
+            allowHighInputBypass: Boolean,
+            cadenceBreakMs: Int
         )
 
         @JvmStatic

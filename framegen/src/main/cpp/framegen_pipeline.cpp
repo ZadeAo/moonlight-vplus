@@ -1,7 +1,9 @@
 #include "framegen_pipeline.hpp"
 
 #include <android/data_space.h>
+#include <android/looper.h>
 #include <android/log.h>
+#include <android/surface_control.h>
 #include <volk.h>
 #include <vulkan/vulkan_core.h>
 
@@ -10,6 +12,7 @@
 #include "extract/extract.hpp"
 #include "extract/trans.hpp"
 #include "fsr_upscaler.hpp"
+#include "npu_upscaler.hpp"
 #include "frayxel_rt_vk.h"
 
 extern "C" int frayxel_vk_host_bind(VkDevice dev, VkInstance instance,
@@ -23,6 +26,7 @@ extern "C" int frayxel_vk_host_bind(VkDevice dev, VkInstance instance,
 #include "pyrowave_yuv_to_rgba16f.comp.spv.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -30,12 +34,17 @@ extern "C" int frayxel_vk_host_bind(VkDevice dev, VkInstance instance,
 #include <cstdlib>
 #include <deque>
 #include <dlfcn.h>
+#include <cstdio>
 #include <cstring>
+#include <sched.h>
+#include <unistd.h>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #define LOG_TAG "Framegen"
@@ -65,16 +74,45 @@ constexpr int32_t kUpscalerSgsr = 1;
 // Frayxel 异步双槽：采集线程只提交 GPU 录制任务，独立消费线程等待 fence、retire 并上采样/上屏。
 // 开关关闭时使用原有同步单槽路径；开启时输出帧副本固定为 2 套，不随运行时间增长。
 constexpr int kFrayxelAsyncSlots = 2;
+// 异步超分真实帧输出池：2 个 slot 在 OnComplete 延迟时会频繁撞租约，扩到 4 槽
+// 将同一 AHB 的复用间隔从 2 个输入帧(≈66ms)提高到 4 个(≈132ms)。
+constexpr uint32_t kRealOutputSlots = 4;
 
 struct FrayxelAsyncJob {
     uint32_t slot{0};
+    uint32_t realOutputIndex{0};
     uint32_t validMask{0};
     uint32_t multiplier{2};
     uint64_t sourceFrame{0};
+    // 当前解码帧时间戳与和上一帧的间隔（CLOCK_MONOTONIC ns，0 表示未知）。
+    int64_t frameTimestampNs{0};
+    int64_t frameIntervalNs{0};
     bool staged{false};
     bool submittedOk{false};
     bool bypassFramegen{false};
     bool logThisFrame{false};
+    // 自适应非均匀插帧：按真实输入 PTS 计算的每个生成帧相位（0,1），与 validMask 位一一对应。
+    bool adaptivePacing{false};
+    bool ptsSlotScheduling{false};
+    std::array<float, FX_MAX_OUTPUTS> interpPhases{};
+};
+
+// NPU 异步上采样流水线的展示任务：消费线程只做 GPU 真实帧处理并投递，
+// 由独立工作线程依次完成 NPU 插帧超分与上屏入队，避免阻塞消费线程。
+struct FrayxelPresentJob {
+    uint32_t slot{0};
+    uint32_t validMask{0};
+    uint32_t multiplier{2};
+    uint64_t sourceFrame{0};
+    int64_t frameTimestampNs{0};
+    int64_t frameIntervalNs{0};
+    bool bypassFramegen{false};
+    bool realReady{true};
+    bool logThisFrame{false};
+    uint32_t realOutputIndex{0};
+    bool adaptivePacing{false};
+    bool ptsSlotScheduling{false};
+    std::array<float, FX_MAX_OUTPUTS> interpPhases{};
 };
 
 constexpr int32_t kDataspaceSrgbFull = static_cast<int32_t>(ADATASPACE_SRGB);
@@ -163,6 +201,11 @@ std::mutex g_queueSubmitMutex;
 std::mutex g_enqueueMutex;
 std::atomic<bool> g_gpuTimedOut{false};
 
+VkResult npuSubmitHook(VkQueue queue, const VkSubmitInfo* submit, VkFence fence) {
+    std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+    return vkQueueSubmit(queue, 1, submit, fence);
+}
+
 // 用“空提交 + fence”探测队列是否空闲，避免 vkDeviceWaitIdle/vkQueueWaitIdle
 // 在 GPU/驱动挂死时无限阻塞调用线程（共享 executor 或持 g_contextMutex 的线程）。
 bool waitQueueIdleWithTimeout(VkDevice device,
@@ -217,12 +260,27 @@ bool waitQueueIdleWithTimeout(VkDevice device,
     return idle;
 }
 
+constexpr uint32_t kMaxInterpOutputBuffers = 4;
+constexpr uint32_t kInterpOutputAcquireTimeoutMs = 6;
+
+struct InterpOutputBuffer {
+    AhbPtr ahb;
+    VkImage image{VK_NULL_HANDLE};
+    VkDeviceMemory memory{VK_NULL_HANDLE};
+    VkImageView view{VK_NULL_HANDLE};
+};
+
 struct ContextResources {
     AhbPtr input0;
     AhbPtr input1;
     AhbPtr realOutput;
     AhbPtr realOutput1;
-    AhbPtr interpOutput;
+    AhbPtr realOutput2;
+    AhbPtr realOutput3;
+    uint32_t realOutputSlotCount{2};
+    uint32_t fxRealOutputNext{0};
+    std::array<InterpOutputBuffer, kMaxInterpOutputBuffers> interpOutputs{};
+    uint32_t interpOutputCount{2};
     std::vector<AhbPtr> outputs;
     int32_t contextId{-1};
     uint32_t width{0};
@@ -259,9 +317,14 @@ struct ContextResources {
     VkImage realOutput1Image{VK_NULL_HANDLE};
     VkDeviceMemory realOutput1Memory{VK_NULL_HANDLE};
     VkImageView realOutput1View{VK_NULL_HANDLE};
-    VkImage interpOutputImage{VK_NULL_HANDLE};
-    VkDeviceMemory interpOutputMemory{VK_NULL_HANDLE};
-    VkImageView interpOutputView{VK_NULL_HANDLE};
+    VkImage realOutput2Image{VK_NULL_HANDLE};
+    VkDeviceMemory realOutput2Memory{VK_NULL_HANDLE};
+    VkImageView realOutput2View{VK_NULL_HANDLE};
+    VkImage realOutput3Image{VK_NULL_HANDLE};
+    VkDeviceMemory realOutput3Memory{VK_NULL_HANDLE};
+    VkImageView realOutput3View{VK_NULL_HANDLE};
+    std::atomic<uint32_t> interpOutputNext{0};
+    std::atomic<uint32_t> lastInterpOutputIndex{0};
     VkImage lsfgOutputImage{VK_NULL_HANDLE};
     VkDeviceMemory lsfgOutputMemory{VK_NULL_HANDLE};
     VkImageView lsfgOutputView{VK_NULL_HANDLE};
@@ -272,6 +335,8 @@ struct ContextResources {
     // 画质增强：原始帧先按串流分辨率转成 RGBA，再经所选超分算法放大到 present 尺寸。
     uint32_t streamWidth{0};
     uint32_t streamHeight{0};
+    uint32_t decoderWidth{0};
+    uint32_t decoderHeight{0};
     bool realUpscaleEnabled{false};
     VkImage realSourceImages[kFrayxelAsyncSlots]{};
     VkDeviceMemory realSourceMemories[kFrayxelAsyncSlots]{};
@@ -279,6 +344,10 @@ struct ContextResources {
     VkDescriptorSet realEasuDsSets[kFrayxelAsyncSlots]{};
     VkDescriptorSet realRcasDsSets[kFrayxelAsyncSlots]{};
     VkDescriptorSet realSgsrDsSets[kFrayxelAsyncSlots]{};
+    // 异步真实帧上采样按目标 realOutput 槽位（0..3）使用，binding0 每帧按源输入槽更新。
+    VkDescriptorSet realOutEasuDsSets[kRealOutputSlots]{};
+    VkDescriptorSet realOutRcasDsSets[kRealOutputSlots]{};
+    VkDescriptorSet realOutSgsrDsSets[kRealOutputSlots]{};
 
     // 阶段 3.3a-iii.a：YUV→RGBA compute pipeline（不含 ycbcr conversion；
     // conversion 与 decoder external format 绑定，要等首帧到达后才在 3.3a-iii.b 创建）。
@@ -354,6 +423,29 @@ struct ContextResources {
     double fxOutputCredit{0.0};
     double fxSmoothedIntervalMs{0.0};
 
+    // 自适应非均匀插帧：把真实输入 PTS 映射到目标输出帧率的统一网格。
+    // anchor 为起始输入 PTS，lastTick 为上一帧占用的真实帧网格序号。
+    int64_t adaptivePtsLastNs{0};
+    int64_t adaptivePtsAnchorNs{0};
+    int64_t adaptivePtsLastTick{0};
+    int32_t adaptivePtsTargetFps{0};
+    // 输入到达抖动监测（steady_clock 单调到达时钟，不依赖解码 PTS 是否体现网络晚到）。
+    int64_t adaptiveArrivalLastNs{0};
+    double adaptiveArrivalGapEmaNs{0.0};
+    int64_t adaptiveResyncCooldownUntilNs{0};
+    bool adaptiveArrivalSkipNextGap{false};
+
+    // 动态延迟：最近窗口内的输入抖动样本，用于计算分位延迟并驱动 PTS 输出槽位。
+    struct ArrivalJitterSample {
+        int64_t atNs{0};
+        int64_t jitterNs{0};
+    };
+    std::deque<ArrivalJitterSample> pacingJitterSamples;
+    int64_t pacingJitterLastArrivalNs{0};
+    int64_t pacingJitterLastComputeNs{0};
+    int64_t pacingJitterDelayNs{0};
+    uint64_t pacingConfigGeneration{0};
+
     // Frayxel 可选异步双槽（关闭时全部保持空/不分配，不占额外显存）。
     bool fxAsyncEnabled{false};
     VkImage fxAsyncOutImages[FX_MAX_OUTPUTS]{};
@@ -371,12 +463,26 @@ struct ContextResources {
     std::mutex fxSlotMutex;
     std::condition_variable fxSlotCv;
     bool fxSlotInUse[kFrayxelAsyncSlots]{false, false};
+    std::thread fxPresentThread;
+    std::mutex fxPresentMutex;
+    std::condition_variable fxPresentCv;
+    std::deque<FrayxelPresentJob> fxPresentJobs;
+    std::atomic<bool> fxPresentStop{false};
+    std::atomic<bool> fxPresentReady{false};
+    VkCommandPool fxPresentPool{VK_NULL_HANDLE};
+    VkCommandBuffer fxPresentCmd{VK_NULL_HANDLE};
+    VkFence fxPresentFence{VK_NULL_HANDLE};
 
     ~ContextResources() {
         if (fxAsyncThread.joinable()) {
             fxAsyncStop.store(true, std::memory_order_release);
             fxJobCv.notify_all();
             fxAsyncThread.join();
+        }
+        if (fxPresentThread.joinable()) {
+            fxPresentStop.store(true, std::memory_order_release);
+            fxPresentCv.notify_all();
+            fxPresentThread.join();
         }
         if (ownerDevice != VK_NULL_HANDLE) {
             // 若消费线程曾因 fence 超时提前退出，销毁流/图像前需保证 GPU 已空闲。
@@ -391,7 +497,11 @@ struct ContextResources {
                 input1.release();
                 realOutput.release();
                 realOutput1.release();
-                interpOutput.release();
+                realOutput2.release();
+                realOutput3.release();
+                for (auto& buffer : interpOutputs) {
+                    buffer.ahb.release();
+                }
                 for (auto& output : outputs) {
                     output.release();
                 }
@@ -462,11 +572,19 @@ struct ContextResources {
         if (upscaleFence != VK_NULL_HANDLE) {
             vkDestroyFence(ownerDevice, upscaleFence, nullptr);
         }
+        if (fxPresentFence != VK_NULL_HANDLE) {
+            vkDestroyFence(ownerDevice, fxPresentFence, nullptr);
+        }
         if (dispatchCmd != VK_NULL_HANDLE && ownerCmdPool != VK_NULL_HANDLE) {
             vkFreeCommandBuffers(ownerDevice, ownerCmdPool, 1, &dispatchCmd);
         }
         if (upscaleCmd != VK_NULL_HANDLE && ownerCmdPool != VK_NULL_HANDLE) {
             vkFreeCommandBuffers(ownerDevice, ownerCmdPool, 1, &upscaleCmd);
+        }
+        if (fxPresentPool != VK_NULL_HANDLE) {
+            vkDestroyCommandPool(ownerDevice, fxPresentPool, nullptr);
+            fxPresentPool = VK_NULL_HANDLE;
+            fxPresentCmd = VK_NULL_HANDLE;
         }
         for (auto& cmd : fxAsyncCmds) {
             if (cmd != VK_NULL_HANDLE && ownerCmdPool != VK_NULL_HANDLE) {
@@ -550,8 +668,16 @@ struct ContextResources {
         if (realOutput1View != VK_NULL_HANDLE) {
             vkDestroyImageView(ownerDevice, realOutput1View, nullptr);
         }
-        if (interpOutputView != VK_NULL_HANDLE) {
-            vkDestroyImageView(ownerDevice, interpOutputView, nullptr);
+        if (realOutput2View != VK_NULL_HANDLE) {
+            vkDestroyImageView(ownerDevice, realOutput2View, nullptr);
+        }
+        if (realOutput3View != VK_NULL_HANDLE) {
+            vkDestroyImageView(ownerDevice, realOutput3View, nullptr);
+        }
+        for (auto& buffer : interpOutputs) {
+            if (buffer.view != VK_NULL_HANDLE) {
+                vkDestroyImageView(ownerDevice, buffer.view, nullptr);
+            }
         }
         if (lsfgOutputView != VK_NULL_HANDLE) {
             vkDestroyImageView(ownerDevice, lsfgOutputView, nullptr);
@@ -576,8 +702,16 @@ struct ContextResources {
         if (realOutput1Image != VK_NULL_HANDLE) {
             vkDestroyImage(ownerDevice, realOutput1Image, nullptr);
         }
-        if (interpOutputImage != VK_NULL_HANDLE) {
-            vkDestroyImage(ownerDevice, interpOutputImage, nullptr);
+        if (realOutput2Image != VK_NULL_HANDLE) {
+            vkDestroyImage(ownerDevice, realOutput2Image, nullptr);
+        }
+        if (realOutput3Image != VK_NULL_HANDLE) {
+            vkDestroyImage(ownerDevice, realOutput3Image, nullptr);
+        }
+        for (auto& buffer : interpOutputs) {
+            if (buffer.image != VK_NULL_HANDLE) {
+                vkDestroyImage(ownerDevice, buffer.image, nullptr);
+            }
         }
         if (lsfgOutputImage != VK_NULL_HANDLE) {
             vkDestroyImage(ownerDevice, lsfgOutputImage, nullptr);
@@ -602,8 +736,16 @@ struct ContextResources {
         if (realOutput1Memory != VK_NULL_HANDLE) {
             vkFreeMemory(ownerDevice, realOutput1Memory, nullptr);
         }
-        if (interpOutputMemory != VK_NULL_HANDLE) {
-            vkFreeMemory(ownerDevice, interpOutputMemory, nullptr);
+        if (realOutput2Memory != VK_NULL_HANDLE) {
+            vkFreeMemory(ownerDevice, realOutput2Memory, nullptr);
+        }
+        if (realOutput3Memory != VK_NULL_HANDLE) {
+            vkFreeMemory(ownerDevice, realOutput3Memory, nullptr);
+        }
+        for (auto& buffer : interpOutputs) {
+            if (buffer.memory != VK_NULL_HANDLE) {
+                vkFreeMemory(ownerDevice, buffer.memory, nullptr);
+            }
         }
         if (lsfgOutputMemory != VK_NULL_HANDLE) {
             vkFreeMemory(ownerDevice, lsfgOutputMemory, nullptr);
@@ -623,10 +765,30 @@ std::atomic<int32_t> g_framegenEngine{kEngineLsfg};
 std::atomic<int32_t> g_frayxelMultiplier{2};
 std::atomic<int32_t> g_frayxelMode{0};
 std::atomic<bool> g_frayxelAsync{false};
+std::atomic<bool> g_adaptivePtsEnabled{false};
+std::atomic<int32_t> g_inputJitterBufferFrames{0};
+std::atomic<int64_t> g_inputJitterBufferExtraNs{0};
+std::atomic<int64_t> g_inputJitterBufferDelayNs{0};
+std::atomic<int32_t> g_framegenPacingMode{0}; // 0=固定延迟，1=动态延迟
+std::atomic<int32_t> g_dynamicJitterWindowSec{30};
+std::atomic<int32_t> g_dynamicJitterPercentile{95};
+std::atomic<int32_t> g_dynamicJitterMaxDelayMs{100};
+std::atomic<int64_t> g_dynamicPacingDelayNs{0};
+std::atomic<int64_t> g_outputPacingDelayNs{0};
+std::atomic<uint64_t> g_pacingConfigGeneration{0};
+std::atomic<uint64_t> g_adaptiveResyncDropBeforeFrame{0};
 std::atomic<int64_t> g_activeSessionId{0};
 std::atomic<int32_t> g_upscaler{kUpscalerFsr1};
+std::atomic<bool> g_npuUpscale{false};
+std::mutex g_npuDirMutex;
+std::string g_npuFsr4Dir;
 std::atomic<ProbeState> g_probeState{ProbeState::kUninitialized};
 std::atomic<ContextBootState> g_contextBootState{ContextBootState::kUninitialized};
+// 当前已 bootstrap 上下文绑定的流/decoder AHB 尺寸，用于每帧快速校验实际解码尺寸。
+std::atomic<uint32_t> g_bootStreamWidth{0};
+std::atomic<uint32_t> g_bootStreamHeight{0};
+std::atomic<uint32_t> g_bootDecoderWidth{0};
+std::atomic<uint32_t> g_bootDecoderHeight{0};
 std::atomic<bool> g_hdrEnabled{false};
 std::atomic<int32_t> g_hdrMode{kHdrModeSdr};
 std::atomic<bool> g_hdrFullRange{false};
@@ -646,9 +808,275 @@ int32_t g_outputWindowHintAttemptedFps = 0;
 bool g_outputWindowBuffersRequested = false;
 std::atomic<uint64_t> g_presentCount{0};
 
+// AHB 直通队列时，生产者必须等 Presenter 线程完成对同一 AHB 的读取后才能复用该 AHB。
+struct PresentReadLease {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done{false};
+};
+
+std::mutex g_presentLeaseMutex;
+std::unordered_map<AHardwareBuffer*, std::shared_ptr<PresentReadLease>> g_presentLeases;
+// 生产者在写完 GPU 转换到入队 presenter 之间持有写预留，避免多个生产者同时选中同一槽。
+std::unordered_set<AHardwareBuffer*> g_interpWriting;
+std::condition_variable g_interpPoolCv;
+
+void releasePresentLease(const std::shared_ptr<PresentReadLease>& lease, AHardwareBuffer* ahb) {
+    if (lease == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(lease->mutex);
+        lease->done = true;
+    }
+    lease->cv.notify_all();
+    bool erased = false;
+    if (ahb != nullptr) {
+        std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+        const auto it = g_presentLeases.find(ahb);
+        if (it != g_presentLeases.end() && it->second == lease) {
+            g_presentLeases.erase(it);
+            erased = true;
+        }
+    }
+    if (erased) {
+        g_interpPoolCv.notify_all();
+    }
+}
+
+// 停止 presenter 时兜底释放所有残留租约，避免旧线程阻塞在窗口锁时把生产者
+// 永久卡在 waitAhbReuse 上。
+void releaseAllPresentLeases() {
+    std::vector<std::shared_ptr<PresentReadLease>> leases;
+    {
+        std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+        if (g_presentLeases.empty()) {
+            return;
+        }
+        leases.reserve(g_presentLeases.size());
+        for (auto& entry : g_presentLeases) {
+            leases.push_back(entry.second);
+        }
+        g_presentLeases.clear();
+    }
+    for (auto& lease : leases) {
+        {
+            std::lock_guard<std::mutex> lock(lease->mutex);
+            lease->done = true;
+        }
+        lease->cv.notify_all();
+    }
+    g_interpPoolCv.notify_all();
+}
+
+bool waitAhbReuseInternal(AHardwareBuffer* ahb, const char* tag, int timeoutMs) {
+    if (ahb == nullptr) {
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        std::shared_ptr<PresentReadLease> lease;
+        {
+            std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+            const auto it = g_presentLeases.find(ahb);
+            if (it == g_presentLeases.end()) {
+                return true;
+            }
+            lease = it->second;
+        }
+        const int64_t waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        bool done = false;
+        {
+            std::unique_lock<std::mutex> lock(lease->mutex);
+            if (timeoutMs < 0) {
+                lease->cv.wait(lock, [&] { return lease->done; });
+                done = lease->done;
+            } else {
+                const int64_t remainingMs = static_cast<int64_t>(timeoutMs) - waitedMs;
+                if (remainingMs > 0) {
+                    lease->cv.wait_for(lock, std::chrono::milliseconds(remainingMs),
+                                       [&] { return lease->done; });
+                }
+                done = lease->done;
+            }
+        }
+        if (done) {
+            {
+                std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+                const auto it = g_presentLeases.find(ahb);
+                if (it != g_presentLeases.end() && it->second == lease) {
+                    g_presentLeases.erase(it);
+                }
+            }
+            const int64_t waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (waitMs >= 4) {
+                LOGW("stage3.3c: AHB reuse wait tag=%s wait=%lldms",
+                     tag != nullptr ? tag : "", static_cast<long long>(waitMs));
+            }
+            return true;
+        }
+        const int64_t waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (timeoutMs >= 0 && waitMs >= timeoutMs) {
+            LOGW("stage3.3c: AHB reuse wait timeout tag=%s wait=%lldms timeout=%dms",
+                 tag != nullptr ? tag : "", static_cast<long long>(waitMs), timeoutMs);
+            return false;
+        }
+    }
+}
+
+void waitAhbReuse(AHardwareBuffer* ahb, const char* tag) {
+    (void)waitAhbReuseInternal(ahb, tag, -1);
+}
+
+AHardwareBuffer* interpOutputAhbFor(ContextResources& ctx, uint32_t index) {
+    if (index >= kMaxInterpOutputBuffers || index >= ctx.interpOutputCount) {
+        return nullptr;
+    }
+    return ctx.interpOutputs[index].ahb.get();
+}
+
+VkImage interpOutputImageFor(ContextResources& ctx, uint32_t index) {
+    if (index >= kMaxInterpOutputBuffers || index >= ctx.interpOutputCount) {
+        return VK_NULL_HANDLE;
+    }
+    return ctx.interpOutputs[index].image;
+}
+
+VkImageView interpOutputViewFor(ContextResources& ctx, uint32_t index) {
+    if (index >= kMaxInterpOutputBuffers || index >= ctx.interpOutputCount) {
+        return VK_NULL_HANDLE;
+    }
+    return ctx.interpOutputs[index].view;
+}
+
+AHardwareBuffer* realOutputAhbFor(ContextResources& ctx, uint32_t index) {
+    switch (index) {
+        case 0: return ctx.realOutput.get();
+        case 1: return ctx.realOutput1.get();
+        case 2: return ctx.realOutput2.get();
+        case 3: return ctx.realOutput3.get();
+        default: return nullptr;
+    }
+}
+
+VkImage realOutputImageFor(ContextResources& ctx, uint32_t index) {
+    switch (index) {
+        case 0: return ctx.realOutputImage;
+        case 1: return ctx.realOutput1Image;
+        case 2: return ctx.realOutput2Image;
+        case 3: return ctx.realOutput3Image;
+        default: return VK_NULL_HANDLE;
+    }
+}
+
+VkImageView realOutputViewFor(ContextResources& ctx, uint32_t index) {
+    switch (index) {
+        case 0: return ctx.realOutputView;
+        case 1: return ctx.realOutput1View;
+        case 2: return ctx.realOutput2View;
+        case 3: return ctx.realOutput3View;
+        default: return VK_NULL_HANDLE;
+    }
+}
+
+void releaseInterpOutputReservation(AHardwareBuffer* ahb) {
+    if (ahb == nullptr) {
+        return;
+    }
+    bool erased = false;
+    {
+        std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+        erased = g_interpWriting.erase(ahb) > 0;
+    }
+    if (erased) {
+        g_interpPoolCv.notify_all();
+    }
+}
+
+struct InterpOutputReservationGuard {
+    AHardwareBuffer* ahb{nullptr};
+
+    explicit InterpOutputReservationGuard(AHardwareBuffer* buffer) : ahb(buffer) {}
+    ~InterpOutputReservationGuard() {
+        releaseInterpOutputReservation(ahb);
+    }
+    InterpOutputReservationGuard(const InterpOutputReservationGuard&) = delete;
+    InterpOutputReservationGuard& operator=(const InterpOutputReservationGuard&) = delete;
+};
+
+uint32_t acquireInterpOutputBuffer(ContextResources& ctx) {
+    const uint32_t count = std::clamp(ctx.interpOutputCount, 1u, kMaxInterpOutputBuffers);
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::milliseconds(kInterpOutputAcquireTimeoutMs);
+    auto hasFreeSlot = [&]() {
+        for (uint32_t i = 0; i < count; ++i) {
+            AHardwareBuffer* ahb = interpOutputAhbFor(ctx, i);
+            if (ahb == nullptr) {
+                continue;
+            }
+            if (g_presentLeases.find(ahb) != g_presentLeases.end() ||
+                g_interpWriting.find(ahb) != g_interpWriting.end()) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    std::unique_lock<std::mutex> lock(g_presentLeaseMutex);
+    for (;;) {
+        const uint32_t next = ctx.interpOutputNext.load(std::memory_order_relaxed);
+        uint32_t chosen = UINT32_MAX;
+        for (uint32_t n = 0; n < count; ++n) {
+            const uint32_t idx = (next + n) % count;
+            AHardwareBuffer* ahb = interpOutputAhbFor(ctx, idx);
+            if (ahb == nullptr) {
+                continue;
+            }
+            if (g_presentLeases.find(ahb) != g_presentLeases.end() ||
+                g_interpWriting.find(ahb) != g_interpWriting.end()) {
+                continue;
+            }
+            g_interpWriting.insert(ahb);
+            ctx.interpOutputNext.store((idx + 1u) % count, std::memory_order_relaxed);
+            chosen = idx;
+            break;
+        }
+        if (chosen != UINT32_MAX) {
+            const int64_t waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            lock.unlock();
+            if (waitMs >= 4) {
+                LOGW("stage3.3c: interpOutput acquire slot=%u slots=%u wait=%lldms",
+                     chosen, count, static_cast<long long>(waitMs));
+            }
+            return chosen;
+        }
+        if (!g_interpPoolCv.wait_until(lock, deadline, hasFreeSlot)) {
+            lock.unlock();
+            static std::atomic<uint64_t> s_timeouts{0};
+            const uint64_t timeouts = s_timeouts.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (timeouts == 1 || (timeouts % 60) == 0) {
+                LOGW("stage3.3c: interpOutput acquire timeout slots=%u timeout=%dms drops=%llu",
+                     count, kInterpOutputAcquireTimeoutMs,
+                     static_cast<unsigned long long>(timeouts));
+            }
+            return UINT32_MAX;
+        }
+    }
+}
+
+struct SurfaceControlHolder;
+
 struct PresentFrame {
     ANativeWindow* window{nullptr};
     std::vector<uint8_t> rgba;
+    AhbPtr ahb;
+    int32_t stride{0};
+    std::shared_ptr<PresentReadLease> lease;
     int32_t width{0};
     int32_t height{0};
     int32_t displayWidth{0};
@@ -657,7 +1085,182 @@ struct PresentFrame {
     uint64_t sourceFrame{0};
     uint32_t sourceOrder{0};
     std::string tag;
+    // 相位时钟给出的展示目标时间；为空时沿用按输出帧率均匀节拍的旧逻辑。
+    std::chrono::steady_clock::time_point dueAt{};
+    // 该输出帧对应的内容时间戳（解码帧时间戳线性插值得到，CLOCK_MONOTONIC ns）。
+    int64_t contentTimestampNs{0};
+    // ASurfaceControl 直通路径：目标 vsync 边界时间（CLOCK_MONOTONIC ns）与窗口控制句柄。
+    int64_t desiredPresentNs{0};
+    int32_t dataspace{static_cast<int32_t>(ADATASPACE_SRGB)};
+    std::shared_ptr<SurfaceControlHolder> surfaceControl;
 };
+
+// Presenter 节拍诊断窗口：对比实际 post 间隔与内容时间戳间隔，验证渲染是否均匀。
+struct PresentPacingStats {
+    int64_t lastPostNs{0};
+    int64_t lastContentNs{0};
+    uint64_t postSamples{0};
+    int64_t postSumNs{0};
+    int64_t postMinNs{0};
+    int64_t postMaxNs{0};
+    uint64_t contentSamples{0};
+    int64_t contentSumNs{0};
+    int64_t contentMinNs{0};
+    int64_t contentMaxNs{0};
+    uint64_t lateSamples{0};
+    int64_t lateMaxNs{0};
+
+    void resetWindow() {
+        postSamples = 0;
+        postSumNs = 0;
+        postMinNs = 0;
+        postMaxNs = 0;
+        contentSamples = 0;
+        contentSumNs = 0;
+        contentMinNs = 0;
+        contentMaxNs = 0;
+        lateSamples = 0;
+        lateMaxNs = 0;
+    }
+};
+
+// ASurfaceControl 直通输出：直接提交现成 AHB 并设置 desiredPresentTime，由 SurfaceFlinger
+// 按真实 vsync 网格上屏，不再走 ANativeWindow_lock CPU 拷贝，也不再在等待期间持有 AHB 租约。
+extern std::atomic<int64_t> g_vsyncLastNs;
+extern std::atomic<int64_t> g_vsyncPeriodNs;
+
+struct SurfaceControlApi {
+    using CreateFromWindowFn = decltype(&ASurfaceControl_createFromWindow);
+    using ReleaseFn = decltype(&ASurfaceControl_release);
+    using TxCreateFn = decltype(&ASurfaceTransaction_create);
+    using TxDeleteFn = decltype(&ASurfaceTransaction_delete);
+    using TxApplyFn = decltype(&ASurfaceTransaction_apply);
+    using TxSetBufferFn = decltype(&ASurfaceTransaction_setBuffer);
+    using TxSetDesiredPresentTimeFn = decltype(&ASurfaceTransaction_setDesiredPresentTime);
+    using TxSetBufferDataSpaceFn = decltype(&ASurfaceTransaction_setBufferDataSpace);
+    using TxSetGeometryFn = decltype(&ASurfaceTransaction_setGeometry);
+    using TxSetVisibilityFn = decltype(&ASurfaceTransaction_setVisibility);
+    using TxSetOnCompleteFn = decltype(&ASurfaceTransaction_setOnComplete);
+    using TxSetOnCommitFn =
+        void (*)(ASurfaceTransaction*, void*, ASurfaceTransaction_OnCommit);
+    using TxGetLatchTimeFn = decltype(&ASurfaceTransactionStats_getLatchTime);
+
+    CreateFromWindowFn createFromWindow{nullptr};
+    ReleaseFn release{nullptr};
+    TxCreateFn txCreate{nullptr};
+    TxDeleteFn txDelete{nullptr};
+    TxApplyFn txApply{nullptr};
+    TxSetBufferFn setBuffer{nullptr};
+    TxSetDesiredPresentTimeFn setDesiredPresentTime{nullptr};
+    TxSetBufferDataSpaceFn setBufferDataSpace{nullptr};
+    TxSetGeometryFn setGeometry{nullptr};
+    TxSetVisibilityFn setVisibility{nullptr};
+    TxSetOnCompleteFn setOnComplete{nullptr};
+    TxSetOnCommitFn setOnCommit{nullptr};
+    TxGetLatchTimeFn getLatchTime{nullptr};
+    bool loaded{false};
+    bool ready{false};
+};
+
+SurfaceControlApi g_surfaceControlApi;
+
+bool ensureSurfaceControlApiLoaded() {
+    if (g_surfaceControlApi.loaded) {
+        return g_surfaceControlApi.ready;
+    }
+    g_surfaceControlApi.loaded = true;
+    void* lib = dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL);
+    auto resolve = [lib](const char* name) -> void* {
+        void* sym = dlsym(RTLD_DEFAULT, name);
+        if (sym == nullptr && lib != nullptr) {
+            sym = dlsym(lib, name);
+        }
+        return sym;
+    };
+    auto& api = g_surfaceControlApi;
+    api.createFromWindow = reinterpret_cast<SurfaceControlApi::CreateFromWindowFn>(
+        resolve("ASurfaceControl_createFromWindow"));
+    api.release = reinterpret_cast<SurfaceControlApi::ReleaseFn>(
+        resolve("ASurfaceControl_release"));
+    api.txCreate = reinterpret_cast<SurfaceControlApi::TxCreateFn>(
+        resolve("ASurfaceTransaction_create"));
+    api.txDelete = reinterpret_cast<SurfaceControlApi::TxDeleteFn>(
+        resolve("ASurfaceTransaction_delete"));
+    api.txApply = reinterpret_cast<SurfaceControlApi::TxApplyFn>(
+        resolve("ASurfaceTransaction_apply"));
+    api.setBuffer = reinterpret_cast<SurfaceControlApi::TxSetBufferFn>(
+        resolve("ASurfaceTransaction_setBuffer"));
+    api.setDesiredPresentTime =
+        reinterpret_cast<SurfaceControlApi::TxSetDesiredPresentTimeFn>(
+            resolve("ASurfaceTransaction_setDesiredPresentTime"));
+    api.setBufferDataSpace =
+        reinterpret_cast<SurfaceControlApi::TxSetBufferDataSpaceFn>(
+            resolve("ASurfaceTransaction_setBufferDataSpace"));
+    api.setGeometry = reinterpret_cast<SurfaceControlApi::TxSetGeometryFn>(
+        resolve("ASurfaceTransaction_setGeometry"));
+    api.setVisibility = reinterpret_cast<SurfaceControlApi::TxSetVisibilityFn>(
+        resolve("ASurfaceTransaction_setVisibility"));
+    api.setOnComplete = reinterpret_cast<SurfaceControlApi::TxSetOnCompleteFn>(
+        resolve("ASurfaceTransaction_setOnComplete"));
+    api.setOnCommit = reinterpret_cast<SurfaceControlApi::TxSetOnCommitFn>(
+        resolve("ASurfaceTransaction_setOnCommit"));
+    api.getLatchTime = reinterpret_cast<SurfaceControlApi::TxGetLatchTimeFn>(
+        resolve("ASurfaceTransactionStats_getLatchTime"));
+    api.ready = api.createFromWindow != nullptr && api.release != nullptr &&
+                api.txCreate != nullptr && api.txDelete != nullptr &&
+                api.txApply != nullptr && api.setBuffer != nullptr &&
+                api.setDesiredPresentTime != nullptr &&
+                api.setBufferDataSpace != nullptr && api.setGeometry != nullptr &&
+                api.setVisibility != nullptr && api.setOnComplete != nullptr;
+    if (!api.ready) {
+        LOGW("stage3.3c: ASurfaceControl API unavailable; fallback ANativeWindow copy");
+    }
+    return api.ready;
+}
+
+struct SurfaceControlHolder {
+    ASurfaceControl* control{nullptr};
+    ~SurfaceControlHolder() {
+        if (control != nullptr && g_surfaceControlApi.release != nullptr) {
+            g_surfaceControlApi.release(control);
+        }
+    }
+};
+
+std::shared_ptr<SurfaceControlHolder> g_surfaceControlHolder;
+std::atomic<bool> g_surfaceControlDirectEnabled{false};
+
+struct SurfacePendingFrame {
+    PresentFrame frame;
+    uint64_t epoch{0};
+    int64_t desiredPresentNs{0};
+};
+
+std::mutex g_surfacePendingMutex;
+std::unordered_map<uint64_t, SurfacePendingFrame> g_surfacePendingFrames;
+uint64_t g_surfacePendingSeq{0};
+
+std::mutex g_surfacePacingMutex;
+PresentPacingStats g_surfaceLatchPacing;
+uint64_t g_surfaceLatchFrames{0};
+
+// 与 peanuts vka_present.c 一致：desiredPresentTime 传目标 vsync 前半个刷新周期，
+// 确保 SurfaceFlinger 选中的是目标那一次刷新而不是下一次。
+int64_t surfacePresentDesiredTxNs(int64_t desiredPresentNs) {
+    const int64_t period = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    if (period >= 3'000'000LL && period <= 25'000'000LL) {
+        return desiredPresentNs - period / 2;
+    }
+    return desiredPresentNs;
+}
+
+int64_t surfaceControlApplyLeadNs() {
+    const int64_t period = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    if (period >= 3'000'000LL && period <= 25'000'000LL) {
+        return period;
+    }
+    return 4'000'000LL;
+}
 
 struct LastPresentedFrame {
     ANativeWindow* window{nullptr};
@@ -679,6 +1282,11 @@ std::thread g_presentThread;
 // 每次启动/停止 presenter 线程都会推进 epoch；旧线程即使仍阻塞在
 // ANativeWindow_lock 中，返回后也会因 epoch 失效而退出且不再触碰新会话状态。
 std::atomic<uint64_t> g_presenterEpoch{0};
+// presenter 线程退出时记录自己的 epoch，停止路径可在有限时间内 join 回收，
+// 仅在旧线程仍阻塞在 ANativeWindow_lock 时才回退 detach。
+std::atomic<uint64_t> g_presenterExitedEpoch{0};
+// cadence/重建清空 presenter 队列时推进，Frayxel 相位时钟据此重新锚定。
+std::atomic<uint64_t> g_presentPhaseGeneration{0};
 uint64_t g_presentEnqueued = 0;
 uint64_t g_presentDropped = 0;
 std::atomic<int32_t> g_presentQueueMax{2};
@@ -707,6 +1315,7 @@ std::atomic<int32_t> g_outputScalePercent{100};
 std::atomic<int32_t> g_presentMode{0};
 std::atomic<int32_t> g_slowLsfgThresholdMs{18};
 std::atomic<bool> g_allowHighInputBypass{false};
+std::atomic<int32_t> g_cadenceBreakMs{60};
 std::atomic<uint64_t> g_adaptiveResetRequest{0};
 AdaptiveFramegenState g_adaptive;
 uint64_t g_adaptiveAppliedReset{0};
@@ -766,6 +1375,702 @@ bool isUnsetTimePoint(std::chrono::steady_clock::time_point value) {
     return value.time_since_epoch().count() == 0;
 }
 
+// 真实 vsync 网格：通过 NDK AChoreographer 回调拿到 CLOCK_MONOTONIC 域的 vsync 时间，
+// 参考 peanuts-native 的 RefreshMeter/vkgrid：用去极值均值估计真实刷新周期，再用
+// 稳定的网格锚点过滤个别抖动/离格时间戳，对外只发布对齐后的网格边界。
+std::atomic<int64_t> g_vsyncLastNs{0};
+std::atomic<int64_t> g_vsyncPeriodNs{0};
+std::atomic<uint64_t> g_vsyncSamples{0};
+std::atomic<bool> g_vsyncMonitorStarted{false};
+
+struct AdaptivePtsPlan {
+    bool active{false};
+    uint32_t interpCount{0};
+    std::array<float, FX_MAX_OUTPUTS> phases{};
+};
+
+AdaptivePtsPlan buildAdaptivePtsPlan(int64_t& lastNs,
+                                     int64_t& anchorNs,
+                                     int64_t& lastTick,
+                                     int32_t& stateTargetFps,
+                                     int64_t curNs,
+                                     int32_t targetFps,
+                                     uint32_t maxInterps) {
+    AdaptivePtsPlan plan;
+    plan.active = true;
+    const int32_t clampedFps = std::clamp(targetFps, 30, 240);
+    if (curNs <= 0 || targetFps < 30) {
+        lastNs = 0;
+        anchorNs = 0;
+        lastTick = 0;
+        stateTargetFps = 0;
+        return plan;
+    }
+    // 首帧、时钟回退、目标帧率变化或长时间停顿：重新锚定输出网格，不生成插帧。
+    if (lastNs <= 0 || curNs <= lastNs || stateTargetFps != clampedFps ||
+        (curNs - lastNs) > 250'000'000LL) {
+        lastNs = curNs;
+        anchorNs = curNs;
+        lastTick = 0;
+        stateTargetFps = clampedFps;
+        return plan;
+    }
+    const int64_t fps = clampedFps;
+    // 用有理数网格 q_k = anchor + round(k * 1e9 / fps) 计算刻度位置，避免
+    // floor(1e9/fps) 截断误差随时间累积导致真实帧刻度多算一格、相位错位。
+    auto tickTimeNs = [&](int64_t tick) -> int64_t {
+        const __int128 num = static_cast<__int128>(tick) * 1'000'000'000LL;
+        return anchorNs + static_cast<int64_t>((num + fps / 2) / fps);
+    };
+    auto ceilTickIndex = [&](int64_t relNs) -> int64_t {
+        if (relNs <= 0) {
+            return 0;
+        }
+        const __int128 num = static_cast<__int128>(relNs) * fps;
+        return static_cast<int64_t>(
+            (num + 999'999'999LL) / 1'000'000'000LL);
+    };
+    const int64_t prevNs = lastNs;
+    const int64_t spanNs = curNs - prevNs;
+    const int64_t rel = curNs - anchorNs;
+    int64_t realTick = ceilTickIndex(rel);
+    // 解码 PTS 通常是微秒/纳秒取整，可能比有理数刻度晚几百纳秒；用 0.25ms 容差
+    // 将这种取整误差吸附到同一刻度，避免 60→120 这类整数倍率多算一格插帧。
+    constexpr int64_t kTickSnapToleranceNs = 250'000LL;
+    while (realTick > 0 &&
+           tickTimeNs(realTick - 1) >= curNs - kTickSnapToleranceNs) {
+        --realTick;
+    }
+    while (tickTimeNs(realTick) < curNs - kTickSnapToleranceNs) {
+        ++realTick;
+    }
+    if (realTick < 0) {
+        realTick = 0;
+    }
+    if (realTick <= lastTick) {
+        realTick = lastTick + 1;
+    }
+    const int64_t available = std::max<int64_t>(0, realTick - lastTick - 1);
+    const uint32_t maxCount = std::min<uint32_t>(maxInterps, FX_MAX_OUTPUTS);
+    uint32_t count = static_cast<uint32_t>(std::min<int64_t>(available, maxCount));
+    if (available > static_cast<int64_t>(maxCount)) {
+        // 输入间隔过大、超出单帧最大生成能力时，用均匀分布相位尽量平滑运动，
+        // 真实帧仍锚定在原绝对网格上，下一帧恢复网格计数。
+        count = maxCount;
+        for (uint32_t i = 0; i < count; ++i) {
+            double alpha = static_cast<double>(i + 1U) /
+                           static_cast<double>(count + 1U);
+            alpha = std::clamp(alpha, 1e-5, 0.99999);
+            plan.phases[i] = static_cast<float>(alpha);
+        }
+    } else {
+        for (uint32_t i = 0; i < count; ++i) {
+            const int64_t tickNs =
+                tickTimeNs(lastTick + 1 + static_cast<int64_t>(i));
+            double alpha = static_cast<double>(tickNs - prevNs) /
+                           static_cast<double>(spanNs);
+            alpha = std::clamp(alpha, 1e-5, 0.99999);
+            if (i > 0) {
+                const double prevPhase = static_cast<double>(plan.phases[i - 1]);
+                if (alpha <= prevPhase) {
+                    alpha = std::min(0.99999, prevPhase + 1e-5);
+                }
+            }
+            plan.phases[i] = static_cast<float>(alpha);
+        }
+    }
+    plan.interpCount = count;
+    lastTick = realTick;
+    lastNs = curNs;
+    stateTargetFps = clampedFps;
+    return plan;
+}
+
+int64_t computeInterpContentTimestampNs(uint32_t interpIndex,
+                                        uint32_t multiplier,
+                                        int64_t frameTimestampNs,
+                                        int64_t frameIntervalNs,
+                                        bool adaptivePacing,
+                                        const std::array<float, FX_MAX_OUTPUTS>& phases) {
+    if (frameTimestampNs <= 0) {
+        return 0;
+    }
+    int64_t span = frameIntervalNs;
+    if (span <= 0) {
+        const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
+        std::chrono::nanoseconds nominal = presenterIntervalForTarget(targetFps);
+        if (adaptivePacing && targetFps >= 30) {
+            nominal = std::chrono::nanoseconds(
+                1'000'000'000LL / std::clamp(targetFps, 30, 240));
+        }
+        span = nominal.count() * static_cast<int64_t>(std::max(2U, multiplier));
+    }
+    if (span <= 0) {
+        return frameTimestampNs;
+    }
+    const int64_t prevTs = frameTimestampNs - span;
+    if (adaptivePacing && interpIndex < FX_MAX_OUTPUTS) {
+        const double alpha = std::clamp(
+            static_cast<double>(phases[interpIndex]), 1e-5, 0.99999);
+        return prevTs + static_cast<int64_t>(
+            std::llround(static_cast<double>(span) * alpha));
+    }
+    const uint32_t m = std::max(2U, multiplier);
+    return prevTs + (span * static_cast<int64_t>(interpIndex + 1U)) /
+                        static_cast<int64_t>(m);
+}
+
+std::mutex g_outputPhaseMutex;
+std::chrono::steady_clock::time_point g_outputPhaseNextAt{};
+int64_t g_outputPhaseNominalPostNs{0};
+int64_t g_outputPhaseLastBoundaryNs{0};
+uint64_t g_outputPhaseAppliedGeneration{0};
+// PTS → 刷新率槽位调度状态（由内容时间戳 + 节奏延迟映射到真实 vsync 网格）。
+bool g_outputPtsAnchored{false};
+int64_t g_outputPtsBaseOffsetNs{0};
+int64_t g_outputPtsLastBoundaryNs{0};
+int64_t g_outputPtsLastContentNs{0};
+
+void resetOutputPhaseClockInternal(bool preservePtsAnchor) {
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    g_outputPhaseNextAt = {};
+    g_outputPhaseNominalPostNs = 0;
+    g_outputPhaseLastBoundaryNs = 0;
+    if (!preservePtsAnchor) {
+        g_outputPtsAnchored = false;
+        g_outputPtsBaseOffsetNs = 0;
+    }
+    g_outputPtsLastBoundaryNs = 0;
+    g_outputPtsLastContentNs = 0;
+    g_outputPhaseAppliedGeneration =
+        g_presentPhaseGeneration.load(std::memory_order_acquire);
+}
+
+void resetOutputPhaseClock() {
+    resetOutputPhaseClockInternal(false);
+}
+
+// 自适应重同步只重置输出排期与积压，不丢弃 PTS 锚点：
+// 临时突发晚到后下一帧仍回到原刷新槽位，避免把一次性抖动固化成永久延迟。
+void resetOutputPhaseClockForResync() {
+    resetOutputPhaseClockInternal(true);
+}
+
+// 相位时钟：按目标输出帧率给出每张插帧/配对真实帧的目标展示时间，
+// 让同一输入帧产生的多张输出在时间轴上均匀铺开，而不是集中突发上屏。
+// 可选的输入抖动缓冲会先在起始/重建时预置 extraLead，使输出时间轴整体后移，
+// 用来吸收一定范围内的输入晚到而不必立即触发重同步。
+std::chrono::steady_clock::time_point assignOutputPhaseDue(int64_t* outDesiredPresentNs) {
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    if (outDesiredPresentNs != nullptr) {
+        *outDesiredPresentNs = 0;
+    }
+    const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
+    std::chrono::nanoseconds interval = presenterIntervalForTarget(targetFps);
+    if (g_adaptivePtsEnabled.load(std::memory_order_acquire) && targetFps >= 30) {
+        interval = std::chrono::nanoseconds(
+            1'000'000'000LL / std::clamp(targetFps, 30, 240));
+    }
+    if (interval <= std::chrono::nanoseconds::zero()) {
+        return {};
+    }
+    const int64_t extraLeadNs =
+        std::max<int64_t>(0, g_inputJitterBufferExtraNs.load(std::memory_order_acquire));
+    const auto now = std::chrono::steady_clock::now();
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        now.time_since_epoch()).count();
+    const int64_t intervalNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count();
+    const uint64_t phaseGeneration =
+        g_presentPhaseGeneration.load(std::memory_order_acquire);
+    if (phaseGeneration != g_outputPhaseAppliedGeneration) {
+        g_outputPhaseAppliedGeneration = phaseGeneration;
+        g_outputPhaseNominalPostNs = 0;
+        g_outputPhaseLastBoundaryNs = 0;
+        g_outputPhaseNextAt = {};
+    }
+    const bool surfaceDirect = outDesiredPresentNs != nullptr &&
+        g_surfaceControlDirectEnabled.load(std::memory_order_acquire);
+    const int64_t lastVsync = g_vsyncLastNs.load(std::memory_order_acquire);
+    const int64_t vsyncPeriod = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    const bool vsyncGridReady =
+        lastVsync > 0 && vsyncPeriod >= 3'000'000LL &&
+        nowNs - lastVsync <= 200'000'000LL &&
+        lastVsync <= nowNs + 50'000'000LL;
+    if (!vsyncGridReady) {
+        // 没有真实 vsync 信息时退回旧的名义相位时钟。
+        g_outputPhaseNominalPostNs = 0;
+        g_outputPhaseLastBoundaryNs = 0;
+        const auto presentLead = interval * 5 / 4;
+        const auto earliestDue = now + presentLead;
+        if (isUnsetTimePoint(g_outputPhaseNextAt) ||
+            now - g_outputPhaseNextAt > interval * 3 ||
+            g_outputPhaseNextAt > now + interval * 3) {
+            g_outputPhaseNextAt = earliestDue;
+        }
+        if (g_outputPhaseNextAt < earliestDue) {
+            g_outputPhaseNextAt = earliestDue;
+        }
+        const auto due = g_outputPhaseNextAt;
+        g_outputPhaseNextAt += interval;
+        return due;
+    }
+
+    // 用累计名义时间轴（不是每帧吸附后的边界）做最近 vsync 对齐：这样即使名义
+    // 120Hz 与测得面板周期(如 8.286ms)有微小差异，也按 nearest 网格推进，不会因
+    // 几十微秒误差被 ceil 跳过整整一个 vsync。
+    // ASurfaceControl 直通路径的 desiredPresentTime 直接就是 vsync 边界；旧拷贝路径
+    // 仍需在边界后 3ms 完成 post。两种模式都把目标约束在足够预留的网格点上。
+    constexpr int64_t kPostAfterVsyncNs = 3'000'000LL;
+    const int64_t leadNs =
+        surfaceDirect ? surfaceControlApplyLeadNs() : (intervalNs / 4);
+    const int64_t minPostNs = nowNs + leadNs;
+    if (g_outputPhaseNominalPostNs <= 0) {
+        g_outputPhaseNominalPostNs = minPostNs + extraLeadNs;
+    } else {
+        g_outputPhaseNominalPostNs += intervalNs;
+    }
+    if (g_outputPhaseNominalPostNs < minPostNs - intervalNs) {
+        g_outputPhaseNominalPostNs = minPostNs + extraLeadNs;
+    }
+    const int64_t maxAheadNs = nowNs + intervalNs * 3 + extraLeadNs;
+    if (g_outputPhaseNominalPostNs > maxAheadNs) {
+        g_outputPhaseNominalPostNs = minPostNs + extraLeadNs;
+    }
+    auto nearestGridNs = [&](int64_t targetNs) -> int64_t {
+        const int64_t rel = targetNs - lastVsync;
+        const int64_t k = rel >= 0
+            ? (rel + vsyncPeriod / 2) / vsyncPeriod
+            : -((-rel + vsyncPeriod / 2) / vsyncPeriod);
+        return lastVsync + k * vsyncPeriod;
+    };
+    auto ceilGridNs = [&](int64_t targetNs) -> int64_t {
+        if (targetNs <= lastVsync) {
+            return lastVsync + vsyncPeriod;
+        }
+        const int64_t rel = targetNs - lastVsync;
+        return lastVsync + ((rel + vsyncPeriod - 1) / vsyncPeriod) * vsyncPeriod;
+    };
+    const int64_t postOffsetNs = surfaceDirect ? 0 : kPostAfterVsyncNs;
+    int64_t desiredBoundaryNs = g_outputPhaseNominalPostNs - postOffsetNs;
+    int64_t boundaryNs = nearestGridNs(desiredBoundaryNs);
+    const int64_t minBoundaryNs = minPostNs - postOffsetNs;
+    if (boundaryNs < minBoundaryNs) {
+        boundaryNs = ceilGridNs(minBoundaryNs);
+    }
+    if (g_outputPhaseLastBoundaryNs > 0 &&
+        boundaryNs <= g_outputPhaseLastBoundaryNs) {
+        boundaryNs = g_outputPhaseLastBoundaryNs + vsyncPeriod;
+    }
+    if (boundaryNs > nowNs + intervalNs * 3 + vsyncPeriod + extraLeadNs) {
+        g_outputPhaseNominalPostNs = minPostNs + extraLeadNs;
+        boundaryNs = ceilGridNs(minBoundaryNs);
+        if (g_outputPhaseLastBoundaryNs > 0 &&
+            boundaryNs <= g_outputPhaseLastBoundaryNs) {
+            boundaryNs = g_outputPhaseLastBoundaryNs + vsyncPeriod;
+        }
+    }
+    g_outputPhaseLastBoundaryNs = boundaryNs;
+    const int64_t chosenPostNs = boundaryNs + postOffsetNs;
+    if (chosenPostNs > g_outputPhaseNominalPostNs) {
+        g_outputPhaseNominalPostNs = chosenPostNs;
+    }
+    if (outDesiredPresentNs != nullptr && surfaceDirect) {
+        *outDesiredPresentNs = boundaryNs;
+    }
+    return std::chrono::steady_clock::time_point(
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::nanoseconds(chosenPostNs)));
+}
+
+// PTS 槽位调度：把输出帧的内容 PTS 映射到真实刷新率 vsync 网格。
+// 锚点只在首帧/重置后建立一次，之后保持固定偏移，输入抖动不会被反复重锚，
+// 而是由节奏延迟（固定/动态）吸收；同一槽位出现多帧时由入队路径丢弃旧帧。
+void anchorOutputPtsClock(int64_t inputPtsNs,
+                          int64_t arrivalNowNs,
+                          int64_t burstLeadNs) {
+    if (inputPtsNs <= 0 || arrivalNowNs <= 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    const uint64_t phaseGeneration =
+        g_presentPhaseGeneration.load(std::memory_order_acquire);
+    if (phaseGeneration != g_outputPhaseAppliedGeneration) {
+        g_outputPhaseAppliedGeneration = phaseGeneration;
+        g_outputPhaseNominalPostNs = 0;
+        g_outputPhaseLastBoundaryNs = 0;
+        g_outputPhaseNextAt = {};
+        g_outputPtsAnchored = false;
+        g_outputPtsBaseOffsetNs = 0;
+        g_outputPtsLastBoundaryNs = 0;
+        g_outputPtsLastContentNs = 0;
+    }
+    if (g_outputPtsAnchored) {
+        return;
+    }
+    const int64_t lastVsync = g_vsyncLastNs.load(std::memory_order_acquire);
+    const int64_t vsyncPeriod = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    const bool vsyncGridReady =
+        lastVsync > 0 && vsyncPeriod >= 3'000'000LL &&
+        arrivalNowNs - lastVsync <= 200'000'000LL &&
+        lastVsync <= arrivalNowNs + 50'000'000LL;
+    if (!vsyncGridReady) {
+        return;
+    }
+    const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
+    if (targetFps < 30) {
+        return;
+    }
+    const std::chrono::nanoseconds interval(
+        1'000'000'000LL / std::clamp(targetFps, 30, 240));
+    const int64_t intervalNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count();
+    constexpr int64_t kPostAfterVsyncNs = 3'000'000LL;
+    const bool surfaceDirect =
+        g_surfaceControlDirectEnabled.load(std::memory_order_acquire);
+    const int64_t leadNs =
+        surfaceDirect ? surfaceControlApplyLeadNs() : (intervalNs / 4);
+    const int64_t postOffsetNs = surfaceDirect ? 0 : kPostAfterVsyncNs;
+    const int64_t minBoundaryNs =
+        arrivalNowNs + leadNs + std::max<int64_t>(0, burstLeadNs) - postOffsetNs;
+    int64_t boundaryNs = lastVsync + vsyncPeriod;
+    if (minBoundaryNs > lastVsync) {
+        const int64_t rel = minBoundaryNs - lastVsync;
+        boundaryNs = lastVsync +
+            ((rel + vsyncPeriod - 1) / vsyncPeriod) * vsyncPeriod;
+    }
+    g_outputPtsBaseOffsetNs = boundaryNs - inputPtsNs;
+    g_outputPtsAnchored = true;
+    g_outputPtsLastBoundaryNs = 0;
+    g_outputPtsLastContentNs = inputPtsNs;
+    LOGI("stage3.3d: pts slot anchor pts=%lld arrival=%lld boundary=%lld offset=%lld "
+         "burstLead=%.2fms delay=%.2fms surface=%d",
+         static_cast<long long>(inputPtsNs),
+         static_cast<long long>(arrivalNowNs),
+         static_cast<long long>(boundaryNs),
+         static_cast<long long>(g_outputPtsBaseOffsetNs),
+         static_cast<double>(burstLeadNs) / 1e6,
+         static_cast<double>(g_outputPacingDelayNs.load(std::memory_order_acquire)) / 1e6,
+         static_cast<int>(surfaceDirect));
+}
+
+bool assignOutputPtsSlotDue(int64_t contentTimestampNs,
+                            std::chrono::steady_clock::time_point* outDueAt,
+                            int64_t* outDesiredPresentNs) {
+    if (outDueAt != nullptr) {
+        *outDueAt = {};
+    }
+    if (outDesiredPresentNs != nullptr) {
+        *outDesiredPresentNs = 0;
+    }
+    if (contentTimestampNs <= 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    const uint64_t phaseGeneration =
+        g_presentPhaseGeneration.load(std::memory_order_acquire);
+    if (phaseGeneration != g_outputPhaseAppliedGeneration) {
+        g_outputPtsAnchored = false;
+        g_outputPtsBaseOffsetNs = 0;
+        g_outputPtsLastBoundaryNs = 0;
+        g_outputPtsLastContentNs = 0;
+        return false;
+    }
+    if (!g_outputPtsAnchored) {
+        return false;
+    }
+    const int64_t lastVsync = g_vsyncLastNs.load(std::memory_order_acquire);
+    const int64_t vsyncPeriod = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool vsyncGridReady =
+        lastVsync > 0 && vsyncPeriod >= 3'000'000LL &&
+        nowNs - lastVsync <= 200'000'000LL &&
+        lastVsync <= nowNs + 50'000'000LL;
+    if (!vsyncGridReady) {
+        return false;
+    }
+    const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
+    if (targetFps < 30) {
+        return false;
+    }
+    const std::chrono::nanoseconds interval(
+        1'000'000'000LL / std::clamp(targetFps, 30, 240));
+    const int64_t intervalNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count();
+    constexpr int64_t kPostAfterVsyncNs = 3'000'000LL;
+    const bool surfaceDirect =
+        g_surfaceControlDirectEnabled.load(std::memory_order_acquire);
+    const int64_t leadNs =
+        surfaceDirect ? surfaceControlApplyLeadNs() : (intervalNs / 4);
+    const int64_t postOffsetNs = surfaceDirect ? 0 : kPostAfterVsyncNs;
+    const int64_t delayNs =
+        std::max<int64_t>(0, g_outputPacingDelayNs.load(std::memory_order_acquire));
+    const int64_t targetNs =
+        contentTimestampNs + g_outputPtsBaseOffsetNs + delayNs;
+    const int64_t rel = targetNs - lastVsync;
+    const int64_t k = rel >= 0
+        ? (rel + vsyncPeriod / 2) / vsyncPeriod
+        : -((-rel + vsyncPeriod / 2) / vsyncPeriod);
+    int64_t boundaryNs = lastVsync + k * vsyncPeriod;
+    const int64_t minBoundaryNs = nowNs + leadNs - postOffsetNs;
+    if (boundaryNs < minBoundaryNs) {
+        if (minBoundaryNs <= lastVsync) {
+            boundaryNs = lastVsync + vsyncPeriod;
+        } else {
+            const int64_t minRel = minBoundaryNs - lastVsync;
+            boundaryNs = lastVsync +
+                ((minRel + vsyncPeriod - 1) / vsyncPeriod) * vsyncPeriod;
+        }
+    }
+    if (g_outputPtsLastBoundaryNs > 0 && boundaryNs < g_outputPtsLastBoundaryNs) {
+        // PTS 抖动导致目标槽位回退时复用最后槽位，由入队去重决定保留新帧。
+        boundaryNs = g_outputPtsLastBoundaryNs;
+    }
+    g_outputPtsLastBoundaryNs =
+        std::max(g_outputPtsLastBoundaryNs, boundaryNs);
+    g_outputPtsLastContentNs = contentTimestampNs;
+    const int64_t chosenPostNs = boundaryNs + postOffsetNs;
+    if (outDueAt != nullptr) {
+        *outDueAt = std::chrono::steady_clock::time_point(
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::nanoseconds(chosenPostNs)));
+    }
+    if (outDesiredPresentNs != nullptr && surfaceDirect) {
+        *outDesiredPresentNs = boundaryNs;
+    }
+    return true;
+}
+
+std::chrono::steady_clock::time_point assignOutputPhaseDueForContent(
+    int64_t contentTimestampNs,
+    bool preferPtsSlots,
+    int64_t* outDesiredPresentNs) {
+    if (outDesiredPresentNs != nullptr) {
+        *outDesiredPresentNs = 0;
+    }
+    if (preferPtsSlots && contentTimestampNs > 0) {
+        std::chrono::steady_clock::time_point dueAt{};
+        if (assignOutputPtsSlotDue(contentTimestampNs, &dueAt, outDesiredPresentNs)) {
+            return dueAt;
+        }
+    }
+    return assignOutputPhaseDue(outDesiredPresentNs);
+}
+
+// 估算当前输出相位时钟相对稳态的积压量（纳秒）。用于重同步判定：
+// 只在输出排期已经明显超出正常提前量时触发，避免小抖动频繁丢插帧。
+int64_t outputPhaseBacklogExcessNs(int64_t nowNs,
+                                   int64_t extraLeadNs,
+                                   int32_t targetFps,
+                                   int64_t intervalNs) {
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    if (g_outputPhaseLastBoundaryNs <= 0) {
+        return 0;
+    }
+    const int64_t vsyncPeriod = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    const int64_t leadNs = (vsyncPeriod >= 3'000'000LL && vsyncPeriod <= 25'000'000LL)
+        ? vsyncPeriod
+        : (intervalNs / 4);
+    const int64_t steadySlackNs = extraLeadNs + leadNs + intervalNs;
+    return std::max<int64_t>(
+        0, g_outputPhaseLastBoundaryNs - nowNs - steadySlackNs);
+}
+
+using VsPost64Fn = void (*)(void*, void (*)(int64_t, void*), void*);
+using VsPost32Fn = void (*)(void*, void (*)(long, void*), void*);
+void* g_vsyncChoreographer = nullptr;
+VsPost64Fn g_vsyncPost64 = nullptr;
+VsPost32Fn g_vsyncPost32 = nullptr;
+
+constexpr int kVsyncGapWindow = 32;
+int64_t g_vsyncRawLastNs = 0;
+int64_t g_vsyncRawGaps[kVsyncGapWindow]{};
+uint32_t g_vsyncRawGapCount = 0;
+uint32_t g_vsyncRawGapNext = 0;
+int64_t g_vsyncGridAnchorNs = 0;
+int64_t g_vsyncGridPeriodNs = 0;
+int64_t g_vsyncGridLastNs = 0;
+uint32_t g_vsyncOffGridCount = 0;
+
+void scheduleNextVsyncCallback();
+
+int64_t estimateVsyncPeriodNs() {
+    if (g_vsyncRawGapCount < 8u) {
+        return 0;
+    }
+    int64_t sorted[kVsyncGapWindow]{};
+    std::copy(g_vsyncRawGaps, g_vsyncRawGaps + g_vsyncRawGapCount, sorted);
+    std::sort(sorted, sorted + g_vsyncRawGapCount);
+    // 去掉两端各 1/8 的异常值（回调偶发抖动会制造短间隔/长间隔），对中间取均值。
+    const uint32_t trim = g_vsyncRawGapCount / 8u;
+    int64_t sum = 0;
+    uint32_t n = 0;
+    for (uint32_t i = trim; i + trim < g_vsyncRawGapCount; ++i) {
+        sum += sorted[i];
+        ++n;
+    }
+    return n > 0 ? sum / static_cast<int64_t>(n) : 0;
+}
+
+void recordVsyncTimestamp(int64_t frameTimeNs) {
+    if (frameTimeNs > 0) {
+        if (g_vsyncRawLastNs > 0 && frameTimeNs > g_vsyncRawLastNs) {
+            const int64_t delta = frameTimeNs - g_vsyncRawLastNs;
+            if (delta >= 3'000'000LL && delta <= 25'000'000LL) {
+                g_vsyncRawGaps[g_vsyncRawGapNext] = delta;
+                g_vsyncRawGapNext = (g_vsyncRawGapNext + 1u) % kVsyncGapWindow;
+                if (g_vsyncRawGapCount < static_cast<uint32_t>(kVsyncGapWindow)) {
+                    ++g_vsyncRawGapCount;
+                }
+            }
+        }
+        g_vsyncRawLastNs = frameTimeNs;
+
+        int64_t period = estimateVsyncPeriodNs();
+        if (period < 3'000'000LL || period > 25'000'000LL) {
+            period = 0;
+        }
+        if (period > 0) {
+            // 刷新模式变化超过 1% 时重建网格锚点；小抖动不重锚，避免网格相位来回跳。
+            if (g_vsyncGridPeriodNs == 0 ||
+                std::llabs(period - g_vsyncGridPeriodNs) * 100 > g_vsyncGridPeriodNs) {
+                g_vsyncGridPeriodNs = period;
+                g_vsyncGridAnchorNs = frameTimeNs;
+                g_vsyncGridLastNs = frameTimeNs;
+                g_vsyncOffGridCount = 0;
+                g_vsyncPeriodNs.store(period, std::memory_order_release);
+                g_vsyncLastNs.store(frameTimeNs, std::memory_order_release);
+                static int64_t s_lastLogPeriod = 0;
+                if (s_lastLogPeriod == 0 ||
+                    std::llabs(period - s_lastLogPeriod) > 20'000LL) {
+                    s_lastLogPeriod = period;
+                    LOGI("stage3.3c: vsync grid period=%lldns (%.3f Hz)",
+                         static_cast<long long>(period),
+                         1e9 / static_cast<double>(period));
+                }
+            } else if (g_vsyncGridAnchorNs > 0) {
+                const int64_t rel = frameTimeNs - g_vsyncGridAnchorNs;
+                const int64_t k = rel >= 0
+                    ? (rel + g_vsyncGridPeriodNs / 2) / g_vsyncGridPeriodNs
+                    : -((-rel + g_vsyncGridPeriodNs / 2) / g_vsyncGridPeriodNs);
+                const int64_t aligned =
+                    g_vsyncGridAnchorNs + k * g_vsyncGridPeriodNs;
+                if (std::llabs(frameTimeNs - aligned) <= g_vsyncGridPeriodNs / 4) {
+                    g_vsyncOffGridCount = 0;
+                    if (aligned > g_vsyncGridLastNs) {
+                        g_vsyncGridLastNs = aligned;
+                    }
+                    g_vsyncLastNs.store(g_vsyncGridLastNs, std::memory_order_release);
+                } else if (++g_vsyncOffGridCount >= 8u) {
+                    // 连续离格：视为网格/刷新模式变化，重新锚定（类似 peanuts vkpanel_sample）。
+                    g_vsyncGridAnchorNs = frameTimeNs;
+                    g_vsyncGridLastNs = frameTimeNs;
+                    g_vsyncOffGridCount = 0;
+                    g_vsyncLastNs.store(frameTimeNs, std::memory_order_release);
+                }
+            }
+        }
+        g_vsyncSamples.fetch_add(1, std::memory_order_relaxed);
+    }
+    scheduleNextVsyncCallback();
+}
+
+void onVsyncCallback64(int64_t frameTimeNs, void*) {
+    recordVsyncTimestamp(frameTimeNs);
+}
+
+void onVsyncCallback32(long frameTimeNs, void*) {
+    recordVsyncTimestamp(static_cast<int64_t>(frameTimeNs));
+}
+
+void scheduleNextVsyncCallback() {
+    if (g_vsyncChoreographer == nullptr) {
+        return;
+    }
+    if (g_vsyncPost64 != nullptr) {
+        g_vsyncPost64(g_vsyncChoreographer, onVsyncCallback64, nullptr);
+    } else if (g_vsyncPost32 != nullptr) {
+        g_vsyncPost32(g_vsyncChoreographer, onVsyncCallback32, nullptr);
+    }
+}
+
+void vsyncMonitorThreadMain() {
+    ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    if (looper == nullptr) {
+        LOGW("stage3.3c: vsync monitor ALooper_prepare failed");
+        return;
+    }
+    void* libAndroid = dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL);
+    auto resolve = [libAndroid](const char* name) -> void* {
+        void* sym = dlsym(RTLD_DEFAULT, name);
+        if (sym == nullptr && libAndroid != nullptr) {
+            sym = dlsym(libAndroid, name);
+        }
+        return sym;
+    };
+    using GetInstanceFn = void* (*)();
+    auto getInstance =
+        reinterpret_cast<GetInstanceFn>(resolve("AChoreographer_getInstance"));
+    g_vsyncPost64 = reinterpret_cast<VsPost64Fn>(
+        resolve("AChoreographer_postFrameCallback64"));
+    g_vsyncPost32 = reinterpret_cast<VsPost32Fn>(
+        resolve("AChoreographer_postFrameCallback"));
+    if (getInstance == nullptr ||
+        (g_vsyncPost64 == nullptr && g_vsyncPost32 == nullptr)) {
+        LOGW("stage3.3c: vsync monitor unavailable (AChoreographer symbols missing)");
+        return;
+    }
+    g_vsyncChoreographer = getInstance();
+    if (g_vsyncChoreographer == nullptr) {
+        LOGW("stage3.3c: vsync monitor AChoreographer_getInstance failed");
+        return;
+    }
+    scheduleNextVsyncCallback();
+    for (;;) {
+        int events = 0;
+        void* data = nullptr;
+        ALooper_pollOnce(-1, nullptr, &events, &data);
+    }
+}
+
+void ensureVsyncMonitorStarted() {
+    bool expected = false;
+    if (!g_vsyncMonitorStarted.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    std::thread(vsyncMonitorThreadMain).detach();
+}
+
+bool snapToVsyncBoundaryAtOrAfter(std::chrono::steady_clock::time_point earliest,
+                                  std::chrono::steady_clock::time_point& boundary) {
+    const int64_t last = g_vsyncLastNs.load(std::memory_order_acquire);
+    const int64_t period = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    if (last <= 0 || period < 3'000'000LL) {
+        return false;
+    }
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (nowNs - last > 200'000'000LL || last > nowNs + 50'000'000LL) {
+        return false;
+    }
+    const int64_t earliestNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        earliest.time_since_epoch()).count();
+    int64_t k = 1;
+    if (earliestNs > last) {
+        k = (earliestNs - last + period - 1) / period;
+        if (k < 1) {
+            k = 1;
+        }
+    }
+    const int64_t vsyncNs = last + k * period;
+    boundary = std::chrono::steady_clock::time_point(
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::nanoseconds(vsyncNs)));
+    return true;
+}
+
 void pacePresenterFrame(std::chrono::steady_clock::time_point& nextPresentAt,
                         std::chrono::nanoseconds interval) {
     if (interval <= std::chrono::nanoseconds::zero()) {
@@ -775,7 +2080,8 @@ void pacePresenterFrame(std::chrono::steady_clock::time_point& nextPresentAt,
 
     const auto maxLag = interval * 3;
     const auto now = std::chrono::steady_clock::now();
-    if (isUnsetTimePoint(nextPresentAt) || now - nextPresentAt > maxLag) {
+    if (isUnsetTimePoint(nextPresentAt) || now - nextPresentAt > maxLag ||
+        nextPresentAt > now + maxLag) {
         nextPresentAt = now;
     }
     if (now < nextPresentAt) {
@@ -911,6 +2217,10 @@ void clearPresentBufferPool() {
 }
 
 void releasePresentFrame(PresentFrame& frame) {
+    releasePresentLease(frame.lease, frame.ahb.get());
+    frame.lease.reset();
+    frame.ahb.reset();
+    frame.stride = 0;
     releasePresentBuffer(frame.rgba);
     if (frame.window != nullptr) {
         ANativeWindow_release(frame.window);
@@ -928,7 +2238,8 @@ void releaseLastPresentedFrameLocked() {
 
 void rememberFrameForFallbackLocked(PresentFrame& frame,
                                     std::chrono::steady_clock::time_point presentedAt) {
-    if (frame.window == nullptr || frame.rgba.empty() || frame.tag == "real-fallback") {
+    if (frame.window == nullptr || frame.ahb != nullptr || frame.rgba.empty() ||
+        frame.tag == "real-fallback") {
         return;
     }
 
@@ -997,6 +2308,7 @@ bool makeFallbackFrameLocked(PresentFrame& out) {
 }
 
 uint64_t clearPresenterQueue(const char* reason) {
+    g_presentPhaseGeneration.fetch_add(1, std::memory_order_acq_rel);
     uint64_t cleared = 0;
     {
         std::lock_guard<std::mutex> lock(g_presentMutex);
@@ -1018,21 +2330,31 @@ uint64_t clearPresenterQueue(const char* reason) {
     return cleared;
 }
 
-void copyRgbaToWindowBuffer(const PresentFrame& frame, ANativeWindow_Buffer& dst) {
-    const int32_t dstW = std::min(dst.width, frame.displayWidth > 0 ? frame.displayWidth : frame.width);
-    const int32_t dstH = std::min(dst.height, frame.displayHeight > 0 ? frame.displayHeight : frame.height);
-    if (dstW <= 0 || dstH <= 0 || frame.width <= 0 || frame.height <= 0) {
+void copyPixelsToWindowBuffer(const uint8_t* src,
+                              int32_t srcW,
+                              int32_t srcH,
+                              int32_t srcStridePx,
+                              uint32_t srcBytesPerPixel,
+                              const PresentFrame& frame,
+                              ANativeWindow_Buffer& dst) {
+    const int32_t dstW = std::min(dst.width, frame.displayWidth > 0 ? frame.displayWidth : srcW);
+    const int32_t dstH = std::min(dst.height, frame.displayHeight > 0 ? frame.displayHeight : srcH);
+    if (src == nullptr || dstW <= 0 || dstH <= 0 || srcW <= 0 || srcH <= 0) {
         return;
     }
-
-    const uint8_t* src = frame.rgba.data();
+    const int32_t rowStridePx = srcStridePx > 0 ? srcStridePx : srcW;
     uint8_t* dstBase = static_cast<uint8_t*>(dst.bits);
-    const size_t pixelBytes = std::max<uint32_t>(frame.bytesPerPixel, 4U);
-    const size_t srcRowBytes = static_cast<size_t>(frame.width) * pixelBytes;
+    const size_t pixelBytes = std::max<uint32_t>(srcBytesPerPixel, 4U);
+    const size_t srcRowBytes = static_cast<size_t>(rowStridePx) * pixelBytes;
     const size_t dstRowBytes = static_cast<size_t>(dst.stride) * pixelBytes;
 
-    if (frame.width == dstW && frame.height == dstH) {
+    if (srcW == dstW && srcH == dstH) {
         const size_t copyRowBytes = static_cast<size_t>(dstW) * pixelBytes;
+        if (srcRowBytes == copyRowBytes && dstRowBytes == copyRowBytes) {
+            // 源/目标行宽一致且无 padding 时合并成一次连续拷贝，减少 1080 次 memcpy 调用。
+            std::memcpy(dstBase, src, copyRowBytes * static_cast<size_t>(dstH));
+            return;
+        }
         const uint8_t* srcRow = src;
         uint8_t* dstRow = dstBase;
         for (int32_t y = 0; y < dstH; ++y) {
@@ -1044,15 +2366,15 @@ void copyRgbaToWindowBuffer(const PresentFrame& frame, ANativeWindow_Buffer& dst
     }
 
     if (pixelBytes != 4u) {
-        const int64_t xStep = (static_cast<int64_t>(frame.width) << 32) / dstW;
-        const int64_t yStep = (static_cast<int64_t>(frame.height) << 32) / dstH;
+        const int64_t xStep = (static_cast<int64_t>(srcW) << 32) / dstW;
+        const int64_t yStep = (static_cast<int64_t>(srcH) << 32) / dstH;
         for (int32_t y = 0; y < dstH; ++y) {
-            const int32_t sy = std::min(static_cast<int32_t>((yStep * y) >> 32), frame.height - 1);
+            const int32_t sy = std::min(static_cast<int32_t>((yStep * y) >> 32), srcH - 1);
             const uint8_t* srcRow = src + static_cast<size_t>(sy) * srcRowBytes;
             uint8_t* dstRow = dstBase + static_cast<size_t>(y) * dstRowBytes;
             int64_t sxAcc = 0;
             for (int32_t x = 0; x < dstW; ++x) {
-                const int32_t sx = std::min(static_cast<int32_t>(sxAcc >> 32), frame.width - 1);
+                const int32_t sx = std::min(static_cast<int32_t>(sxAcc >> 32), srcW - 1);
                 std::memcpy(dstRow + static_cast<size_t>(x) * pixelBytes,
                             srcRow + static_cast<size_t>(sx) * pixelBytes,
                             pixelBytes);
@@ -1063,25 +2385,381 @@ void copyRgbaToWindowBuffer(const PresentFrame& frame, ANativeWindow_Buffer& dst
     }
 
     const auto* srcPixels = reinterpret_cast<const uint32_t*>(src);
-    const int64_t xStep = (static_cast<int64_t>(frame.width) << 32) / dstW;
-    const int64_t yStep = (static_cast<int64_t>(frame.height) << 32) / dstH;
+    const int64_t xStep = (static_cast<int64_t>(srcW) << 32) / dstW;
+    const int64_t yStep = (static_cast<int64_t>(srcH) << 32) / dstH;
 
     for (int32_t y = 0; y < dstH; ++y) {
-        const int32_t sy = std::min(static_cast<int32_t>((yStep * y) >> 32), frame.height - 1);
-        const uint32_t* srcRow = srcPixels + static_cast<size_t>(sy) * frame.width;
+        const int32_t sy = std::min(static_cast<int32_t>((yStep * y) >> 32), srcH - 1);
+        const uint32_t* srcRow = srcPixels + static_cast<size_t>(sy) * rowStridePx;
         auto* dstRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * dstRowBytes);
 
         int64_t sxAcc = 0;
         for (int32_t x = 0; x < dstW; ++x) {
-            const int32_t sx = std::min(static_cast<int32_t>(sxAcc >> 32), frame.width - 1);
+            const int32_t sx = std::min(static_cast<int32_t>(sxAcc >> 32), srcW - 1);
             dstRow[x] = srcRow[sx];
             sxAcc += xStep;
         }
     }
 }
 
-void presentFrameToWindow(PresentFrame frame, uint64_t epoch) {
-    if (frame.window == nullptr || frame.rgba.empty() || frame.width <= 0 || frame.height <= 0) {
+void copyRgbaToWindowBuffer(const PresentFrame& frame, ANativeWindow_Buffer& dst) {
+    copyPixelsToWindowBuffer(frame.rgba.data(), frame.width, frame.height, frame.width,
+                             frame.bytesPerPixel, frame, dst);
+}
+
+bool copyAhbToWindowBuffer(const PresentFrame& frame, ANativeWindow_Buffer& dst) {
+    if (frame.ahb == nullptr) {
+        return false;
+    }
+    void* srcPtr = nullptr;
+    const int lockResult = AHardwareBuffer_lock(
+        frame.ahb.get(), AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &srcPtr);
+    if (lockResult != 0 || srcPtr == nullptr) {
+        static std::atomic<uint32_t> s_lockErrors{0};
+        if (s_lockErrors.fetch_add(1, std::memory_order_relaxed) < 4) {
+            LOGE("stage3.3c: presenter AHB lock failed tag=%s rc=%d",
+                 frame.tag.c_str(), lockResult);
+        }
+        return false;
+    }
+    copyPixelsToWindowBuffer(static_cast<const uint8_t*>(srcPtr), frame.width, frame.height,
+                             frame.stride, frame.bytesPerPixel, frame, dst);
+    AHardwareBuffer_unlock(frame.ahb.get(), nullptr);
+    return true;
+}
+
+// OnCommit 在事务 apply 完成、准备上屏时就会回调（早于 OnComplete），在这里提前释放
+// PresentReadLease，避免生产者在 OnComplete 回调延迟时等 realOutput 复用等 5~20ms。
+void onSurfaceTransactionCommit(void* context, ASurfaceTransactionStats*) {
+    if (context == nullptr) {
+        return;
+    }
+    const uint64_t seq =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(context));
+    std::shared_ptr<PresentReadLease> lease;
+    AHardwareBuffer* ahb = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_surfacePendingMutex);
+        auto it = g_surfacePendingFrames.find(seq);
+        if (it == g_surfacePendingFrames.end()) {
+            return;
+        }
+        lease = it->second.frame.lease;
+        ahb = it->second.frame.ahb.get();
+        it->second.frame.lease.reset();
+    }
+    if (lease != nullptr) {
+        releasePresentLease(lease, ahb);
+    }
+}
+
+void onSurfaceTransactionComplete(void* context, ASurfaceTransactionStats* stats) {
+    const uint64_t seq =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(context));
+    SurfacePendingFrame entry;
+    {
+        std::lock_guard<std::mutex> lock(g_surfacePendingMutex);
+        auto it = g_surfacePendingFrames.find(seq);
+        if (it == g_surfacePendingFrames.end()) {
+            return;
+        }
+        entry = std::move(it->second);
+        g_surfacePendingFrames.erase(it);
+    }
+
+    int64_t latchNs = 0;
+    if (g_surfaceControlApi.getLatchTime != nullptr && stats != nullptr) {
+        latchNs = g_surfaceControlApi.getLatchTime(stats);
+    }
+    if (latchNs <= 0) {
+        latchNs = entry.desiredPresentNs;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_surfacePacingMutex);
+        ++g_surfaceLatchFrames;
+        PresentPacingStats& s = g_surfaceLatchPacing;
+        if (s.lastPostNs > 0 && latchNs > s.lastPostNs) {
+            const int64_t dt = latchNs - s.lastPostNs;
+            s.postSamples += 1;
+            s.postSumNs += dt;
+            if (s.postMinNs == 0 || dt < s.postMinNs) {
+                s.postMinNs = dt;
+            }
+            if (dt > s.postMaxNs) {
+                s.postMaxNs = dt;
+            }
+        }
+        s.lastPostNs = latchNs;
+        const int64_t contentTsNs = entry.frame.contentTimestampNs;
+        if (contentTsNs > 0) {
+            if (s.lastContentNs > 0 && contentTsNs > s.lastContentNs) {
+                const int64_t dt = contentTsNs - s.lastContentNs;
+                s.contentSamples += 1;
+                s.contentSumNs += dt;
+                if (s.contentMinNs == 0 || dt < s.contentMinNs) {
+                    s.contentMinNs = dt;
+                }
+                if (dt > s.contentMaxNs) {
+                    s.contentMaxNs = dt;
+                }
+            }
+            s.lastContentNs = contentTsNs;
+        }
+        if (entry.desiredPresentNs > 0) {
+            const int64_t lateNs = latchNs - entry.desiredPresentNs;
+            if (lateNs > 1'000'000LL) {
+                s.lateSamples += 1;
+                if (lateNs > s.lateMaxNs) {
+                    s.lateMaxNs = lateNs;
+                }
+            }
+        }
+        if (g_surfaceLatchFrames % 120u == 0u && s.postSamples > 0u) {
+            const double postAvgMs =
+                static_cast<double>(s.postSumNs) /
+                static_cast<double>(s.postSamples) / 1e6;
+            const double contentAvgMs = s.contentSamples > 0u
+                ? static_cast<double>(s.contentSumNs) /
+                      static_cast<double>(s.contentSamples) / 1e6
+                : 0.0;
+            const int64_t vsyncPeriodNs =
+                g_vsyncPeriodNs.load(std::memory_order_acquire);
+            LOGI("stage3.3c: pacing summary(surface) frames=%llu postInt "
+                 "avg=%.2fmin=%.2fmax=%.2fms contentInt avg=%.2fmin=%.2fmax=%.2fms "
+                 "late>1ms=%llu lateMax=%.2fms vsync=%d period=%.3fms",
+                 static_cast<unsigned long long>(g_surfaceLatchFrames),
+                 postAvgMs,
+                 static_cast<double>(s.postMinNs) / 1e6,
+                 static_cast<double>(s.postMaxNs) / 1e6,
+                 contentAvgMs,
+                 static_cast<double>(s.contentMinNs) / 1e6,
+                 static_cast<double>(s.contentMaxNs) / 1e6,
+                 static_cast<unsigned long long>(s.lateSamples),
+                 static_cast<double>(s.lateMaxNs) / 1e6,
+                 vsyncPeriodNs > 0 ? 1 : 0,
+                 static_cast<double>(vsyncPeriodNs) / 1e6);
+            s.resetWindow();
+        }
+    }
+
+    if (g_presenterEpoch.load(std::memory_order_acquire) == entry.epoch) {
+        recordPresentedFrame(entry.frame, 0);
+    }
+    releasePresentFrame(entry.frame);
+}
+
+// 同槽位丢弃旧帧：ASurfaceControl 直通路径新帧提交前，释放已提交到同一
+// desiredPresentTime 槽位的旧事务记录（SurfaceFlinger 以同槽位最新 buffer 为准）。
+void dropPendingSurfaceSlot(int64_t slotNs, uint64_t newSourceFrame) {
+    if (slotNs <= 0) {
+        return;
+    }
+    std::vector<PresentFrame> dropped;
+    uint64_t droppedOldFrame = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_surfacePendingMutex);
+        for (auto it = g_surfacePendingFrames.begin();
+             it != g_surfacePendingFrames.end();) {
+            if (it->second.desiredPresentNs == slotNs) {
+                droppedOldFrame = it->second.frame.sourceFrame;
+                dropped.push_back(std::move(it->second.frame));
+                it = g_surfacePendingFrames.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (dropped.empty()) {
+        return;
+    }
+    for (auto& frame : dropped) {
+        releasePresentFrame(frame);
+    }
+    g_statsPresenterDrops.fetch_add(dropped.size(), std::memory_order_relaxed);
+    static std::atomic<uint64_t> s_slotDrops{0};
+    const uint64_t drops = s_slotDrops.fetch_add(dropped.size(), std::memory_order_relaxed) + 1;
+    if (drops == 1 || (drops % 120) == 0) {
+        LOGW("stage3.3d: same-slot surface drop old slot=%lld oldSrc=%llu newSrc=%llu dropped=%zu",
+             static_cast<long long>(slotNs),
+             static_cast<unsigned long long>(droppedOldFrame),
+             static_cast<unsigned long long>(newSourceFrame),
+             dropped.size());
+    }
+}
+
+bool applySurfaceControlTransaction(PresentFrame&& frame, uint64_t epoch) {
+    auto& api = g_surfaceControlApi;
+    if (!api.ready || frame.surfaceControl == nullptr ||
+        frame.surfaceControl->control == nullptr || frame.ahb == nullptr ||
+        frame.desiredPresentNs <= 0) {
+        releasePresentFrame(frame);
+        return true;
+    }
+    const int64_t desiredPresentNs = frame.desiredPresentNs;
+    if (g_presenterEpoch.load(std::memory_order_acquire) != epoch) {
+        releasePresentFrame(frame);
+        return true;
+    }
+    dropPendingSurfaceSlot(desiredPresentNs, frame.sourceFrame);
+    // ASurfaceControl 事务自带 desiredPresentTime，Presenter 不应在 apply 前睡眠：
+    // 否则 40fps×3 这类一次任务连续产 3 帧的突发生产会把 Presenter 队列顶满并丢帧。
+    // 这里立即提交事务，由 SurfaceFlinger 按 desiredPresentTime 顺序排队上屏。
+
+    ASurfaceTransaction* tx = api.txCreate();
+    if (tx == nullptr) {
+        LOGE("stage3.3c: ASurfaceTransaction_create failed; dropping frame tag=%s",
+             frame.tag.c_str());
+        releasePresentFrame(frame);
+        return true;
+    }
+
+    ASurfaceControl* control = frame.surfaceControl->control;
+    AHardwareBuffer* ahb = frame.ahb.get();
+    ARect src{0, 0, frame.width, frame.height};
+    ARect dst{0, 0, frame.displayWidth, frame.displayHeight};
+    const ADataSpace dataspace = static_cast<ADataSpace>(frame.dataspace);
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_surfacePendingMutex);
+        seq = ++g_surfacePendingSeq;
+        g_surfacePendingFrames.emplace(
+            seq, SurfacePendingFrame{std::move(frame), epoch, desiredPresentNs});
+    }
+    api.setBuffer(tx, control, ahb, -1);
+    api.setBufferDataSpace(tx, control, dataspace);
+    api.setGeometry(tx, control, src, dst, 0);
+    api.setVisibility(tx, control, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+    api.setDesiredPresentTime(tx, surfacePresentDesiredTxNs(desiredPresentNs));
+    api.setOnComplete(tx, reinterpret_cast<void*>(static_cast<uintptr_t>(seq)),
+                      onSurfaceTransactionComplete);
+    if (api.setOnCommit != nullptr) {
+        api.setOnCommit(tx, reinterpret_cast<void*>(static_cast<uintptr_t>(seq)),
+                        onSurfaceTransactionCommit);
+    }
+    api.txApply(tx);
+    api.txDelete(tx);
+    return true;
+}
+
+void presentFrameToWindow(PresentFrame frame,
+                          uint64_t epoch,
+                          std::chrono::steady_clock::time_point& nextPresentAt,
+                          std::chrono::nanoseconds paceInterval,
+                          std::chrono::steady_clock::duration& presentWorkEstimate,
+                          PresentPacingStats& pacingStats) {
+    if (frame.window == nullptr || (frame.rgba.empty() && frame.ahb == nullptr) ||
+        frame.width <= 0 || frame.height <= 0) {
+        releasePresentFrame(frame);
+        return;
+    }
+    // 线程停止后不再触碰旧窗口/旧 AHB 租约；在阻塞窗口锁之前先释放资源。
+    if (g_presenterEpoch.load(std::memory_order_acquire) != epoch) {
+        releasePresentFrame(frame);
+        return;
+    }
+
+    // ASurfaceControl 直通：不锁窗口 buffer、不做 CPU 拷贝，直接提交 AHB 并交给
+    // SurfaceFlinger 按 desiredPresentTime 对齐真实 vsync 网格；AHB 租约在事务
+    // OnComplete 回调中释放，彻底避免等待期间占住生产者 buffer。
+    if (frame.ahb != nullptr && frame.surfaceControl != nullptr &&
+        frame.surfaceControl->control != nullptr && g_surfaceControlApi.ready &&
+        g_surfaceControlDirectEnabled.load(std::memory_order_acquire)) {
+        if (frame.desiredPresentNs <= 0) {
+            const auto now = std::chrono::steady_clock::now();
+            const int64_t nowNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    now.time_since_epoch()).count();
+            const int64_t last = g_vsyncLastNs.load(std::memory_order_acquire);
+            const int64_t period = g_vsyncPeriodNs.load(std::memory_order_acquire);
+            if (last > 0 && period >= 3'000'000LL && nowNs - last <= 200'000'000LL &&
+                last <= nowNs + 50'000'000LL) {
+                const int64_t minBoundary = nowNs + surfaceControlApplyLeadNs();
+                int64_t boundary = 0;
+                if (minBoundary <= last) {
+                    boundary = last + period;
+                } else {
+                    boundary = last +
+                        ((minBoundary - last + period - 1) / period) * period;
+                }
+                frame.desiredPresentNs = boundary;
+            }
+        }
+        if (frame.desiredPresentNs > 0) {
+            if (applySurfaceControlTransaction(std::move(frame), epoch)) {
+                return;
+            }
+        }
+    }
+
+    const bool hasDue = !isUnsetTimePoint(frame.dueAt);
+    const bool hasPace = paceInterval > std::chrono::nanoseconds::zero();
+    const auto zeroDuration = std::chrono::steady_clock::duration::zero();
+    const auto sliceCap =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::milliseconds(2));
+    std::chrono::steady_clock::time_point postTarget{};
+    std::chrono::steady_clock::time_point waitTarget{};
+    if (hasDue) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto maxWait = hasPace
+            ? paceInterval * 2
+            : std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::milliseconds(50));
+        // 防御异常远未来的 dueAt：最多等待 2 个输出间隔。
+        auto target = frame.dueAt;
+        if (target > now + maxWait) {
+            target = now + maxWait;
+        }
+        postTarget = target;
+        // 参考 peanuts-native InlineReadiness：按实测的窗口锁 + 拷贝 + post 耗时
+        // 预留提前量，等到 dueAt 之前足够近再拿窗口 buffer 锁，不持锁等待节拍。
+        auto budget = presentWorkEstimate > zeroDuration
+            ? presentWorkEstimate
+            : std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  std::chrono::milliseconds(3));
+        if (hasPace) {
+            const auto maxBudget = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                paceInterval / 2);
+            if (maxBudget > zeroDuration && budget > maxBudget) {
+                budget = maxBudget;
+            }
+        }
+        waitTarget = postTarget - budget;
+    } else if (hasPace) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto maxLag = paceInterval * 3;
+        if (isUnsetTimePoint(nextPresentAt) || now - nextPresentAt > maxLag ||
+            nextPresentAt > now + maxLag) {
+            nextPresentAt = now;
+        }
+        postTarget = now > nextPresentAt ? now : nextPresentAt;
+        auto budget = presentWorkEstimate > zeroDuration
+            ? presentWorkEstimate
+            : std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  std::chrono::milliseconds(3));
+        const auto maxBudget = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            paceInterval / 2);
+        if (maxBudget > zeroDuration && budget > maxBudget) {
+            budget = maxBudget;
+        }
+        waitTarget = postTarget - budget;
+    }
+
+    if (!isUnsetTimePoint(waitTarget)) {
+        while (std::chrono::steady_clock::now() < waitTarget) {
+            if (g_presenterEpoch.load(std::memory_order_acquire) != epoch) {
+                releasePresentFrame(frame);
+                return;
+            }
+            const auto remaining = waitTarget - std::chrono::steady_clock::now();
+            if (remaining <= zeroDuration) {
+                break;
+            }
+            std::this_thread::sleep_for(remaining < sliceCap ? remaining : sliceCap);
+        }
+    }
+    if (g_presenterEpoch.load(std::memory_order_acquire) != epoch) {
         releasePresentFrame(frame);
         return;
     }
@@ -1094,12 +2772,24 @@ void presentFrameToWindow(PresentFrame frame, uint64_t epoch) {
     if (rc != 0) {
         LOGE("stage3.3c: presenter ANativeWindow_lock(%s) rc=%d",
              frame.tag.c_str(), rc);
+        if (hasPace && !isUnsetTimePoint(postTarget)) {
+            nextPresentAt = postTarget + paceInterval;
+        } else {
+            pacePresenterFrame(nextPresentAt, paceInterval);
+        }
         releasePresentFrame(frame);
         return;
     }
 
+    const bool fromAhb = frame.ahb != nullptr;
     const auto copyStart = std::chrono::steady_clock::now();
-    copyRgbaToWindowBuffer(frame, dst);
+    if (fromAhb) {
+        copyAhbToWindowBuffer(frame, dst);
+        // 复制完成后立即释放租约，让生产者可以复用源 AHB。
+        releasePresentLease(frame.lease, frame.ahb.get());
+    } else {
+        copyRgbaToWindowBuffer(frame, dst);
+    }
     const auto copyEnd = std::chrono::steady_clock::now();
 
     const auto postStart = std::chrono::steady_clock::now();
@@ -1109,13 +2799,88 @@ void presentFrameToWindow(PresentFrame frame, uint64_t epoch) {
         LOGE("stage3.3c: presenter ANativeWindow_unlockAndPost(%s) rc=%d",
              frame.tag.c_str(), postRc);
     }
-    const auto totalEnd = std::chrono::steady_clock::now();
-    const int64_t totalMs = elapsedMs(totalStart, totalEnd);
+    const auto totalWork = postEnd - totalStart;
+    // 用实际 present 工作耗时更新提前量（1~12ms 限制，避免异常值长期影响节拍）。
+    const auto minWork = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::milliseconds(1));
+    const auto maxWork = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::milliseconds(12));
+    auto clampedWork = totalWork < minWork ? minWork : (totalWork > maxWork ? maxWork : totalWork);
+    presentWorkEstimate = (presentWorkEstimate * 3 + clampedWork) / 4;
+
+    if (hasDue) {
+        if (hasPace) {
+            nextPresentAt = postTarget + paceInterval;
+        } else {
+            nextPresentAt = {};
+        }
+    } else if (hasPace) {
+        const auto afterPost = std::chrono::steady_clock::now();
+        if (afterPost - nextPresentAt > paceInterval * 3) {
+            nextPresentAt = afterPost + paceInterval;
+        } else {
+            nextPresentAt += paceInterval;
+        }
+    } else {
+        nextPresentAt = {};
+    }
+
+    const int64_t postNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        postEnd.time_since_epoch()).count();
+    if (pacingStats.lastPostNs > 0 && postNs > pacingStats.lastPostNs) {
+        const int64_t dt = postNs - pacingStats.lastPostNs;
+        pacingStats.postSamples += 1;
+        pacingStats.postSumNs += dt;
+        if (pacingStats.postMinNs == 0 || dt < pacingStats.postMinNs) {
+            pacingStats.postMinNs = dt;
+        }
+        if (dt > pacingStats.postMaxNs) {
+            pacingStats.postMaxNs = dt;
+        }
+    }
+    pacingStats.lastPostNs = postNs;
+    if (frame.contentTimestampNs > 0) {
+        if (pacingStats.lastContentNs > 0 &&
+            frame.contentTimestampNs > pacingStats.lastContentNs) {
+            const int64_t dt = frame.contentTimestampNs - pacingStats.lastContentNs;
+            pacingStats.contentSamples += 1;
+            pacingStats.contentSumNs += dt;
+            if (pacingStats.contentMinNs == 0 || dt < pacingStats.contentMinNs) {
+                pacingStats.contentMinNs = dt;
+            }
+            if (dt > pacingStats.contentMaxNs) {
+                pacingStats.contentMaxNs = dt;
+            }
+        }
+        pacingStats.lastContentNs = frame.contentTimestampNs;
+    }
+    if (hasDue) {
+        const int64_t lateNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            postEnd - frame.dueAt).count();
+        if (lateNs > 1'000'000LL) {
+            pacingStats.lateSamples += 1;
+            if (lateNs > pacingStats.lateMaxNs) {
+                pacingStats.lateMaxNs = lateNs;
+            }
+        }
+    }
+
+    const int64_t totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        totalWork).count();
+    const int64_t paceLateMs = hasDue
+        ? std::chrono::duration_cast<std::chrono::milliseconds>(
+              postEnd - frame.dueAt).count()
+        : 0;
     if (postRc == 0) {
         std::lock_guard<std::mutex> lock(g_presentMutex);
         if (g_presenterEpoch.load(std::memory_order_acquire) == epoch) {
             recordPresentedFrame(frame, totalMs);
-            rememberFrameForFallbackLocked(frame, totalEnd);
+            if (fromAhb) {
+                // AHB 源会被流水线快速复用，不再保留其像素用于重复帧兜底。
+                releaseLastPresentedFrameLocked();
+            } else {
+                rememberFrameForFallbackLocked(frame, postEnd);
+            }
         }
     }
     releasePresentFrame(frame);
@@ -1124,7 +2889,8 @@ void presentFrameToWindow(PresentFrame frame, uint64_t epoch) {
     const bool logSample = (presentCount == 1 || (presentCount % 120) == 0);
     if (logSample || (totalMs >= kSlowPresentMs && shouldLogSlowEvent())) {
         LOGI("stage3.3c: presenter timing tag=%s count=%llu src=%llu/%u total=%lldms "
-             "winLock=%lldms copy=%lldms post=%lldms src=%dx%d display=%dx%d dst=%dx%d/stride=%d",
+             "winLock=%lldms copy=%lldms post=%lldms paceLate=%lldms ahb=%d src=%dx%d display=%dx%d "
+             "dst=%dx%d/stride=%d",
              frame.tag.c_str(),
              static_cast<unsigned long long>(presentCount),
              static_cast<unsigned long long>(frame.sourceFrame),
@@ -1133,17 +2899,108 @@ void presentFrameToWindow(PresentFrame frame, uint64_t epoch) {
              static_cast<long long>(elapsedMs(windowLockStart, windowLockEnd)),
              static_cast<long long>(elapsedMs(copyStart, copyEnd)),
              static_cast<long long>(elapsedMs(postStart, postEnd)),
+             static_cast<long long>(paceLateMs),
+             static_cast<int>(fromAhb),
              frame.width, frame.height,
              frame.displayWidth, frame.displayHeight,
              dst.width, dst.height, dst.stride);
     }
+    if (logSample && pacingStats.postSamples > 0) {
+        const double postAvgMs =
+            static_cast<double>(pacingStats.postSumNs) /
+            static_cast<double>(pacingStats.postSamples) / 1e6;
+        const double contentAvgMs = pacingStats.contentSamples > 0
+            ? static_cast<double>(pacingStats.contentSumNs) /
+                  static_cast<double>(pacingStats.contentSamples) / 1e6
+            : 0.0;
+        const int64_t vsyncPeriodNs = g_vsyncPeriodNs.load(std::memory_order_acquire);
+        LOGI("stage3.3c: pacing summary frames=%llu postInt avg=%.2fmin=%.2fmax=%.2fms "
+             "contentInt avg=%.2fmin=%.2fmax=%.2fms late>1ms=%llu lateMax=%.2fms "
+             "vsync=%d period=%.3fms",
+             static_cast<unsigned long long>(presentCount),
+             postAvgMs,
+             static_cast<double>(pacingStats.postMinNs) / 1e6,
+             static_cast<double>(pacingStats.postMaxNs) / 1e6,
+             contentAvgMs,
+             static_cast<double>(pacingStats.contentMinNs) / 1e6,
+             static_cast<double>(pacingStats.contentMaxNs) / 1e6,
+             static_cast<unsigned long long>(pacingStats.lateSamples),
+             static_cast<double>(pacingStats.lateMaxNs) / 1e6,
+             vsyncPeriodNs > 0 ? 1 : 0,
+             static_cast<double>(vsyncPeriodNs) / 1e6);
+        pacingStats.resetWindow();
+    }
+}
+
+void pinCurrentThreadToNonPrime(const char* workerName) {
+    const long ncpusValue = sysconf(_SC_NPROCESSORS_CONF);
+    const int cpuCount =
+        (ncpusValue > 0 && ncpusValue <= 32) ? static_cast<int>(ncpusValue) : 8;
+    if (cpuCount < 4) {
+        return;
+    }
+    long freqs[32]{};
+    long maxFreq = 0;
+    int freqCount = 0;
+    for (int i = 0; i < cpuCount; ++i) {
+        char path[96]{};
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE* file = std::fopen(path, "r");
+        if (file == nullptr) {
+            continue;
+        }
+        long khz = 0;
+        if (std::fscanf(file, "%ld", &khz) == 1 && khz > 0) {
+            freqs[i] = khz;
+            maxFreq = std::max(maxFreq, khz);
+            ++freqCount;
+        }
+        std::fclose(file);
+    }
+
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    int pinned = 0;
+    uint32_t mask = 0;
+    if (freqCount >= 4 && maxFreq > 0) {
+        for (int i = 0; i < cpuCount; ++i) {
+            if (freqs[i] > 0 && freqs[i] < maxFreq) {
+                CPU_SET(i, &cpuset);
+                mask |= (1U << i);
+                ++pinned;
+            }
+        }
+    }
+    // 与 NPU worker 相同的回退：8 核 SoC 上排除最高的 2 个 Prime CPU。
+    if (pinned < 2 && cpuCount >= 8) {
+        CPU_ZERO(&cpuset);
+        pinned = 0;
+        mask = 0;
+        const int limit = std::min(cpuCount - 2, 6);
+        for (int i = 0; i < limit; ++i) {
+            CPU_SET(i, &cpuset);
+            mask |= (1U << i);
+            ++pinned;
+        }
+    }
+    if (pinned >= 2 && sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+        LOGI("Pinned %s thread to %d non-Prime CPUs (mask=0x%x, max_prime=%ldkHz)",
+             workerName != nullptr ? workerName : "worker", pinned, mask, maxFreq);
+    }
 }
 
 void presenterLoop(uint64_t epoch) {
+    pinCurrentThreadToNonPrime("presenter");
+    ensureVsyncMonitorStarted();
     const auto isCurrentEpoch = [epoch]() {
         return g_presenterEpoch.load(std::memory_order_acquire) == epoch;
     };
     std::chrono::steady_clock::time_point nextPresentAt{};
+    std::chrono::steady_clock::duration presentWorkEstimate =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::milliseconds(3));
+    PresentPacingStats pacingStats;
     for (;;) {
         PresentFrame frame;
         {
@@ -1163,7 +3020,8 @@ void presenterLoop(uint64_t epoch) {
                 }
 
                 const auto now = std::chrono::steady_clock::now();
-                if (isUnsetTimePoint(nextPresentAt) || now - nextPresentAt > interval * 3) {
+                if (isUnsetTimePoint(nextPresentAt) || now - nextPresentAt > interval * 3 ||
+                    nextPresentAt > now + interval * 3) {
                     nextPresentAt = now + interval;
                 }
                 if (now >= nextPresentAt) {
@@ -1203,9 +3061,11 @@ void presenterLoop(uint64_t epoch) {
             }
         }
         const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
-        pacePresenterFrame(nextPresentAt, presenterIntervalForTarget(targetFps));
-        presentFrameToWindow(std::move(frame), epoch);
+        presentFrameToWindow(std::move(frame), epoch, nextPresentAt,
+                             presenterIntervalForTarget(targetFps),
+                             presentWorkEstimate, pacingStats);
     }
+    g_presenterExitedEpoch.store(epoch, std::memory_order_release);
     LOGI("stage3.3c: presenter thread exit epoch=%llu",
          static_cast<unsigned long long>(epoch));
 }
@@ -1222,6 +3082,7 @@ void ensurePresenterThreadLocked() {
 
 void stopPresenterThread() {
     std::thread presenter;
+    const uint64_t oldEpoch = g_presenterEpoch.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> lock(g_presentMutex);
         g_presenterEpoch.fetch_add(1, std::memory_order_acq_rel);
@@ -1235,13 +3096,48 @@ void stopPresenterThread() {
         g_presentDropped = 0;
         presenter = std::move(g_presentThread);
     }
+    resetOutputPhaseClock();
     g_presentCv.notify_all();
     if (presenter.joinable()) {
-        // 不阻塞调用方：旧线程可能卡在 ANativeWindow_lock（BufferQueue 满或 Surface
-        // 正在销毁）。detach 后它在返回时会因 epoch 失效退出，且不再改动新会话状态。
-        presenter.detach();
-        LOGI("stage3.3c: presenter thread detached (non-blocking stop)");
+        // 等待体有界且会检查 epoch，正常情况下旧线程会很快退出；优先 join 回收，
+        // 仅当它仍阻塞在 ANativeWindow_lock（BufferQueue 满或 Surface 正在销毁）时
+        // 回退 detach，避免卡住调用方。
+        bool exited = false;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (g_presenterExitedEpoch.load(std::memory_order_acquire) == oldEpoch) {
+                exited = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (exited) {
+            presenter.join();
+            LOGI("stage3.3c: presenter thread joined epoch=%llu",
+                 static_cast<unsigned long long>(oldEpoch));
+        } else {
+            presenter.detach();
+            LOGW("stage3.3c: presenter thread detached while still exiting epoch=%llu",
+                 static_cast<unsigned long long>(oldEpoch));
+        }
     }
+    {
+        std::unordered_map<uint64_t, SurfacePendingFrame> pending;
+        {
+            std::lock_guard<std::mutex> lock(g_surfacePendingMutex);
+            pending.swap(g_surfacePendingFrames);
+        }
+        for (auto& kv : pending) {
+            releasePresentFrame(kv.second.frame);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_surfacePacingMutex);
+        g_surfaceLatchPacing = PresentPacingStats{};
+        g_surfaceLatchFrames = 0;
+    }
+    releaseAllPresentLeases();
     clearPresentBufferPool();
 }
 
@@ -1626,7 +3522,10 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
     if (vkEnumerateInstanceVersion != nullptr) {
         uint32_t loaderVersion = VK_API_VERSION_1_1;
         if (vkEnumerateInstanceVersion(&loaderVersion) == VK_SUCCESS &&
-            loaderVersion >= VK_API_VERSION_1_2) {
+            loaderVersion >= VK_API_VERSION_1_3) {
+            instanceApiVersion = VK_API_VERSION_1_3;
+        } else if (vkEnumerateInstanceVersion(&loaderVersion) == VK_SUCCESS &&
+                   loaderVersion >= VK_API_VERSION_1_2) {
             instanceApiVersion = VK_API_VERSION_1_2;
         }
     }
@@ -1739,9 +3638,19 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
         .pQueuePriorities = &queuePriority,
     };
 
-    // Frayxel 需要 shaderStorageImageWriteWithoutFormat / ExtendedFormats 与 shaderFloat16。
+    // Frayxel 需要 shaderStorageImageWriteWithoutFormat / ExtendedFormats 与 shaderFloat16；
+    // FSR4 Lite NPU 中间 pass 额外使用 integer dot product（DP4a）。
+    VkPhysicalDeviceProperties gpuProps{};
+    vkGetPhysicalDeviceProperties(ctx->physicalDevice, &gpuProps);
+    const bool deviceVk13 = gpuProps.apiVersion >= VK_API_VERSION_1_3;
+    VkPhysicalDeviceVulkan13Features available13{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+    };
     VkPhysicalDeviceVulkan12Features available12{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = (ctx->apiVersion >= VK_API_VERSION_1_2 && deviceVk13)
+            ? static_cast<void*>(&available13)
+            : nullptr,
     };
     VkPhysicalDeviceShaderFloat16Int8Features availableF16Ext{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
@@ -1759,8 +3668,6 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
     } else {
         vkGetPhysicalDeviceFeatures(ctx->physicalDevice, &availableFeatures.features);
     }
-    VkPhysicalDeviceProperties gpuProps{};
-    vkGetPhysicalDeviceProperties(ctx->physicalDevice, &gpuProps);
     const bool supportsWriteWithoutFormat =
         availableFeatures.features.shaderStorageImageWriteWithoutFormat == VK_TRUE;
     const bool supportsExtendedFormats =
@@ -1778,8 +3685,17 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
     enabledFeatures.shaderStorageImageExtendedFormats =
         supportsExtendedFormats ? VK_TRUE : VK_FALSE;
 
+    VkPhysicalDeviceVulkan13Features enabled13{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .shaderIntegerDotProduct =
+            (deviceVk13 && available13.shaderIntegerDotProduct == VK_TRUE) ? VK_TRUE : VK_FALSE,
+    };
     VkPhysicalDeviceVulkan12Features enabled12{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = deviceVk13 ? static_cast<void*>(&enabled13) : nullptr,
+        .storageBuffer8BitAccess =
+            (ctx->apiVersion >= VK_API_VERSION_1_2 && available12.storageBuffer8BitAccess == VK_TRUE)
+                ? VK_TRUE : VK_FALSE,
         .shaderFloat16 = supportsShaderFloat16 ? VK_TRUE : VK_FALSE,
     };
     VkPhysicalDeviceShaderFloat16Int8Features enabledF16Ext{
@@ -1791,12 +3707,10 @@ std::unique_ptr<VulkanContext> buildVulkanContext() {
         .pNext = nullptr,
         .samplerYcbcrConversion = VK_TRUE,
     };
-    if (supportsShaderFloat16) {
-        if (ctx->apiVersion >= VK_API_VERSION_1_2) {
-            ycbcrFeatures.pNext = &enabled12;
-        } else if (useF16Extension) {
-            ycbcrFeatures.pNext = &enabledF16Ext;
-        }
+    if (ctx->apiVersion >= VK_API_VERSION_1_2) {
+        ycbcrFeatures.pNext = &enabled12;
+    } else if (supportsShaderFloat16 && useF16Extension) {
+        ycbcrFeatures.pNext = &enabledF16Ext;
     }
 
     std::vector<const char*> enabledExts(std::begin(kRequiredExts), std::end(kRequiredExts));
@@ -1921,6 +3835,12 @@ void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
         resources.realOutput1View = VK_NULL_HANDLE;
         resources.realOutput1Image = VK_NULL_HANDLE;
         resources.realOutput1Memory = VK_NULL_HANDLE;
+        resources.realOutput2View = VK_NULL_HANDLE;
+        resources.realOutput2Image = VK_NULL_HANDLE;
+        resources.realOutput2Memory = VK_NULL_HANDLE;
+        resources.realOutput3View = VK_NULL_HANDLE;
+        resources.realOutput3Image = VK_NULL_HANDLE;
+        resources.realOutput3Memory = VK_NULL_HANDLE;
         resources.input1View = VK_NULL_HANDLE;
         resources.input1Image = VK_NULL_HANDLE;
         resources.input1Memory = VK_NULL_HANDLE;
@@ -1936,6 +3856,9 @@ void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
         resources.dsSets[3] = VK_NULL_HANDLE;
         resources.input1.release();
         resources.realOutput1.release();
+        resources.realOutput2.release();
+        resources.realOutput3.release();
+        resources.realOutputSlotCount = 2;
         resources.fxAsyncEnabled = false;
         return;
     }
@@ -1951,6 +3874,30 @@ void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
         if (resources.realOutput1Memory != VK_NULL_HANDLE) {
             vkFreeMemory(device, resources.realOutput1Memory, nullptr);
             resources.realOutput1Memory = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput2View != VK_NULL_HANDLE) {
+            vkDestroyImageView(device, resources.realOutput2View, nullptr);
+            resources.realOutput2View = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput2Image != VK_NULL_HANDLE) {
+            vkDestroyImage(device, resources.realOutput2Image, nullptr);
+            resources.realOutput2Image = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput2Memory != VK_NULL_HANDLE) {
+            vkFreeMemory(device, resources.realOutput2Memory, nullptr);
+            resources.realOutput2Memory = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput3View != VK_NULL_HANDLE) {
+            vkDestroyImageView(device, resources.realOutput3View, nullptr);
+            resources.realOutput3View = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput3Image != VK_NULL_HANDLE) {
+            vkDestroyImage(device, resources.realOutput3Image, nullptr);
+            resources.realOutput3Image = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput3Memory != VK_NULL_HANDLE) {
+            vkFreeMemory(device, resources.realOutput3Memory, nullptr);
+            resources.realOutput3Memory = VK_NULL_HANDLE;
         }
         if (resources.input1View != VK_NULL_HANDLE) {
             vkDestroyImageView(device, resources.input1View, nullptr);
@@ -1992,6 +3939,9 @@ void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
     resources.dsSets[3] = VK_NULL_HANDLE;
     resources.input1.reset();
     resources.realOutput1.reset();
+    resources.realOutput2.reset();
+    resources.realOutput3.reset();
+    resources.realOutputSlotCount = 2;
     resources.fxAsyncEnabled = false;
 }
 
@@ -2173,6 +4123,112 @@ void ensureFrayxelStreamLocked(ContextResources& resources) {
          resources.fxCapFlags);
 }
 
+void resetBootGeometry() {
+    g_bootStreamWidth.store(0, std::memory_order_release);
+    g_bootStreamHeight.store(0, std::memory_order_release);
+    g_bootDecoderWidth.store(0, std::memory_order_release);
+    g_bootDecoderHeight.store(0, std::memory_order_release);
+}
+
+struct DecoderGeometry {
+    uint32_t streamWidth{0};
+    uint32_t streamHeight{0};
+    float srcUvScaleX{1.0F};
+    float srcUvScaleY{1.0F};
+    bool actualLargerThanRequested{false};
+};
+
+DecoderGeometry resolveDecoderGeometry(const AHardwareBuffer_Desc& desc,
+                                       int requestedWidth,
+                                       int requestedHeight) {
+    DecoderGeometry geo{};
+    const uint32_t descW = desc.width;
+    const uint32_t descH = desc.height;
+    uint32_t reqW = requestedWidth > 0 ? static_cast<uint32_t>(requestedWidth) : 0;
+    uint32_t reqH = requestedHeight > 0 ? static_cast<uint32_t>(requestedHeight) : 0;
+    if (reqW == 0 || reqH == 0) {
+        reqW = descW;
+        reqH = descH;
+    }
+    // Decoder 实际输出明显大于上层请求尺寸（例如请求 720p 但实际解码出 1080p）时，
+    // 以 AHB 实际尺寸作为流尺寸，避免只采样左上角请求区域再放大；小幅差异视为对齐
+    // padding，仍按请求尺寸配合 srcUvScale 裁掉。
+    const bool descLargerWidth =
+        descW > reqW &&
+        static_cast<uint64_t>(descW) * 10ULL > static_cast<uint64_t>(reqW) * 11ULL;
+    const bool descLargerHeight =
+        descH > reqH &&
+        static_cast<uint64_t>(descH) * 10ULL > static_cast<uint64_t>(reqH) * 11ULL;
+    geo.actualLargerThanRequested = descLargerWidth || descLargerHeight;
+    if (geo.actualLargerThanRequested) {
+        geo.streamWidth = descW;
+        geo.streamHeight = descH;
+        geo.srcUvScaleX = 1.0F;
+        geo.srcUvScaleY = 1.0F;
+    } else {
+        geo.streamWidth = reqW;
+        geo.streamHeight = reqH;
+        if (descW > 0 && geo.streamWidth > 0) {
+            geo.srcUvScaleX = std::min(
+                1.0F, static_cast<float>(geo.streamWidth) / static_cast<float>(descW));
+        }
+        if (descH > 0 && geo.streamHeight > 0) {
+            geo.srcUvScaleY = std::min(
+                1.0F, static_cast<float>(geo.streamHeight) / static_cast<float>(descH));
+        }
+    }
+    return geo;
+}
+
+bool geometryMatchesBootLocked(const DecoderGeometry& geometry,
+                               const AHardwareBuffer_Desc& desc) {
+    return g_bootStreamWidth.load(std::memory_order_acquire) == geometry.streamWidth &&
+           g_bootStreamHeight.load(std::memory_order_acquire) == geometry.streamHeight &&
+           g_bootDecoderWidth.load(std::memory_order_acquire) == desc.width &&
+           g_bootDecoderHeight.load(std::memory_order_acquire) == desc.height;
+}
+
+bool teardownContextForRebootstrapLocked() {
+    g_contextBootState.store(ContextBootState::kUninitialized, std::memory_order_release);
+    resetBootGeometry();
+    if (g_context != nullptr) {
+        LOGI("stage3.2 rebuild: tearing down context stream=%ux%u decoder=%ux%u present=%ux%u",
+             g_context->streamWidth, g_context->streamHeight,
+             g_context->decoderWidth, g_context->decoderHeight,
+             g_context->presentWidth, g_context->presentHeight);
+        if (g_context->fxAsyncEnabled) {
+            stopFrayxelAsyncConsumerLocked(*g_context);
+        }
+        stopPresenterThread();
+        const bool shouldFinalizeLsfg = g_context->engine == kEngineLsfg;
+        if (g_context->fxStream != nullptr) {
+            destroyFrayxelStreamLocked(*g_context);
+        }
+        if (shouldFinalizeLsfg) {
+            LSFG_3_1::finalize();
+        }
+    } else {
+        stopPresenterThread();
+    }
+    g_context.reset();
+    bool vkIdle = true;
+    if (g_vk != nullptr && g_vk->device != VK_NULL_HANDLE) {
+        vkIdle = waitQueueIdleWithTimeout(g_vk->device, g_vk->queue,
+                                          1'000'000'000ULL, "context rebuild");
+    }
+    if (vkIdle) {
+        NpuUpscaler::shutdown();
+        g_vk.reset();
+    } else {
+        LOGW("context rebuild: GPU stalled; leaking Vulkan device");
+        NpuUpscaler::abandon();
+        g_vk.release();
+        g_contextBootState.store(ContextBootState::kFailed, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
 bool ensureVulkanAhbReady(AHardwareBuffer* ahb, int width, int height, int format) {
     if (ahb == nullptr) {
         return false;
@@ -2198,11 +4254,12 @@ bool ensureVulkanAhbReady(AHardwareBuffer* ahb, int width, int height, int forma
     return ready;
 }
 
-bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
-                               int width,
-                               int height,
-                               int format,
-                               int64_t sessionId) {
+bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
+                                   int width,
+                                   int height,
+                                   int format,
+                                   int64_t sessionId,
+                                   bool prewarmProbe) {
     if (sessionId >= 0 &&
         sessionId != g_activeSessionId.load(std::memory_order_acquire)) {
         return false;
@@ -2211,11 +4268,16 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         return false;
     }
 
+    AHardwareBuffer_Desc decoderDesc{};
+    AHardwareBuffer_describe(decoderAhb, &decoderDesc);
+    const DecoderGeometry geometry = resolveDecoderGeometry(decoderDesc, width, height);
+
     const ContextBootState state = g_contextBootState.load(std::memory_order_acquire);
     if (state == ContextBootState::kReady) {
-        return true;
-    }
-    if (state == ContextBootState::kFailed) {
+        if (prewarmProbe || geometryMatchesBootLocked(geometry, decoderDesc)) {
+            return true;
+        }
+    } else if (state == ContextBootState::kFailed) {
         return false;
     }
 
@@ -2226,21 +4288,31 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
     }
     const ContextBootState stateAfterLock = g_contextBootState.load(std::memory_order_acquire);
     if (stateAfterLock == ContextBootState::kReady) {
-        return true;
-    }
-    if (stateAfterLock == ContextBootState::kFailed) {
+        if (prewarmProbe || geometryMatchesBootLocked(geometry, decoderDesc)) {
+            return true;
+        }
+        const uint32_t prevStreamW = g_bootStreamWidth.load(std::memory_order_acquire);
+        const uint32_t prevStreamH = g_bootStreamHeight.load(std::memory_order_acquire);
+        const uint32_t prevDecoderW = g_bootDecoderWidth.load(std::memory_order_acquire);
+        const uint32_t prevDecoderH = g_bootDecoderHeight.load(std::memory_order_acquire);
+        LOGW("stage3.2 re-bootstrap: decoder geometry changed "
+             "context stream=%ux%u decoder=%ux%u -> reader=%dx%d decoder=%ux%u stream=%ux%u "
+             "uvScale=%.4fx%.4f",
+             prevStreamW, prevStreamH, prevDecoderW, prevDecoderH,
+             width, height,
+             decoderDesc.width, decoderDesc.height,
+             geometry.streamWidth, geometry.streamHeight,
+             geometry.srcUvScaleX, geometry.srcUvScaleY);
+        if (!teardownContextForRebootstrapLocked()) {
+            return false;
+        }
+    } else if (stateAfterLock == ContextBootState::kFailed) {
         return false;
     }
 
     try {
-        AHardwareBuffer_Desc decoderDesc{};
-        AHardwareBuffer_describe(decoderAhb, &decoderDesc);
-        const uint32_t streamWidth = width > 0
-            ? static_cast<uint32_t>(width)
-            : decoderDesc.width;
-        const uint32_t streamHeight = height > 0
-            ? static_cast<uint32_t>(height)
-            : decoderDesc.height;
+        const uint32_t streamWidth = geometry.streamWidth;
+        const uint32_t streamHeight = geometry.streamHeight;
         const VkExtent2D fgExtent = chooseFramegenExtent(
             streamWidth,
             streamHeight,
@@ -2250,10 +4322,22 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         const uint32_t ctxHeight = fgExtent.height;
         const auto bootStart = std::chrono::steady_clock::now();
 
-        LOGI("stage3.2 bootstrap start: owned RGBA AHB context %ux%u stream=%ux%u decoder=%ux%u fmt=0x%x usage=0x%llx target=%d internalWidth=%d outputScale=%d",
+        if (geometry.actualLargerThanRequested) {
+            static std::atomic<uint32_t> s_actualSizeWarnings{0};
+            if (s_actualSizeWarnings.fetch_add(1, std::memory_order_relaxed) < 4) {
+                LOGW("stage3.2 decoder size override: reader=%dx%d ahb=%ux%u -> stream=%ux%u",
+                     width, height, decoderDesc.width, decoderDesc.height,
+                     streamWidth, streamHeight);
+            }
+        }
+
+        LOGI("stage3.2 bootstrap start: owned RGBA AHB context %ux%u stream=%ux%u decoder=%ux%u "
+             "requested=%dx%d actualOverride=%d fmt=0x%x usage=0x%llx target=%d internalWidth=%d outputScale=%d",
              ctxWidth, ctxHeight,
              streamWidth, streamHeight,
              decoderDesc.width, decoderDesc.height,
+             width, height,
+             static_cast<int>(geometry.actualLargerThanRequested),
              decoderDesc.format,
              static_cast<unsigned long long>(decoderDesc.usage),
              g_outputFrameRate.load(std::memory_order_acquire),
@@ -2300,12 +4384,12 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
         resources->height = ctxHeight;
         resources->streamWidth = streamWidth;
         resources->streamHeight = streamHeight;
+        resources->decoderWidth = decoderDesc.width;
+        resources->decoderHeight = decoderDesc.height;
+        resources->srcUvScaleX = geometry.srcUvScaleX;
+        resources->srcUvScaleY = geometry.srcUvScaleY;
         const int32_t outputScalePercent = g_outputScalePercent.load(std::memory_order_acquire);
-        resources->presentWidth = scaleOutputDimension(streamWidth, outputScalePercent);
-        resources->presentHeight = scaleOutputDimension(streamHeight, outputScalePercent);
-        resources->realUpscaleEnabled =
-            resources->presentWidth != resources->streamWidth ||
-            resources->presentHeight != resources->streamHeight;
+        const bool npuRequested = g_npuUpscale.load(std::memory_order_acquire);
         const int32_t hdrMode = g_hdrMode.load(std::memory_order_acquire);
         const bool hdrFullRange = g_hdrFullRange.load(std::memory_order_acquire);
         resources->hdrMode = hdrMode;
@@ -2348,16 +4432,66 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
                 }
             }
         }
-        if (decoderDesc.width > 0 && streamWidth > 0) {
-            resources->srcUvScaleX = std::min(
-                1.0F,
-                static_cast<float>(streamWidth) / static_cast<float>(decoderDesc.width));
+        bool npuConfigured = false;
+        {
+            NpuUpscaler::setSubmitHook(npuSubmitHook);
+            std::string npuDir;
+            {
+                std::lock_guard<std::mutex> lock(g_npuDirMutex);
+                npuDir = g_npuFsr4Dir;
+            }
+            if (npuRequested) {
+                // 仅当实际流尺寸/格式适配 FSR4 Lite NPU（SDR RGBA8、<=1080p、16:9）
+                // 且配置成功时才强制 1920x1080 输出；否则回退到原画质增强/原尺寸。
+                const uint64_t aspectScaled =
+                    static_cast<uint64_t>(streamWidth) * 9ULL * 100ULL;
+                const uint64_t target16x9 =
+                    static_cast<uint64_t>(streamHeight) * 16ULL;
+                const bool aspectNear16x9 =
+                    aspectScaled >= target16x9 * 95ULL &&
+                    aspectScaled <= target16x9 * 105ULL;
+                const bool sourceEligible =
+                    !resources->hdrPassthrough &&
+                    resources->vkFormat == VK_FORMAT_R8G8B8A8_UNORM &&
+                    streamWidth >= 426 && streamHeight >= 240 &&
+                    streamWidth <= 1920 && streamHeight <= 1080 &&
+                    aspectNear16x9;
+                if (!sourceEligible || npuDir.empty()) {
+                    LOGW("NPU upscale skipped: stream=%ux%u fmt=%d hdr=%d aspect16x9=%d dir=%s",
+                         streamWidth, streamHeight,
+                         static_cast<int>(resources->vkFormat),
+                         static_cast<int>(resources->hdrPassthrough),
+                         static_cast<int>(aspectNear16x9),
+                         npuDir.empty() ? "<empty>" : npuDir.c_str());
+                } else {
+                    NpuUpscaler::VulkanInfo info{};
+                    info.instance = g_vk->instance;
+                    info.physicalDevice = g_vk->physicalDevice;
+                    info.device = g_vk->device;
+                    info.queue = g_vk->queue;
+                    info.queueFamilyIndex = g_vk->queueFamilyIndex;
+                    info.instanceProcAddr = g_vk->instanceProcAddr;
+                    info.deviceProcAddr = g_vk->deviceProcAddr;
+                    npuConfigured = NpuUpscaler::configure(info, npuDir);
+                    if (!npuConfigured) {
+                        LOGW("NPU upscale requested but FSR4 Lite NPU is unavailable; using GPU upscaler");
+                    }
+                }
+            }
         }
-        if (decoderDesc.height > 0 && streamHeight > 0) {
-            resources->srcUvScaleY = std::min(
-                1.0F,
-                static_cast<float>(streamHeight) / static_cast<float>(decoderDesc.height));
+        if (npuConfigured) {
+            // NPU 超分固定输出 1920x1080，画质增强选项在 UI 中同时禁用。
+            resources->presentWidth = 1920u;
+            resources->presentHeight = 1080u;
+            LOGI("NPU upscale enabled: forcing present output 1920x1080 (outputScale=%d%% ignored)",
+                 outputScalePercent);
+        } else {
+            resources->presentWidth = scaleOutputDimension(streamWidth, outputScalePercent);
+            resources->presentHeight = scaleOutputDimension(streamHeight, outputScalePercent);
         }
+        resources->realUpscaleEnabled =
+            resources->presentWidth != resources->streamWidth ||
+            resources->presentHeight != resources->streamHeight;
         const auto allocateStart = std::chrono::steady_clock::now();
         resources->input0 = allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat);
         // Frayxel 同步路径只读 input0；LSFG 与 Frayxel 异步双槽才需要 input1（整帧乒乓）。
@@ -2377,11 +4511,47 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
                 resources->realOutput1.reset();
                 resources->fxAsyncEnabled = false;
             }
+            if (resources->fxAsyncEnabled && resources->realUpscaleEnabled) {
+                try {
+                    resources->realOutput2 = allocateOwnedColorAhb(
+                        resources->presentWidth, resources->presentHeight,
+                        resources->presentAhbFormat);
+                    resources->realOutput3 = allocateOwnedColorAhb(
+                        resources->presentWidth, resources->presentHeight,
+                        resources->presentAhbFormat);
+                } catch (const std::exception& e) {
+                    LOGW("Frayxel async: realOutput pool limited to 2 slots (%s)", e.what());
+                    resources->realOutput2.reset();
+                    resources->realOutput3.reset();
+                }
+            }
         }
         resources->realOutput = allocateOwnedColorAhb(
             resources->presentWidth, resources->presentHeight, resources->presentAhbFormat);
-        resources->interpOutput = allocateOwnedColorAhb(
-            resources->presentWidth, resources->presentHeight, resources->presentAhbFormat);
+        // 插帧输出 AHB 池：<=1080p 使用 4 槽降低 Presenter 读取期间的租约阻塞，
+        // 更高分辨率控制显存/内存占用只保留 2 槽；额外槽分配失败时降级为已成功数量。
+        const bool useFourInterpBuffers =
+            static_cast<uint64_t>(resources->presentWidth) * resources->presentHeight <=
+            1920ULL * 1080ULL;
+        const uint32_t desiredInterpBuffers = useFourInterpBuffers ? 4u : 2u;
+        resources->interpOutputCount = 0;
+        for (uint32_t i = 0; i < desiredInterpBuffers; ++i) {
+            try {
+                resources->interpOutputs[i].ahb = allocateOwnedColorAhb(
+                    resources->presentWidth, resources->presentHeight,
+                    resources->presentAhbFormat);
+                resources->interpOutputCount = i + 1u;
+            } catch (const std::exception& e) {
+                if (i < 2u) {
+                    throw;
+                }
+                LOGW("interpOutput pool limited to %u buffers: extra AHB allocation failed (%s)",
+                     resources->interpOutputCount, e.what());
+                break;
+            }
+        }
+        LOGI("interpOutput AHB pool slots=%u present=%ux%u",
+             resources->interpOutputCount, resources->presentWidth, resources->presentHeight);
         if (engine == kEngineLsfg) {
             resources->outputs.emplace_back(
                 allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat));
@@ -2499,14 +4669,80 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
                     releaseFrayxelAsyncExtrasLocked(*resources);
                 }
             }
-            auto interp = importOwnedColorAhb(g_vk->device, g_vk->memProps,
-                                              resources->interpOutput.get(),
-                                              resources->presentWidth,
-                                              resources->presentHeight,
-                                              resources->presentVkFormat);
-            resources->interpOutputImage = interp.image;
-            resources->interpOutputMemory = interp.memory;
-            resources->interpOutputView = interp.view;
+            if (resources->fxAsyncEnabled && resources->realOutput2 != nullptr &&
+                resources->realOutput3 != nullptr) {
+                try {
+                    auto real2 = importOwnedColorAhb(g_vk->device, g_vk->memProps,
+                                                     resources->realOutput2.get(),
+                                                     resources->presentWidth,
+                                                     resources->presentHeight,
+                                                     resources->presentVkFormat);
+                    resources->realOutput2Image = real2.image;
+                    resources->realOutput2Memory = real2.memory;
+                    resources->realOutput2View = real2.view;
+                    auto real3 = importOwnedColorAhb(g_vk->device, g_vk->memProps,
+                                                     resources->realOutput3.get(),
+                                                     resources->presentWidth,
+                                                     resources->presentHeight,
+                                                     resources->presentVkFormat);
+                    resources->realOutput3Image = real3.image;
+                    resources->realOutput3Memory = real3.memory;
+                    resources->realOutput3View = real3.view;
+                    resources->realOutputSlotCount = kRealOutputSlots;
+                } catch (const std::exception& e) {
+                    LOGW("Frayxel async: realOutput import limited to 2 slots (%s)", e.what());
+                    if (resources->realOutput2View != VK_NULL_HANDLE) {
+                        vkDestroyImageView(g_vk->device, resources->realOutput2View, nullptr);
+                    }
+                    if (resources->realOutput2Image != VK_NULL_HANDLE) {
+                        vkDestroyImage(g_vk->device, resources->realOutput2Image, nullptr);
+                    }
+                    if (resources->realOutput2Memory != VK_NULL_HANDLE) {
+                        vkFreeMemory(g_vk->device, resources->realOutput2Memory, nullptr);
+                    }
+                    if (resources->realOutput3View != VK_NULL_HANDLE) {
+                        vkDestroyImageView(g_vk->device, resources->realOutput3View, nullptr);
+                    }
+                    if (resources->realOutput3Image != VK_NULL_HANDLE) {
+                        vkDestroyImage(g_vk->device, resources->realOutput3Image, nullptr);
+                    }
+                    if (resources->realOutput3Memory != VK_NULL_HANDLE) {
+                        vkFreeMemory(g_vk->device, resources->realOutput3Memory, nullptr);
+                    }
+                    resources->realOutput2View = VK_NULL_HANDLE;
+                    resources->realOutput2Image = VK_NULL_HANDLE;
+                    resources->realOutput2Memory = VK_NULL_HANDLE;
+                    resources->realOutput3View = VK_NULL_HANDLE;
+                    resources->realOutput3Image = VK_NULL_HANDLE;
+                    resources->realOutput3Memory = VK_NULL_HANDLE;
+                    resources->realOutput2.reset();
+                    resources->realOutput3.reset();
+                    resources->realOutputSlotCount = 2;
+                }
+            }
+            for (uint32_t i = 0; i < resources->interpOutputCount; ++i) {
+                try {
+                    auto interp = importOwnedColorAhb(g_vk->device, g_vk->memProps,
+                                                      resources->interpOutputs[i].ahb.get(),
+                                                      resources->presentWidth,
+                                                      resources->presentHeight,
+                                                      resources->presentVkFormat);
+                    resources->interpOutputs[i].image = interp.image;
+                    resources->interpOutputs[i].memory = interp.memory;
+                    resources->interpOutputs[i].view = interp.view;
+                } catch (const std::exception& e) {
+                    if (i < 2u) {
+                        throw;
+                    }
+                    LOGW("interpOutput pool limited to %u buffers: extra AHB import failed (%s)",
+                         i, e.what());
+                    resources->interpOutputCount = i;
+                    for (uint32_t j = i; j < kMaxInterpOutputBuffers; ++j) {
+                        resources->interpOutputs[j].ahb.reset();
+                    }
+                    break;
+                }
+            }
             if (engine == kEngineLsfg) {
                 auto lsfgOut = importOwnedColorAhb(g_vk->device, g_vk->memProps,
                                                    resources->outputs[0].get(), ctxWidth, ctxHeight,
@@ -2680,6 +4916,10 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
              static_cast<void*>(g_context->fxStream), g_context->fxMultiplier,
              static_cast<int>(g_context->fxAsyncEnabled));
 
+        g_bootStreamWidth.store(g_context->streamWidth, std::memory_order_release);
+        g_bootStreamHeight.store(g_context->streamHeight, std::memory_order_release);
+        g_bootDecoderWidth.store(decoderDesc.width, std::memory_order_release);
+        g_bootDecoderHeight.store(decoderDesc.height, std::memory_order_release);
         g_contextBootState.store(ContextBootState::kReady, std::memory_order_release);
         return true;
     } catch (const std::exception& e) {
@@ -2695,14 +4935,25 @@ bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
                                               1'000'000'000ULL, "bootstrap cleanup");
         }
         if (vkIdle) {
+            NpuUpscaler::shutdown();
             g_vk.reset();
         } else {
             LOGW("bootstrap cleanup: GPU stalled; leaking Vulkan device");
+            NpuUpscaler::abandon();
             g_vk.release();
         }
+        resetBootGeometry();
         g_contextBootState.store(ContextBootState::kFailed, std::memory_order_release);
         return false;
     }
+}
+
+bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
+                               int width,
+                               int height,
+                               int format,
+                               int64_t sessionId) {
+    return ensureContextBootstrappedImpl(decoderAhb, width, height, format, sessionId, false);
 }
 
 bool prewarmContext(int width, int height) {
@@ -2744,11 +4995,13 @@ bool prewarmContext(int width, int height) {
          width, height,
          g_outputFrameRate.load(std::memory_order_acquire),
          g_internalFramegenWidth.load(std::memory_order_acquire));
-    return ensureContextBootstrapped(
+    return ensureContextBootstrappedImpl(
         probeAhb.get(),
         width,
         height,
-        AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM);
+        AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+        -1,
+        true);
 }
 
 StatsSnapshot getStatsSnapshot() {
@@ -2796,15 +5049,20 @@ void reset(int64_t sessionId) {
                                           1'000'000'000ULL, "reset");
     }
     if (vkIdle) {
+        NpuUpscaler::shutdown();
         g_vk.reset();
     } else {
         LOGW("reset: GPU stalled; leaking Vulkan device");
+        NpuUpscaler::abandon();
         g_vk.release();
     }
     g_probeState.store(ProbeState::kUninitialized, std::memory_order_release);
+    resetBootGeometry();
     g_contextBootState.store(ContextBootState::kUninitialized, std::memory_order_release);
     g_adaptive = AdaptiveFramegenState{};
     g_adaptiveAppliedReset = g_adaptiveResetRequest.load(std::memory_order_acquire);
+    g_adaptiveResyncDropBeforeFrame.store(0, std::memory_order_release);
+    resetOutputPhaseClock();
     {
         std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
         if (g_outputWindow != nullptr) {
@@ -2819,6 +5077,8 @@ void reset(int64_t sessionId) {
             g_outputWindowBuffersRequested = false;
             g_presentCount.store(0, std::memory_order_relaxed);
         }
+        g_surfaceControlHolder.reset();
+        g_surfaceControlDirectEnabled.store(false, std::memory_order_release);
     }
 }
 
@@ -2850,6 +5110,19 @@ void setUpscaler(int32_t upscaler) {
     const int32_t prev = g_upscaler.exchange(clamped, std::memory_order_acq_rel);
     if (prev != clamped) {
         LOGI("setUpscaler: %d -> %d (effective on next bootstrap)", prev, clamped);
+    }
+}
+
+void setNpuUpscale(bool enabled, const char* fsr4Dir) {
+    const bool prev = g_npuUpscale.exchange(enabled, std::memory_order_acq_rel);
+    std::string dir = fsr4Dir != nullptr ? fsr4Dir : "";
+    {
+        std::lock_guard<std::mutex> lock(g_npuDirMutex);
+        g_npuFsr4Dir = dir;
+    }
+    if (prev != enabled || enabled) {
+        LOGI("setNpuUpscale: enabled=%d dir=%s (effective on next bootstrap)",
+             static_cast<int>(enabled), dir.empty() ? "<empty>" : dir.c_str());
     }
 }
 
@@ -2890,8 +5163,60 @@ void setOutputFrameRate(int32_t fps) {
     g_adaptiveResetRequest.fetch_add(1, std::memory_order_acq_rel);
     const int32_t prev = g_outputFrameRate.exchange(clampedFps, std::memory_order_acq_rel);
     if (prev != clampedFps) {
+        resetOutputPhaseClock();
         LOGI("stage3.3d: output target fps %d -> %d; adaptive state reset",
              prev, clampedFps);
+    }
+}
+
+void setAdaptivePtsEnabled(bool enabled) {
+    const bool prev = g_adaptivePtsEnabled.exchange(enabled, std::memory_order_acq_rel);
+    if (prev != enabled) {
+        resetOutputPhaseClock();
+        LOGI("stage3.3d: adaptive PTS frame generation %d -> %d (effective on next bootstrap)",
+             static_cast<int>(prev), static_cast<int>(enabled));
+    }
+}
+
+void setInputJitterBuffer(int32_t frames) {
+    const int32_t clamped = std::clamp(frames, 0, 2);
+    const int32_t prev =
+        g_inputJitterBufferFrames.exchange(clamped, std::memory_order_acq_rel);
+    if (prev != clamped) {
+        g_inputJitterBufferExtraNs.store(0, std::memory_order_release);
+        g_inputJitterBufferDelayNs.store(0, std::memory_order_release);
+        resetOutputPhaseClock();
+        LOGI("stage3.3d: frame generation input jitter buffer %d -> %d frames",
+             prev, clamped);
+    }
+}
+
+void setFramegenPacing(int32_t mode,
+                       int32_t windowSeconds,
+                       int32_t percentile,
+                       int32_t maxDelayMs) {
+    const int32_t clampedMode = mode == 1 ? 1 : 0;
+    const int32_t clampedWindow = std::clamp(windowSeconds, 0, 300);
+    const int32_t clampedPercentile = std::clamp(percentile, 0, 100);
+    const int32_t clampedMaxDelay = std::clamp(maxDelayMs, 0, 1000);
+    const int32_t prevMode =
+        g_framegenPacingMode.exchange(clampedMode, std::memory_order_acq_rel);
+    const int32_t prevWindow =
+        g_dynamicJitterWindowSec.exchange(clampedWindow, std::memory_order_acq_rel);
+    const int32_t prevPercentile =
+        g_dynamicJitterPercentile.exchange(clampedPercentile, std::memory_order_acq_rel);
+    const int32_t prevMaxDelay =
+        g_dynamicJitterMaxDelayMs.exchange(clampedMaxDelay, std::memory_order_acq_rel);
+    if (prevMode != clampedMode || prevWindow != clampedWindow ||
+        prevPercentile != clampedPercentile || prevMaxDelay != clampedMaxDelay) {
+        g_dynamicPacingDelayNs.store(0, std::memory_order_release);
+        g_outputPacingDelayNs.store(0, std::memory_order_release);
+        g_pacingConfigGeneration.fetch_add(1, std::memory_order_acq_rel);
+        resetOutputPhaseClock();
+        LOGI("stage3.3d: framegen pacing mode=%d window=%ds percentile=%d maxDelay=%dms "
+             "(prev mode=%d window=%ds percentile=%d maxDelay=%dms)",
+             clampedMode, clampedWindow, clampedPercentile, clampedMaxDelay,
+             prevMode, prevWindow, prevPercentile, prevMaxDelay);
     }
 }
 
@@ -2899,11 +5224,13 @@ void setTuningConfig(int32_t internalWidth,
                      int32_t presentMode,
                      int32_t slowLsfgThresholdMs,
                      int32_t presentQueueMax,
-                     bool allowHighInputBypass) {
+                     bool allowHighInputBypass,
+                     int32_t cadenceBreakMs) {
     const int32_t clampedWidth = std::clamp(internalWidth, 0, 3840);
     const int32_t clampedPresentMode = presentMode == 1 ? 1 : 0;
     const int32_t clampedSlowThreshold = std::clamp(slowLsfgThresholdMs, 0, 100);
     const int32_t clampedQueueMax = std::clamp(presentQueueMax, 1, 12);
+    const int32_t clampedCadenceBreakMs = std::clamp(cadenceBreakMs, 0, 240);
 
     const int32_t prevWidth = g_internalFramegenWidth.exchange(clampedWidth, std::memory_order_acq_rel);
     const int32_t prevMode = g_presentMode.exchange(clampedPresentMode, std::memory_order_acq_rel);
@@ -2911,17 +5238,20 @@ void setTuningConfig(int32_t internalWidth,
     const int32_t prevQueue = g_presentQueueMax.exchange(clampedQueueMax, std::memory_order_acq_rel);
     const bool prevAllowHighInputBypass =
         g_allowHighInputBypass.exchange(allowHighInputBypass, std::memory_order_acq_rel);
+    const int32_t prevCadenceBreakMs =
+        g_cadenceBreakMs.exchange(clampedCadenceBreakMs, std::memory_order_acq_rel);
     if (prevWidth != clampedWidth ||
         prevMode != clampedPresentMode ||
         prevSlow != clampedSlowThreshold ||
         prevQueue != clampedQueueMax ||
-        prevAllowHighInputBypass != allowHighInputBypass) {
-        LOGI("stage3.3d: tuning width=%d mode=%d slowMs=%d queueMax=%d highBypass=%d "
-             "(prev width=%d mode=%d slowMs=%d queueMax=%d highBypass=%d)",
+        prevAllowHighInputBypass != allowHighInputBypass ||
+        prevCadenceBreakMs != clampedCadenceBreakMs) {
+        LOGI("stage3.3d: tuning width=%d mode=%d slowMs=%d queueMax=%d highBypass=%d cadenceMs=%d "
+             "(prev width=%d mode=%d slowMs=%d queueMax=%d highBypass=%d cadenceMs=%d)",
              clampedWidth, clampedPresentMode, clampedSlowThreshold, clampedQueueMax,
-             static_cast<int>(allowHighInputBypass),
+             static_cast<int>(allowHighInputBypass), clampedCadenceBreakMs,
              prevWidth, prevMode, prevSlow, prevQueue,
-             static_cast<int>(prevAllowHighInputBypass));
+             static_cast<int>(prevAllowHighInputBypass), prevCadenceBreakMs);
     }
 }
 
@@ -2952,6 +5282,22 @@ void setOutputWindow(ANativeWindow* nativeWindow) {
     g_outputWindowHintAttemptedFps = 0;
     g_outputWindowBuffersRequested = false;
     g_presentCount.store(0, std::memory_order_relaxed);
+
+    std::shared_ptr<SurfaceControlHolder> newHolder;
+    if (nativeWindow != nullptr && ensureSurfaceControlApiLoaded()) {
+        ASurfaceControl* control =
+            g_surfaceControlApi.createFromWindow(nativeWindow, "framegen-output");
+        if (control != nullptr) {
+            newHolder = std::make_shared<SurfaceControlHolder>();
+            newHolder->control = control;
+            LOGI("stage3.3c: ASurfaceControl direct present enabled (desiredPresentTime)");
+        } else {
+            LOGW("stage3.3c: ASurfaceControl_createFromWindow failed; fallback window copy");
+        }
+    }
+    g_surfaceControlHolder = std::move(newHolder);
+    g_surfaceControlDirectEnabled.store(
+        g_surfaceControlHolder != nullptr, std::memory_order_release);
     LOGI("stage3.3c: setOutputWindow window=%p", nativeWindow);
     applyOutputWindowHintsLocked(false);
 }
@@ -3017,6 +5363,11 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
             g_context->realEasuDsSets[i] = VK_NULL_HANDLE;
             g_context->realRcasDsSets[i] = VK_NULL_HANDLE;
             g_context->realSgsrDsSets[i] = VK_NULL_HANDLE;
+        }
+        for (uint32_t i = 0; i < kRealOutputSlots; ++i) {
+            g_context->realOutEasuDsSets[i] = VK_NULL_HANDLE;
+            g_context->realOutRcasDsSets[i] = VK_NULL_HANDLE;
+            g_context->realOutSgsrDsSets[i] = VK_NULL_HANDLE;
         }
         destroyPipeline(g_context->upscalePipeline);
         destroyPipeline(g_context->upscaleRcasPipeline);
@@ -3401,7 +5752,14 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     const bool useCopyPipeline = g_context->copyPipeline != VK_NULL_HANDLE;
     const uint32_t realUpscaleSlotCount =
         g_context->realUpscaleEnabled ? (asyncFx ? 2U : 1U) : 0U;
-    const uint32_t realUpscaleSetCount = realUpscaleSlotCount * (useSgsrUpscale ? 1U : 2U);
+    const uint32_t realOutUpscaleSlotCount =
+        (g_context->realUpscaleEnabled && asyncFx)
+            ? std::min<uint32_t>(g_context->realOutputSlotCount, kRealOutputSlots)
+            : 0U;
+    const uint32_t perRealOutSetCount = useSgsrUpscale ? 1U : 2U;
+    const uint32_t realUpscaleSetCount =
+        realUpscaleSlotCount * perRealOutSetCount +
+        realOutUpscaleSlotCount * perRealOutSetCount;
     const uint32_t totalUpscaleSetCount =
         upscaleSetCount + (useCopyPipeline ? 1U : 0U) + realUpscaleSetCount;
     VkDescriptorPoolSize upscalePoolSizes[2]{
@@ -3420,11 +5778,11 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         LOGE("stage3.3u: vkCreateDescriptorPool failed");
         return rollbackPipelineCreationLocked();
     }
-    VkDescriptorSetLayout upscaleSetLayouts[8]{};
+    VkDescriptorSetLayout upscaleSetLayouts[16]{};
     for (uint32_t i = 0; i < totalUpscaleSetCount; ++i) {
         upscaleSetLayouts[i] = g_context->upscaleDsLayout;
     }
-    VkDescriptorSet upscaleSets[8]{};
+    VkDescriptorSet upscaleSets[16]{};
     VkDescriptorSetAllocateInfo upscaleDsAi{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .pNext = nullptr,
@@ -3454,12 +5812,22 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
             g_context->realRcasDsSets[s] = upscaleSets[realSetBase + (s * 2U) + 1U];
         }
     }
+    const uint32_t realOutBaseOffset =
+        realSetBase + realUpscaleSlotCount * perRealOutSetCount;
+    for (uint32_t s = 0; s < realOutUpscaleSlotCount; ++s) {
+        if (useSgsrUpscale) {
+            g_context->realOutSgsrDsSets[s] = upscaleSets[realOutBaseOffset + s];
+        } else {
+            g_context->realOutEasuDsSets[s] = upscaleSets[realOutBaseOffset + (s * 2U)];
+            g_context->realOutRcasDsSets[s] = upscaleSets[realOutBaseOffset + (s * 2U) + 1U];
+        }
+    }
 
     VkDescriptorImageInfo upscaleInfos[4]{
         { g_context->rgbaSampler, g_context->lsfgOutputView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { VK_NULL_HANDLE, g_context->fsrIntermediateView, VK_IMAGE_LAYOUT_GENERAL },
         { g_context->rgbaSampler, g_context->fsrIntermediateView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-        { VK_NULL_HANDLE, g_context->interpOutputView, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, interpOutputViewFor(*g_context, 0), VK_IMAGE_LAYOUT_GENERAL },
     };
     VkWriteDescriptorSet upscaleWrites[5]{};
     uint32_t upscaleWriteCount = 0;
@@ -3568,6 +5936,54 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
             }
         }
         vkUpdateDescriptorSets(device, realWriteCount, realWrites, 0, nullptr);
+
+        if (realOutUpscaleSlotCount > 0U) {
+            VkDescriptorImageInfo outSrcInfos[kRealOutputSlots]{};
+            VkDescriptorImageInfo outDstInfos[kRealOutputSlots]{};
+            VkWriteDescriptorSet outWrites[kRealOutputSlots * 4]{};
+            uint32_t outWriteCount = 0;
+            auto pushOutWrite = [&](VkDescriptorSet set,
+                                    uint32_t binding,
+                                    VkDescriptorType type,
+                                    const VkDescriptorImageInfo* info) {
+                VkWriteDescriptorSet& w = outWrites[outWriteCount++];
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = set;
+                w.dstBinding = binding;
+                w.descriptorCount = 1;
+                w.descriptorType = type;
+                w.pImageInfo = info;
+            };
+            for (uint32_t s = 0; s < realOutUpscaleSlotCount; ++s) {
+                // binding0 源图在每次真实帧上采样前按实际输入 slot 动态改写（消费者串行）。
+                outSrcInfos[s] = {
+                    g_context->rgbaSampler,
+                    g_context->realSourceViews[0],
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                };
+                outDstInfos[s] = {
+                    VK_NULL_HANDLE,
+                    realOutputViewFor(*g_context, s),
+                    VK_IMAGE_LAYOUT_GENERAL,
+                };
+                if (useSgsrUpscale) {
+                    pushOutWrite(g_context->realOutSgsrDsSets[s], 0,
+                                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &outSrcInfos[s]);
+                    pushOutWrite(g_context->realOutSgsrDsSets[s], 1,
+                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outDstInfos[s]);
+                } else {
+                    pushOutWrite(g_context->realOutEasuDsSets[s], 0,
+                                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &outSrcInfos[s]);
+                    pushOutWrite(g_context->realOutEasuDsSets[s], 1,
+                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &fsrMidDst);
+                    pushOutWrite(g_context->realOutRcasDsSets[s], 0,
+                                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &fsrMidSrc);
+                    pushOutWrite(g_context->realOutRcasDsSets[s], 1,
+                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outDstInfos[s]);
+                }
+            }
+            vkUpdateDescriptorSets(device, outWriteCount, outWrites, 0, nullptr);
+        }
     }
 
     g_context->boundExternalFormat = fp.externalFormat;
@@ -3598,7 +6014,10 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
 bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
                                  const char* tag,
                                  uint64_t sourceFrame,
-                                 uint32_t sourceOrder) {
+                                 uint32_t sourceOrder,
+                                 std::chrono::steady_clock::time_point dueAt = {},
+                                 int64_t contentTimestampNs = 0,
+                                 int64_t desiredPresentNs = 0) {
     std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
     if (g_outputWindow == nullptr || srcAhb == nullptr) {
         return false;
@@ -3646,44 +6065,38 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
              displayW, displayH, windowFormat, windowDataspace, bytesPerPixel, srcW, srcH, srcStridePx);
     }
 
-    void* srcPtr = nullptr;
-    const auto ahbLockStart = std::chrono::steady_clock::now();
-    const int lockResult = AHardwareBuffer_lock(
-        srcAhb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &srcPtr);
-    const auto ahbLockEnd = std::chrono::steady_clock::now();
-    if (lockResult != 0 || srcPtr == nullptr) {
-        LOGE("stage3.3c: AHardwareBuffer_lock enqueue(%s) rc=%d ptr=%p", tag, lockResult, srcPtr);
-        return false;
-    }
-
+    // AHB 直通：不在入队线程做 CPU 拷贝，仅传递 AHB 引用和读取租约，
+    // 由 Presenter 线程直接读取 AHB 写入窗口缓冲（整个显示链路只保留一次 CPU 拷贝）。
     PresentFrame frame{};
     frame.width = srcW;
     frame.height = srcH;
+    frame.stride = srcStridePx;
     frame.displayWidth = displayW;
     frame.displayHeight = displayH;
     frame.bytesPerPixel = bytesPerPixel;
+    frame.dataspace = windowDataspace;
+    frame.desiredPresentNs = desiredPresentNs;
+    frame.surfaceControl = g_surfaceControlHolder;
     try {
         frame.tag = tag != nullptr ? tag : "";
-        frame.rgba = acquirePresentBuffer(
-            static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * bytesPerPixel);
+        AHardwareBuffer_acquire(srcAhb);
+        frame.ahb.reset(srcAhb);
+        auto lease = std::make_shared<PresentReadLease>();
+        bool hadReservation = false;
+        {
+            std::lock_guard<std::mutex> leaseLock(g_presentLeaseMutex);
+            g_presentLeases[srcAhb] = lease;
+            hadReservation = g_interpWriting.erase(srcAhb) > 0;
+        }
+        if (hadReservation) {
+            g_interpPoolCv.notify_all();
+        }
+        frame.lease = std::move(lease);
     } catch (const std::exception& e) {
-        AHardwareBuffer_unlock(srcAhb, nullptr);
-        LOGE("stage3.3c: staging allocation failed tag=%s err=%s", tag, e.what());
+        releasePresentFrame(frame);
+        LOGE("stage3.3c: presenter frame setup failed tag=%s err=%s", tag, e.what());
         return false;
     }
-
-    const auto copyStart = std::chrono::steady_clock::now();
-    const uint8_t* srcRow = static_cast<const uint8_t*>(srcPtr);
-    uint8_t* dstRow = frame.rgba.data();
-    const size_t srcRowBytes = static_cast<size_t>(srcStridePx) * bytesPerPixel;
-    const size_t dstRowBytes = static_cast<size_t>(srcW) * bytesPerPixel;
-    for (int32_t y = 0; y < srcH; ++y) {
-        std::memcpy(dstRow, srcRow, dstRowBytes);
-        srcRow += srcRowBytes;
-        dstRow += dstRowBytes;
-    }
-    const auto copyEnd = std::chrono::steady_clock::now();
-    AHardwareBuffer_unlock(srcAhb, nullptr);
 
     uint64_t enqueued = 0;
     size_t queueDepth = 0;
@@ -3692,8 +6105,34 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
         frame.window = g_outputWindow;
         frame.sourceFrame = sourceFrame;
         frame.sourceOrder = sourceOrder;
+        frame.dueAt = dueAt;
+        frame.contentTimestampNs = contentTimestampNs;
         ensurePresenterThreadLocked();
         std::lock_guard<std::mutex> lock(g_presentMutex);
+        if (frame.desiredPresentNs > 0) {
+            // 同一刷新槽位只保留最新图像：丢弃队列里同槽位的旧帧。
+            for (auto it = g_presentQueue.begin(); it != g_presentQueue.end();) {
+                if (it->desiredPresentNs == frame.desiredPresentNs) {
+                    const uint64_t oldFrame = it->sourceFrame;
+                    const std::string oldTag = it->tag;
+                    releasePresentFrame(*it);
+                    it = g_presentQueue.erase(it);
+                    g_presentDropped += 1;
+                    g_statsPresenterDrops.fetch_add(1, std::memory_order_relaxed);
+                    if (g_presentDropped == 1 || (g_presentDropped % 120) == 0) {
+                        LOGW("stage3.3d: same-slot queue drop old slot=%lld oldSrc=%llu "
+                             "newSrc=%llu oldTag=%s newTag=%s",
+                             static_cast<long long>(frame.desiredPresentNs),
+                             static_cast<unsigned long long>(oldFrame),
+                             static_cast<unsigned long long>(sourceFrame),
+                             oldTag.c_str(),
+                             tag != nullptr ? tag : "");
+                    }
+                } else {
+                    ++it;
+                }
+            }
+        }
         const size_t maxPresentQueue = static_cast<size_t>(
             std::clamp(g_presentQueueMax.load(std::memory_order_acquire), 1, 12));
         if (g_presentQueue.size() >= maxPresentQueue) {
@@ -3724,14 +6163,12 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
     const bool logSample = (enqueued == 1 || (enqueued % 120) == 0);
     if (logSample || (totalMs >= 4 && shouldLogSlowEvent())) {
         LOGI("stage3.3c: enqueue timing tag=%s count=%llu src=%llu/%u total=%lldms "
-             "ahbLock=%lldms copy=%lldms depth=%zu src=%dx%d/stride=%d display=%dx%d",
+             "depth=%zu src=%dx%d/stride=%d display=%dx%d",
              tag,
              static_cast<unsigned long long>(enqueued),
              static_cast<unsigned long long>(sourceFrame),
              sourceOrder,
              static_cast<long long>(totalMs),
-             static_cast<long long>(elapsedMs(ahbLockStart, ahbLockEnd)),
-             static_cast<long long>(elapsedMs(copyStart, copyEnd)),
              queueDepth,
              srcW, srcH, srcStridePx,
              displayW, displayH);
@@ -3834,7 +6271,8 @@ bool recordUpscaleImageLocked(VkCommandBuffer cmd,
                               uint32_t dstHeight,
                               bool externalSource,
                               const UpscaleDescriptorSets& sets,
-                              bool updateSourceBinding) {
+                              bool updateSourceBinding,
+                              VkImageView dstView = VK_NULL_HANDLE) {
     if (g_context == nullptr || g_vk == nullptr || cmd == VK_NULL_HANDLE ||
         srcImage == VK_NULL_HANDLE || srcView == VK_NULL_HANDLE ||
         dstImage == VK_NULL_HANDLE) {
@@ -3879,6 +6317,26 @@ bool recordUpscaleImageLocked(VkCommandBuffer cmd,
             .pTexelBufferView = nullptr,
         };
         vkUpdateDescriptorSets(device, 1, &srcWrite, 0, nullptr);
+    }
+    if (dstView != VK_NULL_HANDLE) {
+        VkDescriptorImageInfo dstInfo{
+            VK_NULL_HANDLE,
+            dstView,
+            VK_IMAGE_LAYOUT_GENERAL,
+        };
+        VkWriteDescriptorSet dstWrite{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .pNext = nullptr,
+            .dstSet = useCopy ? sets.copy : (useSgsr ? sets.sgsr : sets.rcas),
+            .dstBinding = 1,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .pImageInfo = &dstInfo,
+            .pBufferInfo = nullptr,
+            .pTexelBufferView = nullptr,
+        };
+        vkUpdateDescriptorSets(device, 1, &dstWrite, 0, nullptr);
     }
 
     VkImageMemoryBarrier barriers[3]{};
@@ -4054,6 +6512,14 @@ bool upscaleImageFromLocked(VkImage srcImage,
         srcImage == VK_NULL_HANDLE || srcView == VK_NULL_HANDLE) {
         return false;
     }
+    const uint32_t interpBuf = acquireInterpOutputBuffer(*g_context);
+    if (interpBuf == UINT32_MAX) {
+        return false;
+    }
+    InterpOutputReservationGuard interpReservation(interpOutputAhbFor(*g_context, interpBuf));
+    g_context->lastInterpOutputIndex.store(interpBuf, std::memory_order_release);
+    const VkImage interpDstImage = interpOutputImageFor(*g_context, interpBuf);
+    const VkImageView interpDstView = interpOutputViewFor(*g_context, interpBuf);
     const bool fused = sharedCmd != VK_NULL_HANDLE;
     const bool useSgsr = g_upscaler.load(std::memory_order_acquire) == kUpscalerSgsr;
     const UpscaleDescriptorSets sets{
@@ -4068,6 +6534,87 @@ bool upscaleImageFromLocked(VkImage srcImage,
         g_context->vkFormat == g_context->presentVkFormat &&
         g_context->width == g_context->presentWidth &&
         g_context->height == g_context->presentHeight;
+    // 原画 1:1 仍优先走直拷；否则在独立上采样命令中尝试 FSR4 Lite NPU 同步路径。
+    if (!fused && !useCopy && NpuUpscaler::isConfigured() &&
+        NpuUpscaler::isEligible(g_context->width, g_context->height, g_context->vkFormat,
+                                g_context->presentWidth, g_context->presentHeight,
+                                g_context->presentVkFormat, g_context->hdrPassthrough) &&
+        ensureUpscaleObjectsLocked()) {
+        VkDevice npuDevice = g_vk->device;
+        VkCommandBuffer npuCmd = g_context->upscaleCmd;
+        VkFence npuFence = g_context->upscaleFence;
+        vkResetCommandBuffer(npuCmd, 0);
+        vkResetFences(npuDevice, 1, &npuFence);
+        VkCommandBufferBeginInfo npuBi{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .pNext = nullptr,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            .pInheritanceInfo = nullptr,
+        };
+        vkBeginCommandBuffer(npuCmd, &npuBi);
+        const bool npuRecorded = NpuUpscaler::recordUpscale(
+            npuCmd,
+            srcImage, srcView, g_context->vkFormat,
+            g_context->width, g_context->height, externalSource,
+            interpDstImage, interpDstView, g_context->presentVkFormat,
+            g_context->presentWidth, g_context->presentHeight);
+        if (npuRecorded && vkEndCommandBuffer(npuCmd) == VK_SUCCESS) {
+            VkSubmitInfo npuSi{
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .pNext = nullptr,
+                .waitSemaphoreCount = 0,
+                .pWaitSemaphores = nullptr,
+                .pWaitDstStageMask = nullptr,
+                .commandBufferCount = 1,
+                .pCommandBuffers = &npuCmd,
+                .signalSemaphoreCount = 0,
+                .pSignalSemaphores = nullptr,
+            };
+            VkResult npuSubmit = VK_SUCCESS;
+            {
+                std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+                npuSubmit = vkQueueSubmit(g_vk->queue, 1, &npuSi, npuFence);
+            }
+            if (npuSubmit == VK_SUCCESS) {
+                const auto npuT0 = std::chrono::steady_clock::now();
+                VkResult npuWait = VK_TIMEOUT;
+                if (cancelFlag == nullptr) {
+                    npuWait = vkWaitForFences(npuDevice, 1, &npuFence, VK_TRUE, 1'000'000'000ULL);
+                } else {
+                    const auto npuDeadline = npuT0 + std::chrono::seconds(1);
+                    while (!cancelFlag->load(std::memory_order_acquire)) {
+                        npuWait = vkWaitForFences(npuDevice, 1, &npuFence, VK_TRUE, 10'000'000ULL);
+                        if (npuWait == VK_SUCCESS || npuWait != VK_TIMEOUT) break;
+                        if (std::chrono::steady_clock::now() >= npuDeadline) break;
+                    }
+                    if (cancelFlag->load(std::memory_order_acquire)) {
+                        if (outWaitMs != nullptr) {
+                            *outWaitMs = elapsedMs(npuT0, std::chrono::steady_clock::now());
+                        }
+                        return false;
+                    }
+                }
+                const int64_t npuWaitMs = elapsedMs(npuT0, std::chrono::steady_clock::now());
+                if (npuWait == VK_SUCCESS) {
+                    if (outWaitMs != nullptr) {
+                        *outWaitMs = npuWaitMs;
+                    }
+                    if (logThisFrame || (npuWaitMs >= 4 && shouldLogSlowEvent())) {
+                        LOGI("stage3.3u: upscale ok wait=%lldms src=%ux%u dst=%ux%u upscaler=npu",
+                             static_cast<long long>(npuWaitMs),
+                             g_context->width, g_context->height,
+                             g_context->presentWidth, g_context->presentHeight);
+                    }
+                    return true;
+                }
+                LOGW("stage3.3u: NPU upscale fence wait failed res=%d; falling back", npuWait);
+            } else {
+                LOGW("stage3.3u: NPU upscale submit failed res=%d; falling back", npuSubmit);
+            }
+        } else {
+            vkEndCommandBuffer(npuCmd);
+        }
+    }
     const bool upscaleObjectsReady = useSgsr
         ? (g_context->sgsrPipeline != VK_NULL_HANDLE && sets.sgsr != VK_NULL_HANDLE)
         : (g_context->upscalePipeline != VK_NULL_HANDLE &&
@@ -4099,14 +6646,15 @@ bool upscaleImageFromLocked(VkImage srcImage,
     if (!recordUpscaleImageLocked(cmd,
                                   srcImage,
                                   srcView,
-                                  g_context->interpOutputImage,
+                                  interpDstImage,
                                   g_context->width,
                                   g_context->height,
                                   g_context->presentWidth,
                                   g_context->presentHeight,
                                   externalSource,
                                   sets,
-                                  true)) {
+                                  true,
+                                  interpDstView)) {
         LOGE("stage3.3u: record upscale failed");
         if (!fused) {
             vkEndCommandBuffer(cmd);
@@ -4193,6 +6741,7 @@ bool upscaleImageFromLocked(VkImage srcImage,
 // 避免与另一端仍独立的中间帧上采样并发共用 fsrIntermediate/upscaleCmd。
 bool upscaleRealFrameAsyncLocked(ContextResources& ctx,
                                  uint32_t slot,
+                                 uint32_t realOutputIndex,
                                  int64_t* outWaitMs,
                                  const std::atomic<bool>* cancelFlag) {
     if (outWaitMs != nullptr) {
@@ -4203,24 +6752,56 @@ bool upscaleRealFrameAsyncLocked(ContextResources& ctx,
     }
     if (g_context == nullptr || g_vk == nullptr || g_context.get() != &ctx ||
         slot >= static_cast<uint32_t>(kFrayxelAsyncSlots) ||
+        realOutputIndex >= kRealOutputSlots ||
+        realOutputIndex >= ctx.realOutputSlotCount ||
         ctx.realSourceImages[slot] == VK_NULL_HANDLE ||
         ctx.realSourceViews[slot] == VK_NULL_HANDLE) {
         return false;
     }
-    const VkImage dstImage =
-        slot == 0 ? ctx.realOutputImage : ctx.realOutput1Image;
+    const VkImage dstImage = realOutputImageFor(ctx, realOutputIndex);
     if (dstImage == VK_NULL_HANDLE || !ensureUpscaleObjectsLocked()) {
         return false;
     }
-    const UpscaleDescriptorSets sets{
-        ctx.realEasuDsSets[slot],
-        ctx.realRcasDsSets[slot],
-        ctx.realSgsrDsSets[slot],
-        VK_NULL_HANDLE,
-    };
+    const bool useRealOutSets =
+        ctx.realOutEasuDsSets[realOutputIndex] != VK_NULL_HANDLE ||
+        ctx.realOutSgsrDsSets[realOutputIndex] != VK_NULL_HANDLE;
+    const UpscaleDescriptorSets sets = useRealOutSets
+        ? UpscaleDescriptorSets{
+              ctx.realOutEasuDsSets[realOutputIndex],
+              ctx.realOutRcasDsSets[realOutputIndex],
+              ctx.realOutSgsrDsSets[realOutputIndex],
+              VK_NULL_HANDLE,
+          }
+        : UpscaleDescriptorSets{
+              ctx.realEasuDsSets[slot],
+              ctx.realRcasDsSets[slot],
+              ctx.realSgsrDsSets[slot],
+              VK_NULL_HANDLE,
+          };
     VkDevice device = g_vk->device;
+    if (useRealOutSets) {
+        VkDescriptorSet srcSet = ctx.realOutSgsrDsSets[realOutputIndex] != VK_NULL_HANDLE
+            ? ctx.realOutSgsrDsSets[realOutputIndex]
+            : ctx.realOutEasuDsSets[realOutputIndex];
+        if (srcSet != VK_NULL_HANDLE) {
+            VkDescriptorImageInfo srcInfo{
+                g_context->rgbaSampler,
+                ctx.realSourceViews[slot],
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            VkWriteDescriptorSet w{};
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = srcSet;
+            w.dstBinding = 0;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w.pImageInfo = &srcInfo;
+            vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+        }
+    }
     VkCommandBuffer cmd = ctx.upscaleCmd;
     VkFence fence = ctx.upscaleFence;
+    waitAhbReuse(realOutputAhbFor(ctx, realOutputIndex), "realOutput");
     vkResetCommandBuffer(cmd, 0);
     vkResetFences(device, 1, &fence);
     VkCommandBufferBeginInfo cmdBi{
@@ -4325,6 +6906,314 @@ bool upscaleInterpLocked(bool logThisFrame, int64_t* outWaitMs) {
 // Frayxel 异步双槽消费线程：等待已提交 job 的 fence、retire 对应 slot，
 // 然后按 validMask 上采样中间帧并连同真实帧一起入队 presenter。
 // 采集线程只负责录制+提交，不再阻塞在 vkWaitForFences/上采样上。
+// NPU 异步展示工作线程：按提交顺序完成插帧 NPU 超分并上屏入队，最后入队真实帧并释放 slot。
+// 这样消费线程只负责等待 Frayxel fence 与 GPU 真实帧超分，不再同步等待 HTP。
+void frayxelAsyncPresentLoop(ContextResources* ctx) {
+    if (ctx == nullptr) {
+        return;
+    }
+    uint64_t jobsProcessed = 0;
+    for (;;) {
+        FrayxelPresentJob job;
+        {
+            std::unique_lock<std::mutex> lock(ctx->fxPresentMutex);
+            ctx->fxPresentCv.wait(lock, [&] {
+                return ctx->fxPresentStop.load(std::memory_order_acquire) || !ctx->fxPresentJobs.empty();
+            });
+            if (ctx->fxPresentStop.load(std::memory_order_acquire)) {
+                break;
+            }
+            if (ctx->fxPresentJobs.empty()) {
+                continue;
+            }
+            job = ctx->fxPresentJobs.front();
+            ctx->fxPresentJobs.pop_front();
+        }
+        const uint32_t slot = job.slot % static_cast<uint32_t>(kFrayxelAsyncSlots);
+        const auto jobStart = std::chrono::steady_clock::now();
+        int enqueuedInterp = 0;
+        const bool disabledNow = ctx->fxDisabled.load(std::memory_order_acquire);
+        const bool staleJob =
+            job.sourceFrame < g_adaptiveResyncDropBeforeFrame.load(std::memory_order_acquire);
+        if (!staleJob && !job.bypassFramegen && job.validMask != 0U && !disabledNow) {
+            const uint32_t multiplier = std::max(2U, job.multiplier);
+            const uint32_t generationCapacity = static_cast<uint32_t>(
+                std::clamp(ctx->fxMultiplier - 1, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
+
+            auto enqueueInterpResult = [&](uint32_t interpIndex, uint32_t interpBuf) {
+                const auto t0 = std::chrono::steady_clock::now();
+                int64_t desiredPresentNs = 0;
+                const int64_t contentTs = computeInterpContentTimestampNs(
+                    interpIndex, multiplier, job.frameTimestampNs, job.frameIntervalNs,
+                    job.adaptivePacing, job.interpPhases);
+                const auto dueAt = assignOutputPhaseDueForContent(
+                    contentTs, job.ptsSlotScheduling, &desiredPresentNs);
+                if (enqueueAhbToPresenterLocked(
+                        interpOutputAhbFor(*ctx, interpBuf), "interp-up",
+                        job.sourceFrame, interpIndex + 1U, dueAt, contentTs,
+                        desiredPresentNs)) {
+                    enqueuedInterp += 1;
+                }
+                const int64_t enqueueMs = elapsedMs(t0, std::chrono::steady_clock::now());
+                if (job.logThisFrame || (enqueueMs >= 4 && shouldLogSlowEvent())) {
+                    LOGI("Frayxel NPU present: interp idx=%u src=%llu enqueue=%lldms contentTs=%lld",
+                         interpIndex, static_cast<unsigned long long>(job.sourceFrame),
+                         static_cast<long long>(enqueueMs),
+                         static_cast<long long>(contentTs));
+                }
+            };
+
+            auto gpuFallbackInterp = [&](uint32_t interpIndex, uint32_t interpBuf) {
+                const VkImage srcImage =
+                    slot == 0 ? ctx->fxOutImages[interpIndex] : ctx->fxAsyncOutImages[interpIndex];
+                const VkImageView srcView =
+                    slot == 0 ? ctx->fxOutViews[interpIndex] : ctx->fxAsyncOutViews[interpIndex];
+                VkCommandBuffer cmd = ctx->fxPresentCmd;
+                VkFence fence = ctx->fxPresentFence;
+                if (cmd == VK_NULL_HANDLE || fence == VK_NULL_HANDLE ||
+                    ctx->ownerDevice == VK_NULL_HANDLE) {
+                    return;
+                }
+                vkResetCommandBuffer(cmd, 0);
+                vkResetFences(ctx->ownerDevice, 1, &fence);
+                VkCommandBufferBeginInfo bi{
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    .pNext = nullptr,
+                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    .pInheritanceInfo = nullptr,
+                };
+                if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+                    return;
+                }
+                const UpscaleDescriptorSets sets{
+                    ctx->upscaleDsSet,
+                    ctx->upscaleRcasDsSet,
+                    ctx->sgsrDsSet,
+                    ctx->copyDsSet,
+                };
+                const bool ok = recordUpscaleImageLocked(
+                    cmd, srcImage, srcView,
+                    interpOutputImageFor(*ctx, interpBuf),
+                    ctx->width, ctx->height,
+                    ctx->presentWidth, ctx->presentHeight,
+                    false, sets, true, interpOutputViewFor(*ctx, interpBuf));
+                if (!ok) {
+                    vkEndCommandBuffer(cmd);
+                    return;
+                }
+                if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+                    return;
+                }
+                VkSubmitInfo si{
+                    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    .pNext = nullptr,
+                    .waitSemaphoreCount = 0,
+                    .pWaitSemaphores = nullptr,
+                    .pWaitDstStageMask = nullptr,
+                    .commandBufferCount = 1,
+                    .pCommandBuffers = &cmd,
+                    .signalSemaphoreCount = 0,
+                    .pSignalSemaphores = nullptr,
+                };
+                VkResult sr = VK_SUCCESS;
+                {
+                    std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+                    sr = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+                }
+                if (sr != VK_SUCCESS) {
+                    LOGE("Frayxel NPU present: vkQueueSubmit failed res=%d", sr);
+                    return;
+                }
+                const VkResult wr = vkWaitForFences(
+                    ctx->ownerDevice, 1, &fence, VK_TRUE, 1'000'000'000ULL);
+                if (wr != VK_SUCCESS) {
+                    LOGE("Frayxel NPU present: vkWaitForFences failed res=%d", wr);
+                    return;
+                }
+                enqueueInterpResult(interpIndex, interpBuf);
+            };
+
+            // 双槽 NPU 异步超分：先连续启动两帧各自的 GPU prepass + HTP，再按顺序回收
+            // postpass 上屏，使 HTP 推理与另一帧的 GPU 提交/入队重叠，避免单槽串行超时丢帧。
+            struct PendingInterp {
+                uint32_t index;
+                int npuSlot;
+            };
+            std::deque<PendingInterp> pending;
+            auto flushPendingInterp = [&](const PendingInterp& item) {
+                const uint32_t interpBuf = acquireInterpOutputBuffer(*ctx);
+                if (interpBuf == UINT32_MAX) {
+                    if (item.npuSlot >= 0) {
+                        NpuUpscaler::releaseSlot(item.npuSlot);
+                    }
+                    if (job.logThisFrame) {
+                        LOGW("Frayxel NPU present: skip interp idx=%u: interpOutput pool timeout",
+                             item.index);
+                    }
+                    return;
+                }
+                InterpOutputReservationGuard interpReservation(
+                    interpOutputAhbFor(*ctx, interpBuf));
+                if (item.npuSlot >= 0 && NpuUpscaler::isConfigured()) {
+                    VkCommandBuffer cmd = ctx->fxPresentCmd;
+                    VkFence fence = ctx->fxPresentFence;
+                    bool posted = false;
+                    if (cmd != VK_NULL_HANDLE && fence != VK_NULL_HANDLE &&
+                        ctx->ownerDevice != VK_NULL_HANDLE) {
+                        vkResetCommandBuffer(cmd, 0);
+                        vkResetFences(ctx->ownerDevice, 1, &fence);
+                        VkCommandBufferBeginInfo bi{
+                            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                            .pNext = nullptr,
+                            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                            .pInheritanceInfo = nullptr,
+                        };
+                        const bool began = vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS;
+                        bool usedNpu = false;
+                        bool ok = false;
+                        if (began) {
+                            ok = NpuUpscaler::waitPostpass(
+                                item.npuSlot, cmd,
+                                interpOutputImageFor(*ctx, interpBuf),
+                                interpOutputViewFor(*ctx, interpBuf),
+                                ctx->presentVkFormat,
+                                ctx->presentWidth, ctx->presentHeight, &usedNpu);
+                        }
+                        if (began && ok && usedNpu && vkEndCommandBuffer(cmd) == VK_SUCCESS) {
+                            VkSubmitInfo si{
+                                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                                .pNext = nullptr,
+                                .waitSemaphoreCount = 0,
+                                .pWaitSemaphores = nullptr,
+                                .pWaitDstStageMask = nullptr,
+                                .commandBufferCount = 1,
+                                .pCommandBuffers = &cmd,
+                                .signalSemaphoreCount = 0,
+                                .pSignalSemaphores = nullptr,
+                            };
+                            VkResult sr = VK_SUCCESS;
+                            {
+                                std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
+                                sr = vkQueueSubmit(g_vk->queue, 1, &si, fence);
+                            }
+                            if (sr != VK_SUCCESS) {
+                                LOGE("Frayxel NPU present: vkQueueSubmit failed res=%d", sr);
+                            } else {
+                                const VkResult wr = vkWaitForFences(
+                                    ctx->ownerDevice, 1, &fence, VK_TRUE, 1'000'000'000ULL);
+                                if (wr != VK_SUCCESS) {
+                                    LOGE("Frayxel NPU present: vkWaitForFences failed res=%d", wr);
+                                } else {
+                                    posted = true;
+                                }
+                            }
+                        } else if (began) {
+                            vkEndCommandBuffer(cmd);
+                        }
+                    }
+                    NpuUpscaler::releaseSlot(item.npuSlot);
+                    if (posted) {
+                        enqueueInterpResult(item.index, interpBuf);
+                    } else {
+                        gpuFallbackInterp(item.index, interpBuf);
+                    }
+                    return;
+                }
+                gpuFallbackInterp(item.index, interpBuf);
+            };
+
+            for (uint32_t i = 0; i < multiplier - 1U && i < generationCapacity; ++i) {
+                if (ctx->fxPresentStop.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if ((job.validMask & (1U << i)) == 0U) {
+                    continue;
+                }
+                if (pending.size() >= 2U) {
+                    flushPendingInterp(pending.front());
+                    pending.pop_front();
+                }
+                const VkImage srcImage =
+                    slot == 0 ? ctx->fxOutImages[i] : ctx->fxAsyncOutImages[i];
+                const VkImageView srcView =
+                    slot == 0 ? ctx->fxOutViews[i] : ctx->fxAsyncOutViews[i];
+                int npuSlot = -1;
+                if (NpuUpscaler::isConfigured() &&
+                    NpuUpscaler::isEligible(ctx->width, ctx->height, ctx->vkFormat,
+                                            ctx->presentWidth, ctx->presentHeight,
+                                            ctx->presentVkFormat, ctx->hdrPassthrough)) {
+                    npuSlot = NpuUpscaler::startAsync(
+                        srcImage, srcView, ctx->vkFormat,
+                        ctx->width, ctx->height, false);
+                }
+                if (npuSlot < 0) {
+                    // 启动失败（如 NPU 尚未就绪）：先按顺序回收已启动的帧，再回退 GPU 超分。
+                    while (!pending.empty()) {
+                        flushPendingInterp(pending.front());
+                        pending.pop_front();
+                    }
+                    const uint32_t interpBuf = acquireInterpOutputBuffer(*ctx);
+                    if (interpBuf == UINT32_MAX) {
+                        if (job.logThisFrame) {
+                            LOGW("Frayxel NPU present: skip interp idx=%u: interpOutput pool timeout",
+                                 i);
+                        }
+                    } else {
+                        InterpOutputReservationGuard interpReservation(
+                            interpOutputAhbFor(*ctx, interpBuf));
+                        gpuFallbackInterp(i, interpBuf);
+                    }
+                } else {
+                    pending.push_back(PendingInterp{i, npuSlot});
+                }
+            }
+            while (!pending.empty()) {
+                flushPendingInterp(pending.front());
+                pending.pop_front();
+            }
+        }
+        if (job.realReady && !staleJob) {
+            AHardwareBuffer* realAhb =
+                realOutputAhbFor(*ctx, job.realOutputIndex);
+            if (realAhb != nullptr) {
+                const bool disabledReal = ctx->fxDisabled.load(std::memory_order_acquire);
+                const char* tag = job.bypassFramegen
+                    ? "real-bypass"
+                    : (disabledReal ? "real-fallback" : (enqueuedInterp > 0 ? "real-pair" : "real"));
+                int64_t desiredPresentNs = 0;
+                const int64_t contentTs =
+                    job.frameTimestampNs > 0 ? job.frameTimestampNs : 0;
+                const bool schedulePhase = enqueuedInterp > 0 ||
+                    job.adaptivePacing || job.ptsSlotScheduling;
+                const auto dueAt = schedulePhase
+                    ? assignOutputPhaseDueForContent(
+                          contentTs, job.ptsSlotScheduling, &desiredPresentNs)
+                    : std::chrono::steady_clock::time_point{};
+                enqueueAhbToPresenterLocked(
+                    realAhb, tag, job.sourceFrame,
+                    enqueuedInterp > 0 ? job.multiplier : 0U, dueAt,
+                    contentTs, desiredPresentNs);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(ctx->fxSlotMutex);
+            ctx->fxSlotInUse[slot] = false;
+        }
+        ctx->fxSlotCv.notify_one();
+        jobsProcessed += 1;
+        const int64_t totalMs = elapsedMs(jobStart, std::chrono::steady_clock::now());
+        if (job.logThisFrame || (totalMs >= kSlowFrameMs && shouldLogSlowEvent())) {
+            LOGI("Frayxel NPU present job#%llu slot=%u total=%lldms mask=%#x mult=%u interp=%d bypass=%d disabled=%d",
+                 static_cast<unsigned long long>(jobsProcessed), slot,
+                 static_cast<long long>(totalMs), job.validMask, job.multiplier,
+                 enqueuedInterp, static_cast<int>(job.bypassFramegen),
+                 static_cast<int>(ctx->fxDisabled.load(std::memory_order_acquire)));
+        }
+    }
+    LOGI("Frayxel NPU present exited jobs=%llu",
+         static_cast<unsigned long long>(jobsProcessed));
+}
+
 void frayxelAsyncConsumerLoop(ContextResources* ctx) {
     if (ctx == nullptr) {
         return;
@@ -4406,8 +7295,12 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
         }
         stopping = stopping || ctx->fxAsyncStop.load(std::memory_order_acquire);
         const bool disabledNow = ctx->fxDisabled.load(std::memory_order_acquire);
+        const bool staleJob =
+            job.sourceFrame < g_adaptiveResyncDropBeforeFrame.load(std::memory_order_acquire);
+        const bool npuAsync = NpuUpscaler::isConfigured() &&
+            ctx->fxPresentReady.load(std::memory_order_acquire);
         int enqueuedInterp = 0;
-        if (fenceOk && !stopping && !disabledNow && job.validMask != 0U) {
+        if (!staleJob && !npuAsync && fenceOk && !stopping && !disabledNow && job.validMask != 0U) {
             const uint32_t multiplier = std::max(2U, job.multiplier);
             const uint32_t generationCapacity = static_cast<uint32_t>(
                 std::clamp(ctx->fxMultiplier - 1, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
@@ -4433,9 +7326,20 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                     }
                     continue;
                 }
+                int64_t desiredPresentNs = 0;
+                const int64_t contentTs = computeInterpContentTimestampNs(
+                    i, multiplier, job.frameTimestampNs, job.frameIntervalNs,
+                    job.adaptivePacing, job.interpPhases);
+                const bool schedulePhase = job.adaptivePacing || job.ptsSlotScheduling;
+                const auto dueAt = schedulePhase
+                    ? assignOutputPhaseDueForContent(
+                          contentTs, job.ptsSlotScheduling, &desiredPresentNs)
+                    : std::chrono::steady_clock::time_point{};
                 if (enqueueAhbToPresenterLocked(
-                        ctx->interpOutput.get(), "interp-up",
-                        job.sourceFrame, i + 1U)) {
+                        interpOutputAhbFor(
+                            *ctx, ctx->lastInterpOutputIndex.load(std::memory_order_acquire)),
+                        "interp-up", job.sourceFrame, i + 1U, dueAt, contentTs,
+                        desiredPresentNs)) {
                     enqueuedInterp += 1;
                 }
             }
@@ -4444,7 +7348,7 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
         if (ctx->realUpscaleEnabled && fenceOk && !stopping) {
             int64_t realUpscaleWaitMs = -1;
             realFrameReady = upscaleRealFrameAsyncLocked(
-                *ctx, slot, &realUpscaleWaitMs, &ctx->fxAsyncStop);
+                *ctx, slot, job.realOutputIndex, &realUpscaleWaitMs, &ctx->fxAsyncStop);
             if (!realFrameReady) {
                 if (ctx->fxAsyncStop.load(std::memory_order_acquire)) {
                     stopping = true;
@@ -4453,17 +7357,55 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                 }
             }
         }
-        if (fenceOk && !stopping && realFrameReady) {
-            AHardwareBuffer* realAhb =
-                slot == 0 ? ctx->realOutput.get() : ctx->realOutput1.get();
+        if (npuAsync && fenceOk && !stopping && realFrameReady) {
+            {
+                std::lock_guard<std::mutex> lock(ctx->fxPresentMutex);
+                ctx->fxPresentJobs.push_back(FrayxelPresentJob{
+                    .slot = slot,
+                    .validMask = job.validMask,
+                    .multiplier = job.multiplier,
+                    .sourceFrame = job.sourceFrame,
+                    .frameTimestampNs = job.frameTimestampNs,
+                    .frameIntervalNs = job.frameIntervalNs,
+                    .bypassFramegen = job.bypassFramegen,
+                    .realReady = true,
+                    .logThisFrame = job.logThisFrame,
+                    .realOutputIndex = job.realOutputIndex,
+                    .adaptivePacing = job.adaptivePacing,
+                    .ptsSlotScheduling = job.ptsSlotScheduling,
+                    .interpPhases = job.interpPhases});
+            }
+            ctx->fxPresentCv.notify_one();
+            jobsProcessed += 1;
+            const int64_t totalMs = elapsedMs(jobStart, std::chrono::steady_clock::now());
+            if (job.logThisFrame || (totalMs >= kSlowFrameMs && shouldLogSlowEvent())) {
+                LOGI("Frayxel async consumer job#%llu slot=%u total=%lldms mask=%#x mult=%u "
+                     "npu_async=1 bypass=%d stopping=%d",
+                     static_cast<unsigned long long>(jobsProcessed), slot,
+                     static_cast<long long>(totalMs), job.validMask, job.multiplier,
+                     static_cast<int>(job.bypassFramegen), static_cast<int>(stopping));
+            }
+            continue;
+        }
+        if (fenceOk && !stopping && realFrameReady && !staleJob) {
+            AHardwareBuffer* realAhb = realOutputAhbFor(*ctx, job.realOutputIndex);
             if (realAhb != nullptr) {
                 const bool disabledReal = ctx->fxDisabled.load(std::memory_order_acquire);
                 const char* tag = job.bypassFramegen
                     ? "real-bypass"
                     : (disabledReal ? "real-fallback" : (enqueuedInterp > 0 ? "real-pair" : "real"));
+                int64_t desiredPresentNs = 0;
+                const int64_t contentTs =
+                    job.frameTimestampNs > 0 ? job.frameTimestampNs : 0;
+                const bool schedulePhase = job.adaptivePacing || job.ptsSlotScheduling;
+                const auto dueAt = schedulePhase
+                    ? assignOutputPhaseDueForContent(
+                          contentTs, job.ptsSlotScheduling, &desiredPresentNs)
+                    : std::chrono::steady_clock::time_point{};
                 enqueueAhbToPresenterLocked(
                     realAhb, tag, job.sourceFrame,
-                    enqueuedInterp > 0 ? job.multiplier : 0U);
+                    enqueuedInterp > 0 ? job.multiplier : 0U, dueAt,
+                    contentTs, desiredPresentNs);
             }
         }
         {
@@ -4493,31 +7435,90 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
 }
 
 void startFrayxelAsyncConsumerLocked(ContextResources& resources) {
-    if (resources.fxAsyncThread.joinable()) {
-        return;
+    if (!resources.fxAsyncThread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(resources.fxJobMutex);
+            resources.fxJobs.clear();
+            resources.fxAsyncStop.store(false, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lock(resources.fxSlotMutex);
+            for (int slot = 0; slot < kFrayxelAsyncSlots; ++slot) {
+                resources.fxSlotInUse[slot] = false;
+            }
+        }
+        resources.fxAsyncThread = std::thread(frayxelAsyncConsumerLoop, &resources);
+        LOGI("Frayxel async consumer started slots=%d", kFrayxelAsyncSlots);
     }
-    {
-        std::lock_guard<std::mutex> lock(resources.fxJobMutex);
-        resources.fxJobs.clear();
-        resources.fxAsyncStop.store(false, std::memory_order_release);
-    }
-    {
-        std::lock_guard<std::mutex> lock(resources.fxSlotMutex);
-        for (int slot = 0; slot < kFrayxelAsyncSlots; ++slot) {
-            resources.fxSlotInUse[slot] = false;
+    if (NpuUpscaler::isConfigured() && !resources.fxPresentThread.joinable() &&
+        g_vk != nullptr && g_vk->device != VK_NULL_HANDLE) {
+        if (resources.fxPresentCmd == VK_NULL_HANDLE) {
+            if (resources.fxPresentPool == VK_NULL_HANDLE) {
+                VkCommandPoolCreateInfo cpi{
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                    .queueFamilyIndex = g_vk->queueFamilyIndex,
+                };
+                if (vkCreateCommandPool(g_vk->device, &cpi, nullptr, &resources.fxPresentPool) != VK_SUCCESS) {
+                    resources.fxPresentPool = VK_NULL_HANDLE;
+                }
+            }
+            if (resources.fxPresentPool != VK_NULL_HANDLE) {
+                VkCommandBufferAllocateInfo cmdAi{
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    .pNext = nullptr,
+                    .commandPool = resources.fxPresentPool,
+                    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                    .commandBufferCount = 1,
+                };
+                if (vkAllocateCommandBuffers(g_vk->device, &cmdAi, &resources.fxPresentCmd) != VK_SUCCESS) {
+                    LOGW("Frayxel NPU present: command buffer allocation failed; falling back to sync upscale");
+                    resources.fxPresentCmd = VK_NULL_HANDLE;
+                }
+            }
+        }
+        if (resources.fxPresentFence == VK_NULL_HANDLE && resources.fxPresentCmd != VK_NULL_HANDLE) {
+            VkFenceCreateInfo fci{
+                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+            };
+            if (vkCreateFence(g_vk->device, &fci, nullptr, &resources.fxPresentFence) != VK_SUCCESS) {
+                LOGW("Frayxel NPU present: fence creation failed; falling back to sync upscale");
+                resources.fxPresentFence = VK_NULL_HANDLE;
+            }
+        }
+        if (resources.fxPresentCmd != VK_NULL_HANDLE && resources.fxPresentFence != VK_NULL_HANDLE) {
+            {
+                std::lock_guard<std::mutex> lock(resources.fxPresentMutex);
+                resources.fxPresentJobs.clear();
+                resources.fxPresentStop.store(false, std::memory_order_release);
+            }
+            resources.fxPresentThread = std::thread(frayxelAsyncPresentLoop, &resources);
+            resources.fxPresentReady.store(true, std::memory_order_release);
+            LOGI("Frayxel NPU async present worker started");
         }
     }
-    resources.fxAsyncThread = std::thread(frayxelAsyncConsumerLoop, &resources);
-    LOGI("Frayxel async consumer started slots=%d", kFrayxelAsyncSlots);
 }
 
 void stopFrayxelAsyncConsumerLocked(ContextResources& resources) {
-    if (!resources.fxAsyncThread.joinable()) {
-        return;
+    if (resources.fxAsyncThread.joinable()) {
+        resources.fxAsyncStop.store(true, std::memory_order_release);
+        resources.fxJobCv.notify_all();
+        resources.fxAsyncThread.join();
     }
-    resources.fxAsyncStop.store(true, std::memory_order_release);
-    resources.fxJobCv.notify_all();
-    resources.fxAsyncThread.join();
+    if (resources.fxPresentThread.joinable()) {
+        resources.fxPresentReady.store(false, std::memory_order_release);
+        resources.fxPresentStop.store(true, std::memory_order_release);
+        resources.fxPresentCv.notify_all();
+        resources.fxPresentThread.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(resources.fxPresentMutex);
+        resources.fxPresentJobs.clear();
+        resources.fxPresentStop.store(false, std::memory_order_release);
+    }
     {
         std::lock_guard<std::mutex> lock(resources.fxJobMutex);
         resources.fxJobs.clear();
@@ -4554,7 +7555,9 @@ bool shouldBypassFramegenLocked(int64_t timestampNs, float observedInputFps, boo
     }
     const double sampleFps = (allowHighInputBypass && timestampFps > 0.0)
         ? timestampFps
-        : static_cast<double>(observedInputFps);
+        : (observedInputFps > 1.0F
+               ? static_cast<double>(observedInputFps)
+               : timestampFps);
     const double maxSampleFps = allowHighInputBypass
         ? static_cast<double>(targetFps) * 1.35
         : 500.0;
@@ -4913,6 +7916,7 @@ bool dispatchRealOnlyLocked(DecoderAhbImport& decoderImport, const char* tag) {
 
     VkCommandBuffer cmd = ctx.dispatchCmd;
     VkFence fence = ctx.dispatchFence;
+    waitAhbReuse(ctx.realOutput.get(), "realOutput");
     vkResetCommandBuffer(cmd, 0);
     vkResetFences(device, 1, &fence);
     VkCommandBufferBeginInfo cmdBi{
@@ -5031,7 +8035,13 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
                                 bool logThisFrame,
                                 bool bypassFramegen,
                                 uint32_t multiplier,
-                                uint32_t outputMask) {
+                                uint32_t outputMask,
+                                int64_t frameTimestampNs,
+                                int64_t frameIntervalNs,
+                                bool adaptivePacing,
+                                bool ptsSlotScheduling,
+                                uint32_t interpCount,
+                                const std::array<float, FX_MAX_OUTPUTS>& interpPhases) {
     if (g_vk == nullptr || g_vk->device == VK_NULL_HANDLE ||
         ctx.fxAsyncCmds[0] == VK_NULL_HANDLE || ctx.fxAsyncCmds[1] == VK_NULL_HANDLE ||
         ctx.dsSets[0] == VK_NULL_HANDLE || ctx.dsSets[1] == VK_NULL_HANDLE ||
@@ -5102,6 +8112,9 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
 
     VkCommandBuffer cmd = ctx.fxAsyncCmds[jobSlot];
     VkFence fence = ctx.fxFences[jobSlot];
+    if (!ctx.realUpscaleEnabled) {
+        waitAhbReuse(jobSlot == 0 ? ctx.realOutput.get() : ctx.realOutput1.get(), "realOutput");
+    }
     vkResetCommandBuffer(cmd, 0);
     vkResetFences(device, 1, &fence);
 
@@ -5247,7 +8260,17 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
     FxRtResult fxResult{};
     fxResult.structSize = sizeof(fxResult);
     int32_t recordRc = FXRT_OK;
-    {
+    if (adaptivePacing) {
+        FxRtPhases phases{};
+        phases.count = std::min<uint32_t>(interpCount, FX_MAX_OUTPUTS);
+        for (uint32_t i = 0; i < phases.count; ++i) {
+            phases.times[i] = interpPhases[i];
+        }
+        fxIn.multiplier = 0;
+        fxIn.outputMask = 0;
+        std::lock_guard<std::mutex> apiLock(ctx.fxApiMutex);
+        recordRc = fxRecordPhasesVulkan(ctx.fxStream, &fxIn, &phases, &fxResult);
+    } else {
         std::lock_guard<std::mutex> apiLock(ctx.fxApiMutex);
         recordRc = ctx.fxApi.record(ctx.fxStream, &fxIn, &fxResult);
     }
@@ -5338,6 +8361,11 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
         ctx.fxNeedReset = false;
     }
     ctx.fxAsyncNextSlot = (jobSlot + 1U) % static_cast<uint32_t>(kFrayxelAsyncSlots);
+    uint32_t realOutputIndex = jobSlot;
+    if (ctx.realUpscaleEnabled && ctx.realOutputSlotCount > 1U) {
+        realOutputIndex = ctx.fxRealOutputNext % ctx.realOutputSlotCount;
+        ctx.fxRealOutputNext = (realOutputIndex + 1U) % ctx.realOutputSlotCount;
+    }
     decoderImport.layoutInitialized = true;
     if (g_adaptive.interpSuppressFrames > 0) {
         g_adaptive.interpSuppressFrames -= 1;
@@ -5346,13 +8374,19 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
         std::lock_guard<std::mutex> lock(ctx.fxJobMutex);
         ctx.fxJobs.push_back(FrayxelAsyncJob{
             .slot = jobSlot,
+            .realOutputIndex = realOutputIndex,
             .validMask = validMask,
             .multiplier = multiplier,
             .sourceFrame = sourceFrame,
+            .frameTimestampNs = frameTimestampNs,
+            .frameIntervalNs = frameIntervalNs,
             .staged = staged && submittedOk,
             .submittedOk = submittedOk,
             .bypassFramegen = bypassFramegen,
             .logThisFrame = logThisFrame,
+            .adaptivePacing = adaptivePacing,
+            .ptsSlotScheduling = ptsSlotScheduling,
+            .interpPhases = interpPhases,
         });
     } catch (const std::exception& e) {
         // 命令已提交但无法入队交给消费线程：等待 fence、retire 并释放 slot 后回退同步。
@@ -5427,16 +8461,28 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
 
     VkDevice device = g_vk->device;
     const auto frameStart = std::chrono::steady_clock::now();
+    // 部分串流/解码路径的 Image timestamp 为 0，此时用单调到达时钟兜底，
+    // 避免 inputEma/平滑间隔一直为 0 导致信用始终不产出插帧。
+    const int64_t effectiveTimestampNs =
+        timestampNs > 0
+            ? timestampNs
+            : static_cast<int64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      frameStart.time_since_epoch()).count());
     const uint64_t nextDispatchCount = ctx.dispatchCount + 1;
     const bool logThisFrame = (nextDispatchCount == 1 || (nextDispatchCount % 60) == 0);
     const int64_t prevTimestampNs = g_adaptive.lastTimestampNs;
     const bool bypassFramegen =
-        shouldBypassFramegenLocked(timestampNs, observedInputFps, logThisFrame);
+        shouldBypassFramegenLocked(effectiveTimestampNs, observedInputFps, logThisFrame);
 
+    const bool adaptivePtsCapable =
+        g_adaptivePtsEnabled.load(std::memory_order_acquire) &&
+        (ctx.fxCapFlags & FXRT_CAP_PHASES) != 0;
     double inputGapMs = 0.0;
     bool cadenceBreak = false;
-    if (timestampNs > 0 && prevTimestampNs > 0 && timestampNs > prevTimestampNs) {
-        inputGapMs = static_cast<double>(timestampNs - prevTimestampNs) / 1'000'000.0;
+    if (!adaptivePtsCapable && effectiveTimestampNs > 0 && prevTimestampNs > 0 &&
+        effectiveTimestampNs > prevTimestampNs) {
+        inputGapMs = static_cast<double>(effectiveTimestampNs - prevTimestampNs) / 1'000'000.0;
         const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
         if (targetFps >= 100) {
             const bool allowHighInputBypass = g_allowHighInputBypass.load(std::memory_order_acquire);
@@ -5444,9 +8490,11 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
                 ? static_cast<double>(targetFps)
                 : std::max(30.0, static_cast<double>(targetFps) * 0.5);
             const double expectedGapMs = 1000.0 / expectedSourceFps;
-            const double breakGapMs = allowHighInputBypass
+            const double autoBreakGapMs = allowHighInputBypass
                 ? std::max(90.0, expectedGapMs * 10.0)
                 : std::max(60.0, expectedGapMs * 3.5);
+            const int32_t configuredBreakMs = std::max(0, g_cadenceBreakMs.load(std::memory_order_acquire));
+            const double breakGapMs = std::max(autoBreakGapMs, static_cast<double>(configuredBreakMs));
             cadenceBreak = inputGapMs > breakGapMs;
         }
     }
@@ -5499,13 +8547,221 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     // 参考 peanuts-native 的 lsfg_pacer：用信用累积按目标输出帧率分配每对输入的生成帧数，
     // 支持 60→144Hz 这类非整数倍目标帧率，同时在设备受限降频时自然退回少生成或不生成。
     const int32_t targetFpsNow = g_outputFrameRate.load(std::memory_order_acquire);
+    const int64_t arrivalNowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        frameStart.time_since_epoch()).count();
+    const int32_t bufferFrames = std::clamp(
+        g_inputJitterBufferFrames.load(std::memory_order_acquire), 0, 2);
+    const int64_t targetPeriodNs = targetFpsNow >= 30
+        ? std::max<int64_t>(1, 1'000'000'000LL / std::clamp(targetFpsNow, 30, 240))
+        : 0;
+    int64_t inputIntervalNs = ctx.fxSmoothedIntervalMs > 1.0
+        ? static_cast<int64_t>(std::llround(ctx.fxSmoothedIntervalMs * 1'000'000.0))
+        : 33'333'333LL;
+    inputIntervalNs = std::clamp<int64_t>(inputIntervalNs, 4'000'000LL, 100'000'000LL);
+    const int32_t pacingModeNow =
+        g_framegenPacingMode.load(std::memory_order_acquire) == 1 ? 1 : 0;
+    const uint64_t pacingConfigGenNow =
+        g_pacingConfigGeneration.load(std::memory_order_acquire);
+    if (ctx.pacingConfigGeneration != pacingConfigGenNow) {
+        ctx.pacingConfigGeneration = pacingConfigGenNow;
+        ctx.pacingJitterSamples.clear();
+        ctx.pacingJitterLastArrivalNs = 0;
+        ctx.pacingJitterLastComputeNs = 0;
+        ctx.pacingJitterDelayNs = 0;
+    }
+    int64_t pacingDelayNs = 0;
+    if (pacingModeNow == 1) {
+        // 动态延迟：最近窗口内的输入到达抖动样本，按分位值计算并受最大延迟封顶。
+        if (ctx.pacingJitterLastArrivalNs > 0 &&
+            arrivalNowNs > ctx.pacingJitterLastArrivalNs) {
+            const int64_t arrivalGapNs =
+                arrivalNowNs - ctx.pacingJitterLastArrivalNs;
+            if (arrivalGapNs > 1'000'000LL && arrivalGapNs < 500'000'000LL) {
+                const int64_t expectedNs =
+                    std::max<int64_t>(4'000'000LL, inputIntervalNs);
+                ctx.pacingJitterSamples.push_back(
+                    ContextResources::ArrivalJitterSample{
+                        arrivalNowNs, std::llabs(arrivalGapNs - expectedNs)});
+            }
+        }
+        ctx.pacingJitterLastArrivalNs = arrivalNowNs;
+        const int32_t windowSec = std::clamp(
+            g_dynamicJitterWindowSec.load(std::memory_order_acquire), 0, 300);
+        const int32_t percentile = std::clamp(
+            g_dynamicJitterPercentile.load(std::memory_order_acquire), 0, 100);
+        const int64_t maxDelayNs =
+            static_cast<int64_t>(std::clamp(
+                g_dynamicJitterMaxDelayMs.load(std::memory_order_acquire), 0, 1000)) *
+            1'000'000LL;
+        if (windowSec <= 0) {
+            ctx.pacingJitterSamples.clear();
+            ctx.pacingJitterDelayNs = 0;
+            ctx.pacingJitterLastComputeNs = arrivalNowNs;
+        } else {
+            const int64_t windowNs =
+                static_cast<int64_t>(windowSec) * 1'000'000'000LL;
+            const int64_t windowStartNs = arrivalNowNs - windowNs;
+            while (!ctx.pacingJitterSamples.empty() &&
+                   ctx.pacingJitterSamples.front().atNs < windowStartNs) {
+                ctx.pacingJitterSamples.pop_front();
+            }
+            if (ctx.pacingJitterLastComputeNs <= 0 ||
+                arrivalNowNs - ctx.pacingJitterLastComputeNs >= 50'000'000LL ||
+                ctx.pacingJitterLastComputeNs > arrivalNowNs) {
+                ctx.pacingJitterLastComputeNs = arrivalNowNs;
+                int64_t delayNs = 0;
+                if (!ctx.pacingJitterSamples.empty()) {
+                    std::vector<int64_t> values;
+                    values.reserve(ctx.pacingJitterSamples.size());
+                    for (const auto& sample : ctx.pacingJitterSamples) {
+                        values.push_back(sample.jitterNs);
+                    }
+                    const size_t count = values.size();
+                    size_t index = 0;
+                    if (percentile >= 100) {
+                        index = count - 1;
+                    } else if (percentile > 0) {
+                        const size_t rank =
+                            (static_cast<size_t>(percentile) * count + 99U) / 100U;
+                        index = rank > 0 ? rank - 1 : 0;
+                    }
+                    if (index >= count) {
+                        index = count - 1;
+                    }
+                    std::nth_element(
+                        values.begin(), values.begin() + static_cast<std::ptrdiff_t>(index),
+                        values.end());
+                    delayNs = values[index];
+                }
+                delayNs = std::clamp<int64_t>(delayNs, 0, maxDelayNs);
+                if (delayNs != ctx.pacingJitterDelayNs) {
+                    LOGI("stage3.3d: dynamic pacing delay %.2f -> %.2fms "
+                         "(window=%ds percentile=%d max=%.2fms samples=%zu)",
+                         static_cast<double>(ctx.pacingJitterDelayNs) / 1e6,
+                         static_cast<double>(delayNs) / 1e6,
+                         windowSec, percentile,
+                         static_cast<double>(maxDelayNs) / 1e6,
+                         ctx.pacingJitterSamples.size());
+                }
+                ctx.pacingJitterDelayNs = delayNs;
+            }
+        }
+        pacingDelayNs = std::clamp<int64_t>(
+            ctx.pacingJitterDelayNs, 0, maxDelayNs);
+    } else {
+        ctx.pacingJitterSamples.clear();
+        ctx.pacingJitterLastArrivalNs = 0;
+        ctx.pacingJitterLastComputeNs = 0;
+        ctx.pacingJitterDelayNs = 0;
+        pacingDelayNs =
+            bufferFrames > 0 ? static_cast<int64_t>(bufferFrames) * inputIntervalNs : 0;
+    }
+    g_dynamicPacingDelayNs.store(
+        pacingModeNow == 1 ? pacingDelayNs : 0, std::memory_order_release);
+    g_outputPacingDelayNs.store(pacingDelayNs, std::memory_order_release);
+    g_inputJitterBufferDelayNs.store(pacingDelayNs, std::memory_order_release);
+    g_inputJitterBufferExtraNs.store(pacingDelayNs, std::memory_order_release);
+
+    bool adaptiveResync = false;
+    const char* resyncReason = "";
+    if (adaptivePtsCapable && !suppressInterp && targetFpsNow >= 30) {
+        const int64_t arrivalGapNs =
+            (ctx.adaptiveArrivalLastNs > 0 && arrivalNowNs > ctx.adaptiveArrivalLastNs)
+                ? (arrivalNowNs - ctx.adaptiveArrivalLastNs)
+                : 0;
+        if (ctx.adaptiveArrivalGapEmaNs <= 0.0) {
+            ctx.adaptiveArrivalGapEmaNs = static_cast<double>(inputIntervalNs);
+        }
+        const int64_t emaGapNs = std::max<int64_t>(
+            4'000'000LL,
+            static_cast<int64_t>(std::llround(ctx.adaptiveArrivalGapEmaNs)));
+        const int64_t excessGapNs = std::max<int64_t>(0, arrivalGapNs - emaGapNs);
+        const int64_t gapBudgetNs = pacingDelayNs +
+            std::max<int64_t>(2 * targetPeriodNs, emaGapNs * 3 / 4);
+        const int64_t hardGapNs = std::max<int64_t>(250'000'000LL, emaGapNs * 4);
+        const int64_t backlogExcessNs = outputPhaseBacklogExcessNs(
+            arrivalNowNs, pacingDelayNs, targetFpsNow, targetPeriodNs);
+        const int64_t backlogBudgetNs = 2 * targetPeriodNs;
+        const bool cooldownOk = arrivalNowNs >= ctx.adaptiveResyncCooldownUntilNs;
+        if (excessGapNs > gapBudgetNs && cooldownOk) {
+            adaptiveResync = true;
+            resyncReason = "arrival-gap";
+        } else if (backlogExcessNs > backlogBudgetNs && cooldownOk) {
+            adaptiveResync = true;
+            resyncReason = "output-backlog";
+        } else if (arrivalGapNs > hardGapNs) {
+            adaptiveResync = true;
+            resyncReason = "hard-gap";
+        }
+        if (adaptiveResync) {
+            ctx.adaptiveArrivalSkipNextGap = true;
+            ctx.adaptiveResyncCooldownUntilNs = arrivalNowNs + 400'000'000LL;
+            clearPresenterQueue("adaptive-resync");
+            g_adaptiveResyncDropBeforeFrame.store(
+                ctx.dispatchCount + 1, std::memory_order_release);
+            ctx.adaptivePtsLastNs = 0;
+            ctx.adaptivePtsAnchorNs = 0;
+            ctx.adaptivePtsLastTick = 0;
+            ctx.adaptivePtsTargetFps = 0;
+            resetOutputPhaseClockForResync();
+            LOGW("Frayxel adaptive resync reason=%s gap=%.2fms ema=%.2fms excess=%.2fms "
+                 "budget=%.2fms backlog=%.2fms buffer=%d pacingDelay=%.2fms",
+                 resyncReason,
+                 static_cast<double>(arrivalGapNs) / 1'000'000.0,
+                 static_cast<double>(emaGapNs) / 1'000'000.0,
+                 static_cast<double>(excessGapNs) / 1'000'000.0,
+                 static_cast<double>(gapBudgetNs) / 1'000'000.0,
+                 static_cast<double>(backlogExcessNs) / 1'000'000.0,
+                 bufferFrames,
+                 static_cast<double>(pacingDelayNs) / 1'000'000.0);
+        } else if (ctx.adaptiveArrivalSkipNextGap) {
+            ctx.adaptiveArrivalSkipNextGap = false;
+        } else if (arrivalGapNs > 1'000'000LL && arrivalGapNs < 250'000'000LL) {
+            ctx.adaptiveArrivalGapEmaNs =
+                ctx.adaptiveArrivalGapEmaNs * 0.8 +
+                static_cast<double>(arrivalGapNs) * 0.2;
+        }
+        ctx.adaptiveArrivalLastNs = arrivalNowNs;
+    } else {
+        ctx.adaptiveArrivalLastNs = 0;
+        ctx.adaptiveArrivalGapEmaNs = 0.0;
+        ctx.adaptiveArrivalSkipNextGap = false;
+    }
+
+    bool adaptivePacing = false;
+    AdaptivePtsPlan adaptivePlan{};
+    if (adaptivePtsCapable && !suppressInterp && targetFpsNow >= 30) {
+        const uint32_t maxInterps = static_cast<uint32_t>(
+            std::clamp(ctx.fxMultiplier - 1, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
+        adaptivePlan = buildAdaptivePtsPlan(
+            ctx.adaptivePtsLastNs, ctx.adaptivePtsAnchorNs,
+            ctx.adaptivePtsLastTick, ctx.adaptivePtsTargetFps,
+            effectiveTimestampNs, targetFpsNow, maxInterps);
+        adaptivePacing = true;
+        ctx.fxOutputCredit = 0.0;
+    } else if (adaptivePtsCapable) {
+        ctx.adaptivePtsLastNs = 0;
+        ctx.adaptivePtsAnchorNs = 0;
+        ctx.adaptivePtsLastTick = 0;
+        ctx.adaptivePtsTargetFps = 0;
+    }
     uint32_t generations = 0U;
-    if (!suppressInterp && configuredMultiplier >= 2U &&
+    if (adaptivePacing) {
+        generations = adaptivePlan.interpCount;
+    } else if (!suppressInterp && configuredMultiplier >= 2U &&
         targetFpsNow > 0 && ctx.fxSmoothedIntervalMs > 0.0) {
         double desiredOutputs =
             ctx.fxSmoothedIntervalMs * static_cast<double>(targetFpsNow) / 1000.0;
         desiredOutputs = std::clamp(
             desiredOutputs, 1.0, static_cast<double>(configuredMultiplier));
+        // 平均输出接近整数倍率时（如 30fps→120Hz 4x，时间戳抖动使 desired≈3.96）
+        // 固定按整数倍率输出，避免信用累积周期性少产一帧、在 120Hz 上形成 16.7ms 空洞。
+        const double nearestOutputs = std::round(desiredOutputs);
+        if (nearestOutputs >= 1.0 &&
+            std::abs(desiredOutputs - nearestOutputs) <= 0.15) {
+            desiredOutputs = nearestOutputs;
+            ctx.fxOutputCredit = 0.0;
+        }
         ctx.fxOutputCredit += desiredOutputs;
         int outputs = static_cast<int>(std::floor(ctx.fxOutputCredit + 1e-4));
         outputs = std::clamp(outputs, 1, static_cast<int>(configuredMultiplier));
@@ -5523,15 +8779,29 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     const uint32_t multiplier = generations + 1U;
     const uint32_t outputMask =
         generations == 0U ? 0U : ((1U << generations) - 1U);
+    const int64_t frameIntervalNs =
+        (prevTimestampNs > 0 && effectiveTimestampNs > prevTimestampNs)
+            ? (effectiveTimestampNs - prevTimestampNs)
+            : 0;
+    const bool preferPtsSlots =
+        ctx.fxSmoothedIntervalMs > 0.0 &&
+        !(!adaptivePacing && g_presentMode.load(std::memory_order_acquire) == 1);
+    if (preferPtsSlots) {
+        const int64_t slotBurstLeadNs =
+            std::max<int64_t>(0, inputIntervalNs - targetPeriodNs);
+        anchorOutputPtsClock(
+            effectiveTimestampNs, arrivalNowNs, slotBurstLeadNs);
+    }
     if (ctx.fxAsyncEnabled) {
         return dispatchFrayxelAsyncLocked(
-            ctx, decoderImport, logThisFrame, bypassFramegen, multiplier, outputMask);
+            ctx, decoderImport, logThisFrame, bypassFramegen, multiplier, outputMask,
+            effectiveTimestampNs, frameIntervalNs,
+            adaptivePacing, preferPtsSlots, generations, adaptivePlan.phases);
     }
     const VkImage inputImage = ctx.input0Image;
     const VkImage decoderImage = decoderImport.image;
     const VkImageView decoderView = decoderImport.view;
     const VkImage realOutputImage = ctx.realOutputImage;
-
     VkDescriptorImageInfo srcInfo{
         .sampler = VK_NULL_HANDLE,
         .imageView = decoderView,
@@ -5556,6 +8826,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
 
     VkCommandBuffer cmd = ctx.dispatchCmd;
     VkFence fence = ctx.fxFences[ctx.fxSlot];
+    waitAhbReuse(ctx.realOutput.get(), "realOutput");
     vkResetCommandBuffer(cmd, 0);
     vkResetFences(device, 1, &fence);
 
@@ -5702,7 +8973,19 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     }
     FxRtResult fxResult{};
     fxResult.structSize = sizeof(fxResult);
-    const int32_t recordRc = ctx.fxApi.record(ctx.fxStream, &fxIn, &fxResult);
+    int32_t recordRc = FXRT_OK;
+    if (adaptivePacing) {
+        FxRtPhases phases{};
+        phases.count = std::min<uint32_t>(generations, FX_MAX_OUTPUTS);
+        for (uint32_t i = 0; i < phases.count; ++i) {
+            phases.times[i] = adaptivePlan.phases[i];
+        }
+        fxIn.multiplier = 0;
+        fxIn.outputMask = 0;
+        recordRc = fxRecordPhasesVulkan(ctx.fxStream, &fxIn, &phases, &fxResult);
+    } else {
+        recordRc = ctx.fxApi.record(ctx.fxStream, &fxIn, &fxResult);
+    }
     bool staged = false;
     uint32_t validMask = 0;
     // 将首张有效中间帧的上采样并入同一个 command buffer，省掉一次独立的
@@ -5712,8 +8995,10 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         staged = true;
         if (recordRc == FXRT_OK) {
             validMask = fxResult.validMask & outputMask;
-            const bool realFirst = g_presentMode.load(std::memory_order_acquire) == 1;
+            const bool realFirst = !adaptivePacing &&
+                g_presentMode.load(std::memory_order_acquire) == 1;
             if (validMask != 0U && !realFirst && !ctx.realUpscaleEnabled &&
+                !NpuUpscaler::isConfigured() &&
                 !ctx.fxDisabled.load(std::memory_order_acquire)) {
                 uint32_t firstBit = 0;
                 for (uint32_t bit = 0; bit < FX_MAX_OUTPUTS; ++bit) {
@@ -5833,11 +9118,22 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
 
     const bool fxDisabledNow = ctx.fxDisabled.load(std::memory_order_acquire);
     const bool fxUsable = !fxDisabledNow && validMask != 0;
-    const bool presentRealFirst = g_presentMode.load(std::memory_order_acquire) == 1;
+    const bool presentRealFirst = !adaptivePacing &&
+        g_presentMode.load(std::memory_order_acquire) == 1;
+    auto enqueueRealSync = [&](const char* tag, uint32_t order) {
+        int64_t desiredPresentNs = 0;
+        const int64_t contentTs = effectiveTimestampNs > 0 ? effectiveTimestampNs : 0;
+        const bool schedulePhase = adaptivePacing || preferPtsSlots;
+        const auto dueAt = schedulePhase
+            ? assignOutputPhaseDueForContent(contentTs, preferPtsSlots, &desiredPresentNs)
+            : std::chrono::steady_clock::time_point{};
+        enqueueAhbToPresenterLocked(
+            ctx.realOutput.get(), tag, ctx.dispatchCount, order,
+            dueAt, contentTs, desiredPresentNs);
+    };
     bool realEnqueued = false;
     if (fxUsable && presentRealFirst) {
-        enqueueAhbToPresenterLocked(
-            ctx.realOutput.get(), "real-pair", ctx.dispatchCount, 0);
+        enqueueRealSync("real-pair", 0);
         realEnqueued = true;
     }
     int enqueuedInterp = 0;
@@ -5853,9 +9149,20 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             if (!upscaled) {
                 continue;
             }
+            int64_t desiredPresentNs = 0;
+            const int64_t contentTs = computeInterpContentTimestampNs(
+                i, multiplier, effectiveTimestampNs, frameIntervalNs,
+                adaptivePacing, adaptivePlan.phases);
+            const bool schedulePhase = adaptivePacing || preferPtsSlots;
+            const auto dueAt = schedulePhase
+                ? assignOutputPhaseDueForContent(
+                      contentTs, preferPtsSlots, &desiredPresentNs)
+                : std::chrono::steady_clock::time_point{};
             const bool enqueued = enqueueAhbToPresenterLocked(
-                ctx.interpOutput.get(), "interp-up",
-                ctx.dispatchCount, i + 1U);
+                interpOutputAhbFor(
+                    ctx, ctx.lastInterpOutputIndex.load(std::memory_order_acquire)),
+                "interp-up", ctx.dispatchCount, i + 1U, dueAt, contentTs,
+                desiredPresentNs);
             if (enqueued) {
                 enqueuedInterp += 1;
             }
@@ -5863,14 +9170,10 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     }
     if (enqueuedInterp == 0) {
         if (!realEnqueued) {
-            enqueueAhbToPresenterLocked(
-                ctx.realOutput.get(),
-                bypassFramegen || fxDisabledNow ? "real-bypass" : "real",
-                ctx.dispatchCount, 0);
+            enqueueRealSync(bypassFramegen || fxDisabledNow ? "real-bypass" : "real", 0);
         }
     } else if (!realEnqueued) {
-        enqueueAhbToPresenterLocked(
-            ctx.realOutput.get(), "real-pair", ctx.dispatchCount, multiplier);
+        enqueueRealSync("real-pair", multiplier);
     }
 
     const int64_t totalMs = elapsedMs(frameStart, std::chrono::steady_clock::now());
@@ -5915,6 +9218,12 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     }
     VkDevice device = g_vk->device;
     const auto frameStart = std::chrono::steady_clock::now();
+    const int64_t effectiveTimestampNs =
+        timestampNs > 0
+            ? timestampNs
+            : static_cast<int64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      frameStart.time_since_epoch()).count());
     int64_t waitFenceMs = 0;
     int64_t lsfgPresentMs = 0;
     int64_t lsfgWaitIdleMs = -1;
@@ -5922,11 +9231,13 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     const uint64_t nextDispatchCount = g_context->dispatchCount + 1;
     const bool logThisFrame = (nextDispatchCount == 1 || (nextDispatchCount % 60) == 0);
     const int64_t prevTimestampNs = g_adaptive.lastTimestampNs;
-    const bool bypassFramegen = shouldBypassFramegenLocked(timestampNs, observedInputFps, logThisFrame);
+    const bool bypassFramegen =
+        shouldBypassFramegenLocked(effectiveTimestampNs, observedInputFps, logThisFrame);
     double inputGapMs = 0.0;
     bool cadenceBreak = false;
-    if (timestampNs > 0 && prevTimestampNs > 0 && timestampNs > prevTimestampNs) {
-        inputGapMs = static_cast<double>(timestampNs - prevTimestampNs) / 1'000'000.0;
+    if (effectiveTimestampNs > 0 && prevTimestampNs > 0 &&
+        effectiveTimestampNs > prevTimestampNs) {
+        inputGapMs = static_cast<double>(effectiveTimestampNs - prevTimestampNs) / 1'000'000.0;
         const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
         if (targetFps >= 100) {
             const bool allowHighInputBypass = g_allowHighInputBypass.load(std::memory_order_acquire);
@@ -5934,9 +9245,11 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
                 ? static_cast<double>(targetFps)
                 : std::max(30.0, static_cast<double>(targetFps) * 0.5);
             const double expectedGapMs = 1000.0 / expectedSourceFps;
-            const double breakGapMs = allowHighInputBypass
+            const double autoBreakGapMs = allowHighInputBypass
                 ? std::max(90.0, expectedGapMs * 10.0)
                 : std::max(60.0, expectedGapMs * 3.5);
+            const int32_t configuredBreakMs = std::max(0, g_cadenceBreakMs.load(std::memory_order_acquire));
+            const double breakGapMs = std::max(autoBreakGapMs, static_cast<double>(configuredBreakMs));
             cadenceBreak = inputGapMs > breakGapMs;
         }
     }
@@ -6006,6 +9319,7 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     }
     VkCommandBuffer cmd = g_context->dispatchCmd;
     VkFence fence = g_context->dispatchFence;
+    waitAhbReuse(g_context->realOutput.get(), "realOutput");
     vkResetCommandBuffer(cmd, 0);
     vkResetFences(device, 1, &fence);
 
@@ -6220,6 +9534,8 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
 
     try {
         std::vector<int> noOutSems;
+        waitAhbReuse(g_context->outputs.empty() ? nullptr : g_context->outputs[0].get(),
+                     "lsfgOutput");
         const auto p0 = std::chrono::steady_clock::now();
         LSFG_3_1::presentContext(g_context->contextId, -1, noOutSems);
         const auto p1 = std::chrono::steady_clock::now();
@@ -6257,7 +9573,8 @@ bool dispatchYuvToRgbaLocked(DecoderAhbImport& decoderImport,
     AHardwareBuffer* interpAhb = !g_context->outputs.empty() ? g_context->outputs[0].get() : nullptr;
     bool interpUpscaled = false;
     if (showInterp && upscaleInterpLocked(logThisFrame, &upscaleWaitMs)) {
-        interpAhb = g_context->interpOutput.get();
+        interpAhb = interpOutputAhbFor(
+            *g_context, g_context->lastInterpOutputIndex.load(std::memory_order_acquire));
         interpUpscaled = true;
     }
     const auto b0 = std::chrono::steady_clock::now();

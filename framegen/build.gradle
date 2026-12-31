@@ -52,6 +52,13 @@ android {
         }
     }
 
+    sourceSets {
+        main {
+            // QNN HTP 运行时预编译库（被 .gitignore 忽略的 jniLibs 目录之外）。
+            jniLibs.srcDir 'src/main/npuLibs'
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_11
         targetCompatibility JavaVersion.VERSION_11

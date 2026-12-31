@@ -3342,6 +3342,7 @@ class StreamSettings : ThemedAppCompatActivity() {
             // 让所有 ListPreference 在 summary 顶部显示当前选中值，
             // 避免用户必须点开才知道现值。原 summary 作为说明保留在第二行。
             applyListPreferenceCurrentValueSummary(screen)
+            setupFramePacingLockPreference()
             findPreference<SeekBarPreference>("seekbar_float_ball_auto_hide_delay")?.summaryProvider =
                 Preference.SummaryProvider<SeekBarPreference> { item ->
                     val delay = item.currentValue.coerceIn(0, 5000)
@@ -3942,13 +3943,17 @@ class StreamSettings : ThemedAppCompatActivity() {
             val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
             DeveloperUnlockSettings.migrateLegacyPrefs(prefs)
             FramegenSettings.migrateLegacyCustomScale(prefs, getSelectedStreamWidth(prefs))
+            FramegenSettings.migrateLegacyRateMode(prefs)
             setupDeveloperUnlockPreference()
             setupFramegenSelfTestPreference()
             setupFramegenEnginePreference()
             setupFramegenLosslessDllPreference()
             setupFramegenEnabledPreference()
             setupFramegenAdaptivePreference()
+            setupFramegenRateModePreference()
+            setupFramegenPacingModePreference()
             setupFramegenQualityPreference()
+            setupFramegenNpuUpscalePreference()
             refreshDeveloperFeatureGateState()
             updateFramegenDllPreferenceSummary()
         }
@@ -3997,10 +4002,21 @@ class StreamSettings : ThemedAppCompatActivity() {
         }
 
         private fun updateFramegenEngineVisibility(engine: String?) {
+            val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
             val isFrayxel = engine != FramegenSettings.ENGINE_LSFG
+            val rateMode = FramegenSettings.rateMode(prefs)
+            val dynamicPacing = FramegenSettings.isDynamicPacing(prefs)
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_RATE_MODE),
+                isFrayxel
+            )
             updateRuntimeVisibility(
                 findPreference(FramegenSettings.PREF_FRAYXEL_MULTIPLIER),
-                isFrayxel
+                isFrayxel && rateMode == FramegenSettings.RATE_MODE_FIXED
+            )
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_ADAPTIVE_TARGET_FPS),
+                isFrayxel && rateMode == FramegenSettings.RATE_MODE_ADAPTIVE
             )
             updateRuntimeVisibility(
                 findPreference(FramegenSettings.PREF_FRAYXEL_MODE),
@@ -4009,6 +4025,26 @@ class StreamSettings : ThemedAppCompatActivity() {
             updateRuntimeVisibility(
                 findPreference(FramegenSettings.PREF_FRAYXEL_ASYNC),
                 isFrayxel
+            )
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_PACING_MODE),
+                isFrayxel
+            )
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_INPUT_JITTER_BUFFER),
+                isFrayxel && !dynamicPacing
+            )
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_DYNAMIC_WINDOW_S),
+                isFrayxel && dynamicPacing
+            )
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_DYNAMIC_PERCENTILE),
+                isFrayxel && dynamicPacing
+            )
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_DYNAMIC_MAX_DELAY_MS),
+                isFrayxel && dynamicPacing
             )
             updateRuntimeVisibility(
                 findPreference("pref_framegen_pick_lossless_dll"),
@@ -4058,6 +4094,7 @@ class StreamSettings : ThemedAppCompatActivity() {
                         }
                         Toast.makeText(ctx, R.string.toast_framegen_enabled_warning, Toast.LENGTH_LONG).show()
                     }
+                    view?.post { updateFramePacingLockPreference() }
                     true
                 }
         }
@@ -4078,8 +4115,97 @@ class StreamSettings : ThemedAppCompatActivity() {
                             return@OnPreferenceChangeListener false
                         }
                     }
+                    view?.post { updateFramePacingLockPreference() }
                     true
                 }
+        }
+
+        private fun setupFramegenPacingModePreference() {
+            val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
+            val pacingModePref = findPreference<ListPreference>(FramegenSettings.PREF_PACING_MODE)
+            pacingModePref?.value = FramegenSettings.pacingMode(prefs)
+            pacingModePref?.onPreferenceChangeListener =
+                Preference.OnPreferenceChangeListener { _, newValue ->
+                    val dynamic = newValue == FramegenSettings.PACING_MODE_DYNAMIC
+                    val isFrayxel = FramegenSettings.engine(
+                        PreferenceManager.getDefaultSharedPreferences(requireContext())
+                    ) != FramegenSettings.ENGINE_LSFG
+                    updateRuntimeVisibility(
+                        findPreference(FramegenSettings.PREF_INPUT_JITTER_BUFFER),
+                        isFrayxel && !dynamic
+                    )
+                    updateRuntimeVisibility(
+                        findPreference(FramegenSettings.PREF_DYNAMIC_WINDOW_S),
+                        isFrayxel && dynamic
+                    )
+                    updateRuntimeVisibility(
+                        findPreference(FramegenSettings.PREF_DYNAMIC_PERCENTILE),
+                        isFrayxel && dynamic
+                    )
+                    updateRuntimeVisibility(
+                        findPreference(FramegenSettings.PREF_DYNAMIC_MAX_DELAY_MS),
+                        isFrayxel && dynamic
+                    )
+                    true
+                }
+        }
+
+        private fun setupFramegenRateModePreference() {
+            val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
+            val rateModePref = findPreference<ListPreference>(FramegenSettings.PREF_RATE_MODE)
+            rateModePref?.value = FramegenSettings.rateMode(prefs)
+            rateModePref?.onPreferenceChangeListener =
+                Preference.OnPreferenceChangeListener { _, newValue ->
+                    val mode = newValue as? String
+                    val isFrayxel = FramegenSettings.engine(
+                        PreferenceManager.getDefaultSharedPreferences(requireContext())
+                    ) != FramegenSettings.ENGINE_LSFG
+                    updateRuntimeVisibility(
+                        findPreference(FramegenSettings.PREF_FRAYXEL_MULTIPLIER),
+                        isFrayxel && mode == FramegenSettings.RATE_MODE_FIXED
+                    )
+                    updateRuntimeVisibility(
+                        findPreference(FramegenSettings.PREF_ADAPTIVE_TARGET_FPS),
+                        isFrayxel && mode == FramegenSettings.RATE_MODE_ADAPTIVE
+                    )
+                    view?.post { updateFramePacingLockPreference() }
+                    true
+                }
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_ADAPTIVE_TARGET_FPS),
+                FramegenSettings.engine(prefs) != FramegenSettings.ENGINE_LSFG &&
+                    FramegenSettings.rateMode(prefs) == FramegenSettings.RATE_MODE_ADAPTIVE
+            )
+        }
+
+        private fun setupFramePacingLockPreference() {
+            val framePacing = findPreference<ListPreference>("frame_pacing") ?: return
+            val originalSummary = getString(R.string.summary_frame_pacing)
+            framePacing.summaryProvider = Preference.SummaryProvider<ListPreference> { pref ->
+                if (isFramegenPacingLocked()) {
+                    getString(R.string.summary_frame_pacing_forced_latency)
+                } else {
+                    val entry = pref.entry?.toString().orEmpty()
+                    if (entry.isBlank()) originalSummary else "$entry\n$originalSummary"
+                }
+            }
+            framePacing.onPreferenceChangeListener = Preference.OnPreferenceChangeListener { _, _ ->
+                !isFramegenPacingLocked()
+            }
+            updateFramePacingLockPreference()
+        }
+
+        private fun isFramegenPacingLocked(): Boolean {
+            val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
+            return FramegenSettings.isUserEnabled(prefs) ||
+                FramegenSettings.isAdaptiveEnabled(prefs) ||
+                (FramegenSettings.isFrayxelEngine(prefs) && FramegenSettings.isAdaptivePtsEnabled(prefs))
+        }
+
+        private fun updateFramePacingLockPreference() {
+            val framePacing = findPreference<ListPreference>("frame_pacing") ?: return
+            val locked = isFramegenPacingLocked()
+            framePacing.isEnabled = !locked
         }
 
         private fun setupFramegenQualityPreference() {
@@ -4092,6 +4218,21 @@ class StreamSettings : ThemedAppCompatActivity() {
                 PreferenceManager.getDefaultSharedPreferences(requireContext())
                     .getString(FramegenSettings.PREF_QUALITY_PRESET, null)
             )
+        }
+
+        private fun setupFramegenNpuUpscalePreference() {
+            val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
+            updateFramegenOutputScaleEnabled(FramegenSettings.npuUpscale(prefs))
+            findPreference<CheckBoxPreference>(FramegenSettings.PREF_NPU_UPSCALE)?.onPreferenceChangeListener =
+                Preference.OnPreferenceChangeListener { _, newValue ->
+                    updateFramegenOutputScaleEnabled(newValue == true)
+                    true
+                }
+        }
+
+        private fun updateFramegenOutputScaleEnabled(npuEnabled: Boolean) {
+            // NPU 超分固定输出 1920x1080，开启时画质增强选项不再适用。
+            findPreference<Preference>(FramegenSettings.PREF_OUTPUT_SCALE)?.isEnabled = !npuEnabled
         }
 
         private fun updateBackgroundPreferenceVisibility(sourceValue: String?) {
@@ -4758,6 +4899,7 @@ class StreamSettings : ThemedAppCompatActivity() {
             }
 
             updateFramegenAdaptivePreferenceState(prefs, engineReady)
+            updateFramePacingLockPreference()
         }
 
         private fun updateFramegenAdaptivePreferenceState(

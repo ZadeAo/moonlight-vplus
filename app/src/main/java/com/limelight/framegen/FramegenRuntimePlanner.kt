@@ -14,18 +14,26 @@ data class FramegenRuntimeConfig(
     val frayxelMode: Int,
     val frayxelAsync: Boolean,
     val upscaler: String,
+    val npuUpscale: Boolean,
     val inputFps: Int,
     val presentationFps: Int,
     val inputHdrEnabled: Boolean,
     val inputHdrMode: Int,
     val inputHdrFullRange: Boolean,
     val adaptiveEnabled: Boolean,
+    val adaptivePtsEnabled: Boolean,
+    val pacingMode: String,
+    val inputJitterBufferFrames: Int,
+    val dynamicWindowSeconds: Int,
+    val dynamicPercentile: Int,
+    val dynamicMaxDelayMs: Int,
     val allowAdaptiveWithoutDoubling: Boolean,
     val internalWidth: Int,
     val outputScalePercent: Int,
     val presentMode: Int,
     val slowFrameThresholdMs: Int,
-    val presentQueueMax: Int
+    val presentQueueMax: Int,
+    val cadenceBreakMs: Int
 )
 
 object FramegenRuntimePlanner {
@@ -41,7 +49,9 @@ object FramegenRuntimePlanner {
             return false
         }
 
-        return (regularRequested(prefs, inputFps) || FramegenSettings.isAdaptiveEnabled(prefs)) &&
+        return (regularRequested(prefs, inputFps) ||
+            FramegenSettings.isAdaptiveEnabled(prefs) ||
+            (FramegenSettings.isFrayxelEngine(prefs) && FramegenSettings.isAdaptivePtsEnabled(prefs))) &&
             FramegenSettings.isCaptureResolutionSupported(width, height)
     }
 
@@ -49,8 +59,17 @@ object FramegenRuntimePlanner {
         prefs: SharedPreferences,
         inputFps: Int,
         displayRefreshHz: Float = 0f
-    ): Int =
-        if (regularEnabled(prefs, inputFps)) {
+    ): Int {
+        if (FramegenSettings.isFrayxelEngine(prefs) && FramegenSettings.isAdaptivePtsEnabled(prefs)) {
+            // 自适应非均匀插帧直接使用用户设置的目标帧率，仍以屏幕刷新率封顶。
+            val target = FramegenSettings.adaptiveTargetFps(prefs)
+            return if (displayRefreshHz > 1f) {
+                minOf(target, displayRefreshHz.roundToInt().coerceAtLeast(1))
+            } else {
+                target
+            }
+        }
+        return if (regularEnabled(prefs, inputFps)) {
             if (FramegenSettings.isFrayxelEngine(prefs)) {
                 val raw = inputFps * FramegenSettings.frayxelMultiplier(prefs)
                 // 参考 peanuts-native：Frayxel 允许非整数倍目标（由原生信用累积轮换生成帧数），
@@ -66,6 +85,7 @@ object FramegenRuntimePlanner {
         } else {
             inputFps
         }
+    }
 
     fun configForStream(
         prefs: SharedPreferences,
@@ -83,7 +103,9 @@ object FramegenRuntimePlanner {
 
         val regularEnabled = regularRequested(prefs, inputFps)
         val adaptiveEnabled = FramegenSettings.isAdaptiveEnabled(prefs)
-        if (!regularEnabled && !adaptiveEnabled) {
+        val isFrayxelEngine = FramegenSettings.isFrayxelEngine(prefs)
+        val adaptivePtsEnabled = isFrayxelEngine && FramegenSettings.isAdaptivePtsEnabled(prefs)
+        if (!regularEnabled && !adaptiveEnabled && !adaptivePtsEnabled) {
             return null
         }
 
@@ -96,7 +118,7 @@ object FramegenRuntimePlanner {
         }
 
         val engine = FramegenSettings.engine(prefs)
-        val isFrayxel = engine == FramegenSettings.ENGINE_FRAYXEL
+        val isFrayxel = isFrayxelEngine
         val protocolHdrMode = if (inputHdrEnabled) {
             HdrModePolicy.toProtocolMode(inputHdrMode)
         } else {
@@ -123,14 +145,28 @@ object FramegenRuntimePlanner {
         } else {
             FramegenSettings.DEFAULT_PRESENT_QUEUE_MAX
         }
+        val configuredMultiplier = FramegenSettings.frayxelMultiplier(prefs)
+        // 自适应非均匀插帧需要覆盖输入间隔抖动/偶发长间隔，直接使用 Frayxel 最大 6× 能力，
+        // 避免 25/50ms 混合采集节奏下长间隔因单帧生成上限被截断。
+        val effectiveMultiplier = if (adaptivePtsEnabled) {
+            FramegenSettings.MAX_FRAYXEL_MULTIPLIER
+        } else {
+            configuredMultiplier
+        }
+        val presentQueueMaxBase = if (adaptivePtsEnabled) {
+            FramegenSettings.MAX_FRAYXEL_MULTIPLIER
+        } else {
+            effectiveOutputsPerInput
+        }
 
         return FramegenRuntimeConfig(
             engine = engine,
             losslessDllPath = dllPath,
-            frayxelMultiplier = FramegenSettings.frayxelMultiplier(prefs),
+            frayxelMultiplier = effectiveMultiplier,
             frayxelMode = FramegenSettings.frayxelMode(prefs),
             frayxelAsync = isFrayxel && FramegenSettings.frayxelAsync(prefs),
             upscaler = FramegenSettings.upscaler(prefs),
+            npuUpscale = FramegenSettings.npuUpscale(prefs),
             inputFps = inputFps,
             presentationFps = targetFps,
             inputHdrEnabled = inputHdrEnabled,
@@ -139,7 +175,33 @@ object FramegenRuntimePlanner {
             inputHdrMode = protocolHdrMode,
             inputHdrFullRange = inputHdrEnabled && inputHdrFullRange,
             adaptiveEnabled = adaptiveEnabled,
-            allowAdaptiveWithoutDoubling = adaptiveEnabled && !regularEnabled,
+            adaptivePtsEnabled = adaptivePtsEnabled,
+            pacingMode = if (isFrayxel) {
+                FramegenSettings.pacingMode(prefs)
+            } else {
+                FramegenSettings.PACING_MODE_FIXED
+            },
+            inputJitterBufferFrames = if (isFrayxel) {
+                FramegenSettings.inputJitterBufferFrames(prefs)
+            } else {
+                0
+            },
+            dynamicWindowSeconds = if (isFrayxel) {
+                FramegenSettings.dynamicWindowSeconds(prefs)
+            } else {
+                FramegenSettings.DEFAULT_DYNAMIC_WINDOW_S
+            },
+            dynamicPercentile = if (isFrayxel) {
+                FramegenSettings.dynamicPercentile(prefs)
+            } else {
+                FramegenSettings.DEFAULT_DYNAMIC_PERCENTILE
+            },
+            dynamicMaxDelayMs = if (isFrayxel) {
+                FramegenSettings.dynamicMaxDelayMs(prefs)
+            } else {
+                FramegenSettings.DEFAULT_DYNAMIC_MAX_DELAY_MS
+            },
+            allowAdaptiveWithoutDoubling = (adaptiveEnabled || adaptivePtsEnabled) && !regularEnabled,
             internalWidth = FramegenSettings.resolveInternalWidth(prefs, width),
             outputScalePercent = FramegenSettings.outputScalePercent(prefs),
             presentMode = if (prefs.getBoolean(FramegenSettings.PREF_PRESENT_REAL_FIRST, false)) 1 else 0,
@@ -149,8 +211,9 @@ object FramegenRuntimePlanner {
             ),
             presentQueueMax = maxOf(
                 FramegenSettings.DEFAULT_PRESENT_QUEUE_MAX,
-                effectiveOutputsPerInput
-            )
+                presentQueueMaxBase
+            ),
+            cadenceBreakMs = FramegenSettings.cadenceBreakMs(prefs)
         )
     }
 
