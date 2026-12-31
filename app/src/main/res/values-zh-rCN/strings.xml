@@ -1833,10 +1833,10 @@
     <string name="title_framegen_adaptive_target_fps">自适应目标帧率</string>
     <string name="summary_framegen_adaptive_target_fps">自适应模式希望达到的目标输出帧率（30–240，超过屏幕刷新率时按刷新率封顶）。滑动条步进为 5 FPS，点击帧率数值可直接输入精确帧率（如 144）。每个输入帧最多生成 6 倍输出。下次串流生效。</string>
     <string name="title_framegen_input_jitter_buffer">输入抖动缓冲</string>
-    <string name="summary_framegen_input_jitter_buffer">在插帧侧增加固定延迟缓冲，用来吸收输入帧晚到、减少频发重同步。0 帧＝最低延迟并依赖重同步；1 帧可吸收约 30ms 突发，代价约 1 个输入帧延迟；2 帧可吸收更大突发。下次串流生效。</string>
+    <string name="summary_framegen_input_jitter_buffer">在插帧侧增加延迟缓冲，用来吸收输入帧晚到、减少频发重同步。额外延迟由串流原始帧率决定：1 个输入帧＝1/串流帧率（30fps 约 33ms，60fps 约 17ms），2 个输入帧＝2/串流帧率。0 帧＝最低延迟并依赖重同步；1 帧在 30fps 下可吸收约 30ms 突发；2 帧可吸收更大突发。下次串流生效。</string>
     <string name="framegen_jitter_buffer_0">关闭（最低延迟 + 重同步）</string>
-    <string name="framegen_jitter_buffer_1">1 个输入帧（约 +33ms）</string>
-    <string name="framegen_jitter_buffer_2">2 个输入帧（约 +66ms）</string>
+    <string name="framegen_jitter_buffer_1">1 个输入帧（1/帧率；30fps≈33ms，60fps≈17ms）</string>
+    <string name="framegen_jitter_buffer_2">2 个输入帧（2/帧率；30fps≈67ms，60fps≈33ms）</string>
     <string name="title_framegen_quality_preset">插帧画质</string>
     <string name="summary_framegen_quality_preset">按串流分辨率比例缩放插帧渲染分辨率。</string>
     <string name="title_framegen_output_scale">画质增强</string>
