@@ -546,6 +546,13 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             PreferenceConfiguration.isExternalDisplayEnabled(this)
         )
         prefConfig = PreferenceConfiguration.readPreferences(this, initialTargetDisplay)
+        if (shouldUseFramegen()) {
+            // 开启插帧后禁止串流帧节奏缓冲，强制最低延迟让解码帧尽快送入插帧流水线。
+            if (prefConfig.framePacing != PreferenceConfiguration.FRAME_PACING_MIN_LATENCY) {
+                LimeLog.info("Framegen enabled: forcing stream frame pacing to lowest latency")
+            }
+            prefConfig.framePacing = PreferenceConfiguration.FRAME_PACING_MIN_LATENCY
+        }
         val committedDisplaySettings = if (displaySettingsCommitted) DisplayReconnectSettings.capture(prefConfig) else null
         orientationManager = OrientationManager(
             this,
@@ -3646,6 +3653,12 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         FramegenInterceptor.configureHdrMode(config.inputHdrMode, config.inputHdrFullRange)
         FramegenInterceptor.configureOutputFrameRate(config.presentationFps)
         FramegenInterceptor.configureAdaptivePts(config.adaptivePtsEnabled)
+        FramegenInterceptor.configureFramegenPacing(
+            config.pacingMode,
+            config.dynamicWindowSeconds,
+            config.dynamicPercentile,
+            config.dynamicMaxDelayMs
+        )
         FramegenInterceptor.configureInputJitterBuffer(config.inputJitterBufferFrames)
         FramegenInterceptor.configureTuning(
             config.internalWidth,

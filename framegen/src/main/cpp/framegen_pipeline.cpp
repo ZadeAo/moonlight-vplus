@@ -93,6 +93,7 @@ struct FrayxelAsyncJob {
     bool logThisFrame{false};
     // 自适应非均匀插帧：按真实输入 PTS 计算的每个生成帧相位（0,1），与 validMask 位一一对应。
     bool adaptivePacing{false};
+    bool ptsSlotScheduling{false};
     std::array<float, FX_MAX_OUTPUTS> interpPhases{};
 };
 
@@ -110,6 +111,7 @@ struct FrayxelPresentJob {
     bool logThisFrame{false};
     uint32_t realOutputIndex{0};
     bool adaptivePacing{false};
+    bool ptsSlotScheduling{false};
     std::array<float, FX_MAX_OUTPUTS> interpPhases{};
 };
 
@@ -432,6 +434,17 @@ struct ContextResources {
     double adaptiveArrivalGapEmaNs{0.0};
     int64_t adaptiveResyncCooldownUntilNs{0};
     bool adaptiveArrivalSkipNextGap{false};
+
+    // 动态延迟：最近窗口内的输入抖动样本，用于计算分位延迟并驱动 PTS 输出槽位。
+    struct ArrivalJitterSample {
+        int64_t atNs{0};
+        int64_t jitterNs{0};
+    };
+    std::deque<ArrivalJitterSample> pacingJitterSamples;
+    int64_t pacingJitterLastArrivalNs{0};
+    int64_t pacingJitterLastComputeNs{0};
+    int64_t pacingJitterDelayNs{0};
+    uint64_t pacingConfigGeneration{0};
 
     // Frayxel 可选异步双槽（关闭时全部保持空/不分配，不占额外显存）。
     bool fxAsyncEnabled{false};
@@ -756,6 +769,13 @@ std::atomic<bool> g_adaptivePtsEnabled{false};
 std::atomic<int32_t> g_inputJitterBufferFrames{0};
 std::atomic<int64_t> g_inputJitterBufferExtraNs{0};
 std::atomic<int64_t> g_inputJitterBufferDelayNs{0};
+std::atomic<int32_t> g_framegenPacingMode{0}; // 0=固定延迟，1=动态延迟
+std::atomic<int32_t> g_dynamicJitterWindowSec{30};
+std::atomic<int32_t> g_dynamicJitterPercentile{95};
+std::atomic<int32_t> g_dynamicJitterMaxDelayMs{100};
+std::atomic<int64_t> g_dynamicPacingDelayNs{0};
+std::atomic<int64_t> g_outputPacingDelayNs{0};
+std::atomic<uint64_t> g_pacingConfigGeneration{0};
 std::atomic<uint64_t> g_adaptiveResyncDropBeforeFrame{0};
 std::atomic<int64_t> g_activeSessionId{0};
 std::atomic<int32_t> g_upscaler{kUpscalerFsr1};
@@ -1414,6 +1434,19 @@ AdaptivePtsPlan buildAdaptivePtsPlan(int64_t& lastNs,
     const int64_t spanNs = curNs - prevNs;
     const int64_t rel = curNs - anchorNs;
     int64_t realTick = ceilTickIndex(rel);
+    // 解码 PTS 通常是微秒/纳秒取整，可能比有理数刻度晚几百纳秒；用 0.25ms 容差
+    // 将这种取整误差吸附到同一刻度，避免 60→120 这类整数倍率多算一格插帧。
+    constexpr int64_t kTickSnapToleranceNs = 250'000LL;
+    while (realTick > 0 &&
+           tickTimeNs(realTick - 1) >= curNs - kTickSnapToleranceNs) {
+        --realTick;
+    }
+    while (tickTimeNs(realTick) < curNs - kTickSnapToleranceNs) {
+        ++realTick;
+    }
+    if (realTick < 0) {
+        realTick = 0;
+    }
     if (realTick <= lastTick) {
         realTick = lastTick + 1;
     }
@@ -1492,14 +1525,35 @@ std::chrono::steady_clock::time_point g_outputPhaseNextAt{};
 int64_t g_outputPhaseNominalPostNs{0};
 int64_t g_outputPhaseLastBoundaryNs{0};
 uint64_t g_outputPhaseAppliedGeneration{0};
+// PTS → 刷新率槽位调度状态（由内容时间戳 + 节奏延迟映射到真实 vsync 网格）。
+bool g_outputPtsAnchored{false};
+int64_t g_outputPtsBaseOffsetNs{0};
+int64_t g_outputPtsLastBoundaryNs{0};
+int64_t g_outputPtsLastContentNs{0};
 
-void resetOutputPhaseClock() {
+void resetOutputPhaseClockInternal(bool preservePtsAnchor) {
     std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
     g_outputPhaseNextAt = {};
     g_outputPhaseNominalPostNs = 0;
     g_outputPhaseLastBoundaryNs = 0;
+    if (!preservePtsAnchor) {
+        g_outputPtsAnchored = false;
+        g_outputPtsBaseOffsetNs = 0;
+    }
+    g_outputPtsLastBoundaryNs = 0;
+    g_outputPtsLastContentNs = 0;
     g_outputPhaseAppliedGeneration =
         g_presentPhaseGeneration.load(std::memory_order_acquire);
+}
+
+void resetOutputPhaseClock() {
+    resetOutputPhaseClockInternal(false);
+}
+
+// 自适应重同步只重置输出排期与积压，不丢弃 PTS 锚点：
+// 临时突发晚到后下一帧仍回到原刷新槽位，避免把一次性抖动固化成永久延迟。
+void resetOutputPhaseClockForResync() {
+    resetOutputPhaseClockInternal(true);
 }
 
 // 相位时钟：按目标输出帧率给出每张插帧/配对真实帧的目标展示时间，
@@ -1627,6 +1681,181 @@ std::chrono::steady_clock::time_point assignOutputPhaseDue(int64_t* outDesiredPr
     return std::chrono::steady_clock::time_point(
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::nanoseconds(chosenPostNs)));
+}
+
+// PTS 槽位调度：把输出帧的内容 PTS 映射到真实刷新率 vsync 网格。
+// 锚点只在首帧/重置后建立一次，之后保持固定偏移，输入抖动不会被反复重锚，
+// 而是由节奏延迟（固定/动态）吸收；同一槽位出现多帧时由入队路径丢弃旧帧。
+void anchorOutputPtsClock(int64_t inputPtsNs,
+                          int64_t arrivalNowNs,
+                          int64_t burstLeadNs) {
+    if (inputPtsNs <= 0 || arrivalNowNs <= 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    const uint64_t phaseGeneration =
+        g_presentPhaseGeneration.load(std::memory_order_acquire);
+    if (phaseGeneration != g_outputPhaseAppliedGeneration) {
+        g_outputPhaseAppliedGeneration = phaseGeneration;
+        g_outputPhaseNominalPostNs = 0;
+        g_outputPhaseLastBoundaryNs = 0;
+        g_outputPhaseNextAt = {};
+        g_outputPtsAnchored = false;
+        g_outputPtsBaseOffsetNs = 0;
+        g_outputPtsLastBoundaryNs = 0;
+        g_outputPtsLastContentNs = 0;
+    }
+    if (g_outputPtsAnchored) {
+        return;
+    }
+    const int64_t lastVsync = g_vsyncLastNs.load(std::memory_order_acquire);
+    const int64_t vsyncPeriod = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    const bool vsyncGridReady =
+        lastVsync > 0 && vsyncPeriod >= 3'000'000LL &&
+        arrivalNowNs - lastVsync <= 200'000'000LL &&
+        lastVsync <= arrivalNowNs + 50'000'000LL;
+    if (!vsyncGridReady) {
+        return;
+    }
+    const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
+    if (targetFps < 30) {
+        return;
+    }
+    const std::chrono::nanoseconds interval(
+        1'000'000'000LL / std::clamp(targetFps, 30, 240));
+    const int64_t intervalNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count();
+    constexpr int64_t kPostAfterVsyncNs = 3'000'000LL;
+    const bool surfaceDirect =
+        g_surfaceControlDirectEnabled.load(std::memory_order_acquire);
+    const int64_t leadNs =
+        surfaceDirect ? surfaceControlApplyLeadNs() : (intervalNs / 4);
+    const int64_t postOffsetNs = surfaceDirect ? 0 : kPostAfterVsyncNs;
+    const int64_t minBoundaryNs =
+        arrivalNowNs + leadNs + std::max<int64_t>(0, burstLeadNs) - postOffsetNs;
+    int64_t boundaryNs = lastVsync + vsyncPeriod;
+    if (minBoundaryNs > lastVsync) {
+        const int64_t rel = minBoundaryNs - lastVsync;
+        boundaryNs = lastVsync +
+            ((rel + vsyncPeriod - 1) / vsyncPeriod) * vsyncPeriod;
+    }
+    g_outputPtsBaseOffsetNs = boundaryNs - inputPtsNs;
+    g_outputPtsAnchored = true;
+    g_outputPtsLastBoundaryNs = 0;
+    g_outputPtsLastContentNs = inputPtsNs;
+    LOGI("stage3.3d: pts slot anchor pts=%lld arrival=%lld boundary=%lld offset=%lld "
+         "burstLead=%.2fms delay=%.2fms surface=%d",
+         static_cast<long long>(inputPtsNs),
+         static_cast<long long>(arrivalNowNs),
+         static_cast<long long>(boundaryNs),
+         static_cast<long long>(g_outputPtsBaseOffsetNs),
+         static_cast<double>(burstLeadNs) / 1e6,
+         static_cast<double>(g_outputPacingDelayNs.load(std::memory_order_acquire)) / 1e6,
+         static_cast<int>(surfaceDirect));
+}
+
+bool assignOutputPtsSlotDue(int64_t contentTimestampNs,
+                            std::chrono::steady_clock::time_point* outDueAt,
+                            int64_t* outDesiredPresentNs) {
+    if (outDueAt != nullptr) {
+        *outDueAt = {};
+    }
+    if (outDesiredPresentNs != nullptr) {
+        *outDesiredPresentNs = 0;
+    }
+    if (contentTimestampNs <= 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    const uint64_t phaseGeneration =
+        g_presentPhaseGeneration.load(std::memory_order_acquire);
+    if (phaseGeneration != g_outputPhaseAppliedGeneration) {
+        g_outputPtsAnchored = false;
+        g_outputPtsBaseOffsetNs = 0;
+        g_outputPtsLastBoundaryNs = 0;
+        g_outputPtsLastContentNs = 0;
+        return false;
+    }
+    if (!g_outputPtsAnchored) {
+        return false;
+    }
+    const int64_t lastVsync = g_vsyncLastNs.load(std::memory_order_acquire);
+    const int64_t vsyncPeriod = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool vsyncGridReady =
+        lastVsync > 0 && vsyncPeriod >= 3'000'000LL &&
+        nowNs - lastVsync <= 200'000'000LL &&
+        lastVsync <= nowNs + 50'000'000LL;
+    if (!vsyncGridReady) {
+        return false;
+    }
+    const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
+    if (targetFps < 30) {
+        return false;
+    }
+    const std::chrono::nanoseconds interval(
+        1'000'000'000LL / std::clamp(targetFps, 30, 240));
+    const int64_t intervalNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count();
+    constexpr int64_t kPostAfterVsyncNs = 3'000'000LL;
+    const bool surfaceDirect =
+        g_surfaceControlDirectEnabled.load(std::memory_order_acquire);
+    const int64_t leadNs =
+        surfaceDirect ? surfaceControlApplyLeadNs() : (intervalNs / 4);
+    const int64_t postOffsetNs = surfaceDirect ? 0 : kPostAfterVsyncNs;
+    const int64_t delayNs =
+        std::max<int64_t>(0, g_outputPacingDelayNs.load(std::memory_order_acquire));
+    const int64_t targetNs =
+        contentTimestampNs + g_outputPtsBaseOffsetNs + delayNs;
+    const int64_t rel = targetNs - lastVsync;
+    const int64_t k = rel >= 0
+        ? (rel + vsyncPeriod / 2) / vsyncPeriod
+        : -((-rel + vsyncPeriod / 2) / vsyncPeriod);
+    int64_t boundaryNs = lastVsync + k * vsyncPeriod;
+    const int64_t minBoundaryNs = nowNs + leadNs - postOffsetNs;
+    if (boundaryNs < minBoundaryNs) {
+        if (minBoundaryNs <= lastVsync) {
+            boundaryNs = lastVsync + vsyncPeriod;
+        } else {
+            const int64_t minRel = minBoundaryNs - lastVsync;
+            boundaryNs = lastVsync +
+                ((minRel + vsyncPeriod - 1) / vsyncPeriod) * vsyncPeriod;
+        }
+    }
+    if (g_outputPtsLastBoundaryNs > 0 && boundaryNs < g_outputPtsLastBoundaryNs) {
+        // PTS 抖动导致目标槽位回退时复用最后槽位，由入队去重决定保留新帧。
+        boundaryNs = g_outputPtsLastBoundaryNs;
+    }
+    g_outputPtsLastBoundaryNs =
+        std::max(g_outputPtsLastBoundaryNs, boundaryNs);
+    g_outputPtsLastContentNs = contentTimestampNs;
+    const int64_t chosenPostNs = boundaryNs + postOffsetNs;
+    if (outDueAt != nullptr) {
+        *outDueAt = std::chrono::steady_clock::time_point(
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::nanoseconds(chosenPostNs)));
+    }
+    if (outDesiredPresentNs != nullptr && surfaceDirect) {
+        *outDesiredPresentNs = boundaryNs;
+    }
+    return true;
+}
+
+std::chrono::steady_clock::time_point assignOutputPhaseDueForContent(
+    int64_t contentTimestampNs,
+    bool preferPtsSlots,
+    int64_t* outDesiredPresentNs) {
+    if (outDesiredPresentNs != nullptr) {
+        *outDesiredPresentNs = 0;
+    }
+    if (preferPtsSlots && contentTimestampNs > 0) {
+        std::chrono::steady_clock::time_point dueAt{};
+        if (assignOutputPtsSlotDue(contentTimestampNs, &dueAt, outDesiredPresentNs)) {
+            return dueAt;
+        }
+    }
+    return assignOutputPhaseDue(outDesiredPresentNs);
 }
 
 // 估算当前输出相位时钟相对稳态的积压量（纳秒）。用于重同步判定：
@@ -2320,6 +2549,45 @@ void onSurfaceTransactionComplete(void* context, ASurfaceTransactionStats* stats
     releasePresentFrame(entry.frame);
 }
 
+// 同槽位丢弃旧帧：ASurfaceControl 直通路径新帧提交前，释放已提交到同一
+// desiredPresentTime 槽位的旧事务记录（SurfaceFlinger 以同槽位最新 buffer 为准）。
+void dropPendingSurfaceSlot(int64_t slotNs, uint64_t newSourceFrame) {
+    if (slotNs <= 0) {
+        return;
+    }
+    std::vector<PresentFrame> dropped;
+    uint64_t droppedOldFrame = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_surfacePendingMutex);
+        for (auto it = g_surfacePendingFrames.begin();
+             it != g_surfacePendingFrames.end();) {
+            if (it->second.desiredPresentNs == slotNs) {
+                droppedOldFrame = it->second.frame.sourceFrame;
+                dropped.push_back(std::move(it->second.frame));
+                it = g_surfacePendingFrames.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (dropped.empty()) {
+        return;
+    }
+    for (auto& frame : dropped) {
+        releasePresentFrame(frame);
+    }
+    g_statsPresenterDrops.fetch_add(dropped.size(), std::memory_order_relaxed);
+    static std::atomic<uint64_t> s_slotDrops{0};
+    const uint64_t drops = s_slotDrops.fetch_add(dropped.size(), std::memory_order_relaxed) + 1;
+    if (drops == 1 || (drops % 120) == 0) {
+        LOGW("stage3.3d: same-slot surface drop old slot=%lld oldSrc=%llu newSrc=%llu dropped=%zu",
+             static_cast<long long>(slotNs),
+             static_cast<unsigned long long>(droppedOldFrame),
+             static_cast<unsigned long long>(newSourceFrame),
+             dropped.size());
+    }
+}
+
 bool applySurfaceControlTransaction(PresentFrame&& frame, uint64_t epoch) {
     auto& api = g_surfaceControlApi;
     if (!api.ready || frame.surfaceControl == nullptr ||
@@ -2333,6 +2601,7 @@ bool applySurfaceControlTransaction(PresentFrame&& frame, uint64_t epoch) {
         releasePresentFrame(frame);
         return true;
     }
+    dropPendingSurfaceSlot(desiredPresentNs, frame.sourceFrame);
     // ASurfaceControl 事务自带 desiredPresentTime，Presenter 不应在 apply 前睡眠：
     // 否则 40fps×3 这类一次任务连续产 3 帧的突发生产会把 Presenter 队列顶满并丢帧。
     // 这里立即提交事务，由 SurfaceFlinger 按 desiredPresentTime 顺序排队上屏。
@@ -4922,6 +5191,35 @@ void setInputJitterBuffer(int32_t frames) {
     }
 }
 
+void setFramegenPacing(int32_t mode,
+                       int32_t windowSeconds,
+                       int32_t percentile,
+                       int32_t maxDelayMs) {
+    const int32_t clampedMode = mode == 1 ? 1 : 0;
+    const int32_t clampedWindow = std::clamp(windowSeconds, 0, 300);
+    const int32_t clampedPercentile = std::clamp(percentile, 0, 100);
+    const int32_t clampedMaxDelay = std::clamp(maxDelayMs, 0, 1000);
+    const int32_t prevMode =
+        g_framegenPacingMode.exchange(clampedMode, std::memory_order_acq_rel);
+    const int32_t prevWindow =
+        g_dynamicJitterWindowSec.exchange(clampedWindow, std::memory_order_acq_rel);
+    const int32_t prevPercentile =
+        g_dynamicJitterPercentile.exchange(clampedPercentile, std::memory_order_acq_rel);
+    const int32_t prevMaxDelay =
+        g_dynamicJitterMaxDelayMs.exchange(clampedMaxDelay, std::memory_order_acq_rel);
+    if (prevMode != clampedMode || prevWindow != clampedWindow ||
+        prevPercentile != clampedPercentile || prevMaxDelay != clampedMaxDelay) {
+        g_dynamicPacingDelayNs.store(0, std::memory_order_release);
+        g_outputPacingDelayNs.store(0, std::memory_order_release);
+        g_pacingConfigGeneration.fetch_add(1, std::memory_order_acq_rel);
+        resetOutputPhaseClock();
+        LOGI("stage3.3d: framegen pacing mode=%d window=%ds percentile=%d maxDelay=%dms "
+             "(prev mode=%d window=%ds percentile=%d maxDelay=%dms)",
+             clampedMode, clampedWindow, clampedPercentile, clampedMaxDelay,
+             prevMode, prevWindow, prevPercentile, prevMaxDelay);
+    }
+}
+
 void setTuningConfig(int32_t internalWidth,
                      int32_t presentMode,
                      int32_t slowLsfgThresholdMs,
@@ -5811,6 +6109,30 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
         frame.contentTimestampNs = contentTimestampNs;
         ensurePresenterThreadLocked();
         std::lock_guard<std::mutex> lock(g_presentMutex);
+        if (frame.desiredPresentNs > 0) {
+            // 同一刷新槽位只保留最新图像：丢弃队列里同槽位的旧帧。
+            for (auto it = g_presentQueue.begin(); it != g_presentQueue.end();) {
+                if (it->desiredPresentNs == frame.desiredPresentNs) {
+                    const uint64_t oldFrame = it->sourceFrame;
+                    const std::string oldTag = it->tag;
+                    releasePresentFrame(*it);
+                    it = g_presentQueue.erase(it);
+                    g_presentDropped += 1;
+                    g_statsPresenterDrops.fetch_add(1, std::memory_order_relaxed);
+                    if (g_presentDropped == 1 || (g_presentDropped % 120) == 0) {
+                        LOGW("stage3.3d: same-slot queue drop old slot=%lld oldSrc=%llu "
+                             "newSrc=%llu oldTag=%s newTag=%s",
+                             static_cast<long long>(frame.desiredPresentNs),
+                             static_cast<unsigned long long>(oldFrame),
+                             static_cast<unsigned long long>(sourceFrame),
+                             oldTag.c_str(),
+                             tag != nullptr ? tag : "");
+                    }
+                } else {
+                    ++it;
+                }
+            }
+        }
         const size_t maxPresentQueue = static_cast<size_t>(
             std::clamp(g_presentQueueMax.load(std::memory_order_acquire), 1, 12));
         if (g_presentQueue.size() >= maxPresentQueue) {
@@ -6591,10 +6913,6 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
         return;
     }
     uint64_t jobsProcessed = 0;
-    auto assignPhaseDue = [](int64_t* outDesiredPresentNs)
-        -> std::chrono::steady_clock::time_point {
-        return assignOutputPhaseDue(outDesiredPresentNs);
-    };
     for (;;) {
         FrayxelPresentJob job;
         {
@@ -6625,10 +6943,11 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
             auto enqueueInterpResult = [&](uint32_t interpIndex, uint32_t interpBuf) {
                 const auto t0 = std::chrono::steady_clock::now();
                 int64_t desiredPresentNs = 0;
-                const auto dueAt = assignPhaseDue(&desiredPresentNs);
                 const int64_t contentTs = computeInterpContentTimestampNs(
                     interpIndex, multiplier, job.frameTimestampNs, job.frameIntervalNs,
                     job.adaptivePacing, job.interpPhases);
+                const auto dueAt = assignOutputPhaseDueForContent(
+                    contentTs, job.ptsSlotScheduling, &desiredPresentNs);
                 if (enqueueAhbToPresenterLocked(
                         interpOutputAhbFor(*ctx, interpBuf), "interp-up",
                         job.sourceFrame, interpIndex + 1U, dueAt, contentTs,
@@ -6862,14 +7181,18 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
                     ? "real-bypass"
                     : (disabledReal ? "real-fallback" : (enqueuedInterp > 0 ? "real-pair" : "real"));
                 int64_t desiredPresentNs = 0;
-                const bool schedulePhase = enqueuedInterp > 0 || job.adaptivePacing;
+                const int64_t contentTs =
+                    job.frameTimestampNs > 0 ? job.frameTimestampNs : 0;
+                const bool schedulePhase = enqueuedInterp > 0 ||
+                    job.adaptivePacing || job.ptsSlotScheduling;
                 const auto dueAt = schedulePhase
-                    ? assignPhaseDue(&desiredPresentNs)
+                    ? assignOutputPhaseDueForContent(
+                          contentTs, job.ptsSlotScheduling, &desiredPresentNs)
                     : std::chrono::steady_clock::time_point{};
                 enqueueAhbToPresenterLocked(
                     realAhb, tag, job.sourceFrame,
                     enqueuedInterp > 0 ? job.multiplier : 0U, dueAt,
-                    job.frameTimestampNs, desiredPresentNs);
+                    contentTs, desiredPresentNs);
             }
         }
         {
@@ -7004,12 +7327,14 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                     continue;
                 }
                 int64_t desiredPresentNs = 0;
-                const auto dueAt = job.adaptivePacing
-                    ? assignOutputPhaseDue(&desiredPresentNs)
-                    : std::chrono::steady_clock::time_point{};
                 const int64_t contentTs = computeInterpContentTimestampNs(
                     i, multiplier, job.frameTimestampNs, job.frameIntervalNs,
                     job.adaptivePacing, job.interpPhases);
+                const bool schedulePhase = job.adaptivePacing || job.ptsSlotScheduling;
+                const auto dueAt = schedulePhase
+                    ? assignOutputPhaseDueForContent(
+                          contentTs, job.ptsSlotScheduling, &desiredPresentNs)
+                    : std::chrono::steady_clock::time_point{};
                 if (enqueueAhbToPresenterLocked(
                         interpOutputAhbFor(
                             *ctx, ctx->lastInterpOutputIndex.load(std::memory_order_acquire)),
@@ -7047,6 +7372,7 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                     .logThisFrame = job.logThisFrame,
                     .realOutputIndex = job.realOutputIndex,
                     .adaptivePacing = job.adaptivePacing,
+                    .ptsSlotScheduling = job.ptsSlotScheduling,
                     .interpPhases = job.interpPhases});
             }
             ctx->fxPresentCv.notify_one();
@@ -7069,13 +7395,17 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                     ? "real-bypass"
                     : (disabledReal ? "real-fallback" : (enqueuedInterp > 0 ? "real-pair" : "real"));
                 int64_t desiredPresentNs = 0;
-                const auto dueAt = job.adaptivePacing
-                    ? assignOutputPhaseDue(&desiredPresentNs)
+                const int64_t contentTs =
+                    job.frameTimestampNs > 0 ? job.frameTimestampNs : 0;
+                const bool schedulePhase = job.adaptivePacing || job.ptsSlotScheduling;
+                const auto dueAt = schedulePhase
+                    ? assignOutputPhaseDueForContent(
+                          contentTs, job.ptsSlotScheduling, &desiredPresentNs)
                     : std::chrono::steady_clock::time_point{};
                 enqueueAhbToPresenterLocked(
                     realAhb, tag, job.sourceFrame,
                     enqueuedInterp > 0 ? job.multiplier : 0U, dueAt,
-                    job.adaptivePacing ? job.frameTimestampNs : 0, desiredPresentNs);
+                    contentTs, desiredPresentNs);
             }
         }
         {
@@ -7709,6 +8039,7 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
                                 int64_t frameTimestampNs,
                                 int64_t frameIntervalNs,
                                 bool adaptivePacing,
+                                bool ptsSlotScheduling,
                                 uint32_t interpCount,
                                 const std::array<float, FX_MAX_OUTPUTS>& interpPhases) {
     if (g_vk == nullptr || g_vk->device == VK_NULL_HANDLE ||
@@ -8054,6 +8385,7 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
             .bypassFramegen = bypassFramegen,
             .logThisFrame = logThisFrame,
             .adaptivePacing = adaptivePacing,
+            .ptsSlotScheduling = ptsSlotScheduling,
             .interpPhases = interpPhases,
         });
     } catch (const std::exception& e) {
@@ -8226,18 +8558,109 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         ? static_cast<int64_t>(std::llround(ctx.fxSmoothedIntervalMs * 1'000'000.0))
         : 33'333'333LL;
     inputIntervalNs = std::clamp<int64_t>(inputIntervalNs, 4'000'000LL, 100'000'000LL);
-    const int64_t bufferDelayNs =
-        bufferFrames > 0 ? static_cast<int64_t>(bufferFrames) * inputIntervalNs : 0;
-    int64_t extraLeadNs = 0;
-    if (bufferFrames > 0 && targetPeriodNs > 0) {
-        const int32_t slotsPerInput = std::clamp(
-            static_cast<int32_t>(std::llround(
-                static_cast<double>(inputIntervalNs) / static_cast<double>(targetPeriodNs))),
-            1, 6);
-        extraLeadNs = bufferDelayNs + static_cast<int64_t>(slotsPerInput) * targetPeriodNs;
+    const int32_t pacingModeNow =
+        g_framegenPacingMode.load(std::memory_order_acquire) == 1 ? 1 : 0;
+    const uint64_t pacingConfigGenNow =
+        g_pacingConfigGeneration.load(std::memory_order_acquire);
+    if (ctx.pacingConfigGeneration != pacingConfigGenNow) {
+        ctx.pacingConfigGeneration = pacingConfigGenNow;
+        ctx.pacingJitterSamples.clear();
+        ctx.pacingJitterLastArrivalNs = 0;
+        ctx.pacingJitterLastComputeNs = 0;
+        ctx.pacingJitterDelayNs = 0;
     }
-    g_inputJitterBufferDelayNs.store(bufferDelayNs, std::memory_order_release);
-    g_inputJitterBufferExtraNs.store(extraLeadNs, std::memory_order_release);
+    int64_t pacingDelayNs = 0;
+    if (pacingModeNow == 1) {
+        // 动态延迟：最近窗口内的输入到达抖动样本，按分位值计算并受最大延迟封顶。
+        if (ctx.pacingJitterLastArrivalNs > 0 &&
+            arrivalNowNs > ctx.pacingJitterLastArrivalNs) {
+            const int64_t arrivalGapNs =
+                arrivalNowNs - ctx.pacingJitterLastArrivalNs;
+            if (arrivalGapNs > 1'000'000LL && arrivalGapNs < 500'000'000LL) {
+                const int64_t expectedNs =
+                    std::max<int64_t>(4'000'000LL, inputIntervalNs);
+                ctx.pacingJitterSamples.push_back(
+                    ContextResources::ArrivalJitterSample{
+                        arrivalNowNs, std::llabs(arrivalGapNs - expectedNs)});
+            }
+        }
+        ctx.pacingJitterLastArrivalNs = arrivalNowNs;
+        const int32_t windowSec = std::clamp(
+            g_dynamicJitterWindowSec.load(std::memory_order_acquire), 0, 300);
+        const int32_t percentile = std::clamp(
+            g_dynamicJitterPercentile.load(std::memory_order_acquire), 0, 100);
+        const int64_t maxDelayNs =
+            static_cast<int64_t>(std::clamp(
+                g_dynamicJitterMaxDelayMs.load(std::memory_order_acquire), 0, 1000)) *
+            1'000'000LL;
+        if (windowSec <= 0) {
+            ctx.pacingJitterSamples.clear();
+            ctx.pacingJitterDelayNs = 0;
+            ctx.pacingJitterLastComputeNs = arrivalNowNs;
+        } else {
+            const int64_t windowNs =
+                static_cast<int64_t>(windowSec) * 1'000'000'000LL;
+            const int64_t windowStartNs = arrivalNowNs - windowNs;
+            while (!ctx.pacingJitterSamples.empty() &&
+                   ctx.pacingJitterSamples.front().atNs < windowStartNs) {
+                ctx.pacingJitterSamples.pop_front();
+            }
+            if (ctx.pacingJitterLastComputeNs <= 0 ||
+                arrivalNowNs - ctx.pacingJitterLastComputeNs >= 50'000'000LL ||
+                ctx.pacingJitterLastComputeNs > arrivalNowNs) {
+                ctx.pacingJitterLastComputeNs = arrivalNowNs;
+                int64_t delayNs = 0;
+                if (!ctx.pacingJitterSamples.empty()) {
+                    std::vector<int64_t> values;
+                    values.reserve(ctx.pacingJitterSamples.size());
+                    for (const auto& sample : ctx.pacingJitterSamples) {
+                        values.push_back(sample.jitterNs);
+                    }
+                    const size_t count = values.size();
+                    size_t index = 0;
+                    if (percentile >= 100) {
+                        index = count - 1;
+                    } else if (percentile > 0) {
+                        const size_t rank =
+                            (static_cast<size_t>(percentile) * count + 99U) / 100U;
+                        index = rank > 0 ? rank - 1 : 0;
+                    }
+                    if (index >= count) {
+                        index = count - 1;
+                    }
+                    std::nth_element(
+                        values.begin(), values.begin() + static_cast<std::ptrdiff_t>(index),
+                        values.end());
+                    delayNs = values[index];
+                }
+                delayNs = std::clamp<int64_t>(delayNs, 0, maxDelayNs);
+                if (delayNs != ctx.pacingJitterDelayNs) {
+                    LOGI("stage3.3d: dynamic pacing delay %.2f -> %.2fms "
+                         "(window=%ds percentile=%d max=%.2fms samples=%zu)",
+                         static_cast<double>(ctx.pacingJitterDelayNs) / 1e6,
+                         static_cast<double>(delayNs) / 1e6,
+                         windowSec, percentile,
+                         static_cast<double>(maxDelayNs) / 1e6,
+                         ctx.pacingJitterSamples.size());
+                }
+                ctx.pacingJitterDelayNs = delayNs;
+            }
+        }
+        pacingDelayNs = std::clamp<int64_t>(
+            ctx.pacingJitterDelayNs, 0, maxDelayNs);
+    } else {
+        ctx.pacingJitterSamples.clear();
+        ctx.pacingJitterLastArrivalNs = 0;
+        ctx.pacingJitterLastComputeNs = 0;
+        ctx.pacingJitterDelayNs = 0;
+        pacingDelayNs =
+            bufferFrames > 0 ? static_cast<int64_t>(bufferFrames) * inputIntervalNs : 0;
+    }
+    g_dynamicPacingDelayNs.store(
+        pacingModeNow == 1 ? pacingDelayNs : 0, std::memory_order_release);
+    g_outputPacingDelayNs.store(pacingDelayNs, std::memory_order_release);
+    g_inputJitterBufferDelayNs.store(pacingDelayNs, std::memory_order_release);
+    g_inputJitterBufferExtraNs.store(pacingDelayNs, std::memory_order_release);
 
     bool adaptiveResync = false;
     const char* resyncReason = "";
@@ -8253,11 +8676,11 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             4'000'000LL,
             static_cast<int64_t>(std::llround(ctx.adaptiveArrivalGapEmaNs)));
         const int64_t excessGapNs = std::max<int64_t>(0, arrivalGapNs - emaGapNs);
-        const int64_t gapBudgetNs = bufferDelayNs +
+        const int64_t gapBudgetNs = pacingDelayNs +
             std::max<int64_t>(2 * targetPeriodNs, emaGapNs * 3 / 4);
         const int64_t hardGapNs = std::max<int64_t>(250'000'000LL, emaGapNs * 4);
         const int64_t backlogExcessNs = outputPhaseBacklogExcessNs(
-            arrivalNowNs, extraLeadNs, targetFpsNow, targetPeriodNs);
+            arrivalNowNs, pacingDelayNs, targetFpsNow, targetPeriodNs);
         const int64_t backlogBudgetNs = 2 * targetPeriodNs;
         const bool cooldownOk = arrivalNowNs >= ctx.adaptiveResyncCooldownUntilNs;
         if (excessGapNs > gapBudgetNs && cooldownOk) {
@@ -8280,16 +8703,17 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             ctx.adaptivePtsAnchorNs = 0;
             ctx.adaptivePtsLastTick = 0;
             ctx.adaptivePtsTargetFps = 0;
-            resetOutputPhaseClock();
+            resetOutputPhaseClockForResync();
             LOGW("Frayxel adaptive resync reason=%s gap=%.2fms ema=%.2fms excess=%.2fms "
-                 "budget=%.2fms backlog=%.2fms buffer=%d",
+                 "budget=%.2fms backlog=%.2fms buffer=%d pacingDelay=%.2fms",
                  resyncReason,
                  static_cast<double>(arrivalGapNs) / 1'000'000.0,
                  static_cast<double>(emaGapNs) / 1'000'000.0,
                  static_cast<double>(excessGapNs) / 1'000'000.0,
                  static_cast<double>(gapBudgetNs) / 1'000'000.0,
                  static_cast<double>(backlogExcessNs) / 1'000'000.0,
-                 bufferFrames);
+                 bufferFrames,
+                 static_cast<double>(pacingDelayNs) / 1'000'000.0);
         } else if (ctx.adaptiveArrivalSkipNextGap) {
             ctx.adaptiveArrivalSkipNextGap = false;
         } else if (arrivalGapNs > 1'000'000LL && arrivalGapNs < 250'000'000LL) {
@@ -8359,11 +8783,20 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         (prevTimestampNs > 0 && effectiveTimestampNs > prevTimestampNs)
             ? (effectiveTimestampNs - prevTimestampNs)
             : 0;
+    const bool preferPtsSlots =
+        ctx.fxSmoothedIntervalMs > 0.0 &&
+        !(!adaptivePacing && g_presentMode.load(std::memory_order_acquire) == 1);
+    if (preferPtsSlots) {
+        const int64_t slotBurstLeadNs =
+            std::max<int64_t>(0, inputIntervalNs - targetPeriodNs);
+        anchorOutputPtsClock(
+            effectiveTimestampNs, arrivalNowNs, slotBurstLeadNs);
+    }
     if (ctx.fxAsyncEnabled) {
         return dispatchFrayxelAsyncLocked(
             ctx, decoderImport, logThisFrame, bypassFramegen, multiplier, outputMask,
             effectiveTimestampNs, frameIntervalNs,
-            adaptivePacing, generations, adaptivePlan.phases);
+            adaptivePacing, preferPtsSlots, generations, adaptivePlan.phases);
     }
     const VkImage inputImage = ctx.input0Image;
     const VkImage decoderImage = decoderImport.image;
@@ -8689,12 +9122,14 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         g_presentMode.load(std::memory_order_acquire) == 1;
     auto enqueueRealSync = [&](const char* tag, uint32_t order) {
         int64_t desiredPresentNs = 0;
-        const auto dueAt = adaptivePacing
-            ? assignOutputPhaseDue(&desiredPresentNs)
+        const int64_t contentTs = effectiveTimestampNs > 0 ? effectiveTimestampNs : 0;
+        const bool schedulePhase = adaptivePacing || preferPtsSlots;
+        const auto dueAt = schedulePhase
+            ? assignOutputPhaseDueForContent(contentTs, preferPtsSlots, &desiredPresentNs)
             : std::chrono::steady_clock::time_point{};
         enqueueAhbToPresenterLocked(
             ctx.realOutput.get(), tag, ctx.dispatchCount, order,
-            dueAt, adaptivePacing ? effectiveTimestampNs : 0, desiredPresentNs);
+            dueAt, contentTs, desiredPresentNs);
     };
     bool realEnqueued = false;
     if (fxUsable && presentRealFirst) {
@@ -8715,14 +9150,14 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
                 continue;
             }
             int64_t desiredPresentNs = 0;
-            const auto dueAt = adaptivePacing
-                ? assignOutputPhaseDue(&desiredPresentNs)
+            const int64_t contentTs = computeInterpContentTimestampNs(
+                i, multiplier, effectiveTimestampNs, frameIntervalNs,
+                adaptivePacing, adaptivePlan.phases);
+            const bool schedulePhase = adaptivePacing || preferPtsSlots;
+            const auto dueAt = schedulePhase
+                ? assignOutputPhaseDueForContent(
+                      contentTs, preferPtsSlots, &desiredPresentNs)
                 : std::chrono::steady_clock::time_point{};
-            const int64_t contentTs = adaptivePacing
-                ? computeInterpContentTimestampNs(
-                      i, multiplier, effectiveTimestampNs, frameIntervalNs,
-                      true, adaptivePlan.phases)
-                : 0;
             const bool enqueued = enqueueAhbToPresenterLocked(
                 interpOutputAhbFor(
                     ctx, ctx.lastInterpOutputIndex.load(std::memory_order_acquire)),

@@ -307,12 +307,55 @@
             android:text="fps"
             android:title="@string/title_framegen_adaptive_target_fps" />
         <ListPreference
+            android:key="list_framegen_pacing_mode"
+            android:title="@string/title_framegen_pacing_mode"
+            android:summary="@string/summary_framegen_pacing_mode"
+            android:entries="@array/framegen_pacing_mode_names"
+            android:entryValues="@array/framegen_pacing_mode_values"
+            android:defaultValue="fixed" />
+        <ListPreference
             android:key="list_framegen_input_jitter_buffer"
             android:title="@string/title_framegen_input_jitter_buffer"
             android:summary="@string/summary_framegen_input_jitter_buffer"
             android:entries="@array/framegen_input_jitter_buffer_names"
             android:entryValues="@array/framegen_input_jitter_buffer_values"
             android:defaultValue="0" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_framegen_dynamic_window_s"
+            android:dialogMessage="@string/summary_framegen_dynamic_window_s"
+            seekbar:min="0"
+            android:max="300"
+            android:defaultValue="30"
+            seekbar:step="1"
+            seekbar:keyStep="10"
+            seekbar:divisor="1"
+            android:summary="@string/summary_framegen_dynamic_window_s"
+            android:text="@string/suffix_framegen_seconds"
+            android:title="@string/title_framegen_dynamic_window_s" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_framegen_dynamic_percentile"
+            android:dialogMessage="@string/summary_framegen_dynamic_percentile"
+            seekbar:min="0"
+            android:max="100"
+            android:defaultValue="95"
+            seekbar:step="1"
+            seekbar:keyStep="5"
+            seekbar:divisor="1"
+            android:summary="@string/summary_framegen_dynamic_percentile"
+            android:text="@string/suffix_framegen_percent"
+            android:title="@string/title_framegen_dynamic_percentile" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_framegen_dynamic_max_delay_ms"
+            android:dialogMessage="@string/summary_framegen_dynamic_max_delay_ms"
+            seekbar:min="0"
+            android:max="1000"
+            android:defaultValue="100"
+            seekbar:step="10"
+            seekbar:keyStep="100"
+            seekbar:divisor="1"
+            android:summary="@string/summary_framegen_dynamic_max_delay_ms"
+            android:text="ms"
+            android:title="@string/title_framegen_dynamic_max_delay_ms" />
         <ListPreference
             android:key="list_framegen_frayxel_mode"
             android:title="@string/title_framegen_frayxel_mode"

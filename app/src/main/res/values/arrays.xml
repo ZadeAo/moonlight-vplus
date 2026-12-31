@@ -651,6 +651,14 @@
         <item>1</item>
         <item>2</item>
     </string-array>
+    <string-array name="framegen_pacing_mode_names">
+        <item>@string/framegen_pacing_mode_fixed</item>
+        <item>@string/framegen_pacing_mode_dynamic</item>
+    </string-array>
+    <string-array name="framegen_pacing_mode_values" translatable="false">
+        <item>fixed</item>
+        <item>dynamic</item>
+    </string-array>
     <string-array name="framegen_frayxel_multiplier_names">
         <item>@string/framegen_multiplier_2x</item>
         <item>@string/framegen_multiplier_3x</item>

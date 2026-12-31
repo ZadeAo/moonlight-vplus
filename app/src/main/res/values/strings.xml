@@ -893,6 +893,7 @@
     <string name="videoformat_h264always">Prefer H.264</string>
 
     <string name="title_frame_pacing">Stream frame pacing</string>
+    <string name="summary_frame_pacing_forced_latency">Frame generation is enabled: stream frame pacing is locked to Prefer lowest latency.</string>
     <string name="summary_frame_pacing">Mode differences:\n• Prefer lowest latency: release decoded frames immediately; lowest latency, least tolerant of jitter\n• Balanced: present with Choreographer on the display refresh cadence\n• Precise Sync (Recommended): align to host PTS and display vsync; smoothest, adds buffering latency\n• Prefer smoothest video: buffer more for maximum smoothness; latency rises significantly\n• Balanced with FPS limit: cap stream FPS to refresh rate − 1 when above the display rate\n• Experimental ultra-low latency: higher-priority Choreographer with ~half-frame early release\nWith frame generation enabled, choose Prefer lowest latency; the frame-generation output phase clock controls final presentation timing.</string>
     <string name="pacing_latency">Prefer lowest latency</string>
     <string name="pacing_balanced">Balanced</string>
@@ -1577,7 +1578,7 @@
     <string name="title_framegen_frayxel_async">Frayxel async dual-slot output</string>
     <string name="summary_framegen_frayxel_async">Use two output slots to hide Frayxel and upscaler waits for smoother frame pacing. Allocates a second set of input/output frame buffers; falls back to sync mode if allocation fails. Applies on next stream start.</string>
     <string name="title_framegen_enabled">Frame generation</string>
-    <string name="summary_framegen_enabled">Generate extra frames on the phone for smoother streaming. Frayxel supports 2×–6× and needs no Lossless.dll; pick a multiplier that matches your display refresh rate.\nTip: with frame generation enabled, set Stream frame pacing to Prefer lowest latency so decoded frames reach frame generation immediately; the output phase clock controls final presentation timing.</string>
+    <string name="summary_framegen_enabled">Generate extra frames on the phone for smoother streaming. Frayxel supports 2×–6× and needs no Lossless.dll; pick a multiplier that matches your display refresh rate.\nStream frame pacing is locked to lowest latency while frame generation is enabled.</string>
     <string name="summary_framegen_enabled_locked">Unlock developer features first to enable frame generation.</string>
     <string name="summary_framegen_enabled_needs_dll">Import the frame generation engine file first, then enable this for your next stream.</string>
     <string name="title_framegen_adaptive_enabled">Compensate for dropped frames</string>
@@ -1590,8 +1591,20 @@
     <string name="summary_framegen_adaptive_pts_enabled">Use real input timestamps to schedule generated frames on a uniform target-FPS grid, adapting the number and interpolation phase of frames to jittery or mismatched capture cadence (for example a 40 FPS source captured at 30 FPS). Output PTS stay uniform at the target FPS; source frames that were never captured cannot be recovered. Applies to the Frayxel engine; best with Frayxel async output enabled. Applies on next stream start.</string>
     <string name="title_framegen_adaptive_target_fps">Adaptive target FPS</string>
     <string name="summary_framegen_adaptive_target_fps">Target output FPS for adaptive non-uniform frame generation (30–240, capped at display refresh rate). The slider steps by 5 FPS; tap the FPS value to type an exact rate such as 144. At most 6× the input frame rate can be produced. Applies on next stream start.</string>
-    <string name="title_framegen_input_jitter_buffer">Input jitter buffer</string>
-    <string name="summary_framegen_input_jitter_buffer">Adds a latency buffer in frame generation to absorb late input frames before triggering resync. The extra delay depends on the source frame rate: 1 frame = 1/FPS (about 33 ms at 30 fps, 17 ms at 60 fps), 2 frames = 2/FPS. 0 frames = lowest latency plus resync; 1 frame absorbs a 30 ms burst at 30 fps; 2 frames absorbs larger bursts. Applies on next stream start.</string>
+    <string name="title_framegen_pacing_mode">Frame pacing control</string>
+    <string name="summary_framegen_pacing_mode">Choose fixed delay or dynamic delay for interpolated output. Fixed delay keeps the existing input jitter buffer setting; dynamic delay computes the delay from the recent jitter distribution.</string>
+    <string name="framegen_pacing_mode_fixed">Fixed delay</string>
+    <string name="framegen_pacing_mode_dynamic">Dynamic delay</string>
+    <string name="title_framegen_input_jitter_buffer">Fixed delay (input jitter buffer)</string>
+    <string name="summary_framegen_input_jitter_buffer">Adds a fixed latency buffer in frame generation to absorb late input frames before triggering resync. The extra delay depends on the source frame rate: 1 frame = 1/FPS (about 33 ms at 30 fps, 17 ms at 60 fps), 2 frames = 2/FPS. 0 frames = lowest latency plus resync; 1 frame absorbs a 30 ms burst at 30 fps; 2 frames absorbs larger bursts. Applies on next stream start.</string>
+    <string name="title_framegen_dynamic_window_s">Jitter statistics window</string>
+    <string name="summary_framegen_dynamic_window_s">Time window used to collect recent input jitter samples (0–300 s). Shorter windows react faster to network changes; longer windows are more stable. Applies on next stream start.</string>
+    <string name="title_framegen_dynamic_percentile">Jitter percentile</string>
+    <string name="summary_framegen_dynamic_percentile">Percentile of the jitter samples used as the dynamic delay (0–100, default 95). Higher values cover more late bursts at the cost of more latency. Applies on next stream start.</string>
+    <string name="title_framegen_dynamic_max_delay_ms">Max dynamic delay</string>
+    <string name="summary_framegen_dynamic_max_delay_ms">Upper bound of the dynamic delay in milliseconds (0–1000 ms, default 100 ms). Applies on next stream start.</string>
+    <string name="suffix_framegen_seconds">s</string>
+    <string name="suffix_framegen_percent">%</string>
     <string name="framegen_jitter_buffer_0">Off (lowest latency + resync)</string>
     <string name="framegen_jitter_buffer_1">1 input frame (1/FPS; ≈33 ms at 30 fps, ≈17 ms at 60 fps)</string>
     <string name="framegen_jitter_buffer_2">2 input frames (2/FPS; ≈67 ms at 30 fps, ≈33 ms at 60 fps)</string>

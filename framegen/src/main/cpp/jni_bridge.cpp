@@ -262,6 +262,17 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeSetInputJitterBuffer(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_framegen_FramegenInterceptor_nativeSetFramegenPacing(
+        JNIEnv * /*env*/, jclass /* clazz */,
+        jint mode, jint windowSeconds, jint percentile, jint maxDelayMs) {
+    FramegenPipeline::setFramegenPacing(
+        static_cast<int32_t>(mode),
+        static_cast<int32_t>(windowSeconds),
+        static_cast<int32_t>(percentile),
+        static_cast<int32_t>(maxDelayMs));
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativeSetTuningConfig(
         JNIEnv * /*env*/, jclass /* clazz */,
         jint internalWidth, jint presentMode, jint slowLsfgThresholdMs, jint presentQueueMax,

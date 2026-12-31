@@ -22,7 +22,11 @@ data class FramegenRuntimeConfig(
     val inputHdrFullRange: Boolean,
     val adaptiveEnabled: Boolean,
     val adaptivePtsEnabled: Boolean,
+    val pacingMode: String,
     val inputJitterBufferFrames: Int,
+    val dynamicWindowSeconds: Int,
+    val dynamicPercentile: Int,
+    val dynamicMaxDelayMs: Int,
     val allowAdaptiveWithoutDoubling: Boolean,
     val internalWidth: Int,
     val outputScalePercent: Int,
@@ -172,10 +176,30 @@ object FramegenRuntimePlanner {
             inputHdrFullRange = inputHdrEnabled && inputHdrFullRange,
             adaptiveEnabled = adaptiveEnabled,
             adaptivePtsEnabled = adaptivePtsEnabled,
+            pacingMode = if (isFrayxel) {
+                FramegenSettings.pacingMode(prefs)
+            } else {
+                FramegenSettings.PACING_MODE_FIXED
+            },
             inputJitterBufferFrames = if (isFrayxel) {
                 FramegenSettings.inputJitterBufferFrames(prefs)
             } else {
                 0
+            },
+            dynamicWindowSeconds = if (isFrayxel) {
+                FramegenSettings.dynamicWindowSeconds(prefs)
+            } else {
+                FramegenSettings.DEFAULT_DYNAMIC_WINDOW_S
+            },
+            dynamicPercentile = if (isFrayxel) {
+                FramegenSettings.dynamicPercentile(prefs)
+            } else {
+                FramegenSettings.DEFAULT_DYNAMIC_PERCENTILE
+            },
+            dynamicMaxDelayMs = if (isFrayxel) {
+                FramegenSettings.dynamicMaxDelayMs(prefs)
+            } else {
+                FramegenSettings.DEFAULT_DYNAMIC_MAX_DELAY_MS
             },
             allowAdaptiveWithoutDoubling = (adaptiveEnabled || adaptivePtsEnabled) && !regularEnabled,
             internalWidth = FramegenSettings.resolveInternalWidth(prefs, width),
