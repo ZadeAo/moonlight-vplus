@@ -1,6 +1,7 @@
 package com.limelight.preferences
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.drawable.Drawable
 import android.view.KeyEvent
 import android.os.Build
@@ -11,6 +12,8 @@ import android.text.InputType
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.ImageView
 import android.widget.EditText
 import android.widget.SeekBar
@@ -38,6 +41,8 @@ class SeekBarPreferenceDialogFragment : PreferenceDialogFragmentCompat() {
 
     private var seekBar: SeekBar? = null
     private lateinit var valueText: TextView
+    private var valueUnit: TextView? = null
+    private var fpsTapEdit = false
     private var numberInput: EditText? = null
     private var meteredSeekBar: SeekBar? = null
     private var meteredNumberInput: EditText? = null
@@ -149,8 +154,10 @@ class SeekBarPreferenceDialogFragment : PreferenceDialogFragmentCompat() {
 
         // Value display
         valueText = layout.findViewById(R.id.pref_seekbar_value)
+        valueUnit = layout.findViewById(R.id.pref_seekbar_unit)
         val numeric = pref.isLogarithmic || pref.key == "seekbar_fec_percentage"
-        numberInput = layout.findViewById<EditText>(R.id.pref_seekbar_input).takeIf { numeric }
+        fpsTapEdit = pref.key == FramegenSettings.PREF_ADAPTIVE_TARGET_FPS
+        numberInput = layout.findViewById<EditText>(R.id.pref_seekbar_input).takeIf { numeric || fpsTapEdit }
         if (numeric) {
             valueText.visibility = View.GONE
             numberInput?.apply {
@@ -159,9 +166,27 @@ class SeekBarPreferenceDialogFragment : PreferenceDialogFragmentCompat() {
                 inputType = InputType.TYPE_CLASS_NUMBER or
                     (if (pref.divisor == 1) 0 else InputType.TYPE_NUMBER_FLAG_DECIMAL)
             }
-            layout.findViewById<TextView>(R.id.pref_seekbar_unit).apply {
+            valueUnit?.apply {
                 visibility = View.VISIBLE
                 text = pref.suffix
+            }
+        } else if (fpsTapEdit) {
+            valueText.isClickable = true
+            valueText.isFocusable = true
+            valueText.setOnClickListener { beginFpsTapEdit() }
+            numberInput?.apply {
+                visibility = View.GONE
+                contentDescription = pref.title
+                inputType = InputType.TYPE_CLASS_NUMBER
+                imeOptions = EditorInfo.IME_ACTION_DONE
+                setOnEditorActionListener { _, actionId, _ ->
+                    if (actionId == EditorInfo.IME_ACTION_DONE) {
+                        (dialog as? AlertDialog)?.getButton(AlertDialog.BUTTON_POSITIVE)?.performClick()
+                        true
+                    } else {
+                        false
+                    }
+                }
             }
         }
 
@@ -184,7 +209,10 @@ class SeekBarPreferenceDialogFragment : PreferenceDialogFragmentCompat() {
         seekBar = layout.findViewById(R.id.pref_seekbar)
         seekBar!!.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar, value: Int, fromUser: Boolean) {
-                if (fromUser) useRecommendedBitrate = false
+                if (fromUser) {
+                    useRecommendedBitrate = false
+                    if (fpsTapEdit) endFpsTapEdit()
+                }
                 if (pref.isLogarithmic) {
                     if (!syncingNumber) updateValueText(pref.linearToLog(value))
                     return
@@ -201,7 +229,8 @@ class SeekBarPreferenceDialogFragment : PreferenceDialogFragmentCompat() {
                     return
                 }
 
-                if (!pref.isLogarithmic) {
+                // 只有用户拖动/按键操作时才吸附到 step；手动输入精确帧率（如 144）时保持原值。
+                if (!pref.isLogarithmic && fromUser) {
                     val roundedValue = maxOf(pref.minValue, (displayValue.toFloat() / pref.stepSize).roundToInt() * pref.stepSize)
                     val snappedProgress = if (usesOffsetRange) roundedValue - pref.minValue else roundedValue
                     if (snappedProgress != value) {
@@ -476,6 +505,32 @@ class SeekBarPreferenceDialogFragment : PreferenceDialogFragmentCompat() {
                       .trimEnd('0').trimEnd('.')
         control.numberInput.setText(raw)
         control.syncingNumber = false
+    }
+
+    private fun beginFpsTapEdit() {
+        val input = numberInput ?: return
+        val current = seekBar?.progress ?: pref.currentValue
+        valueText.visibility = View.GONE
+        valueUnit?.apply {
+            visibility = View.VISIBLE
+            text = pref.suffix
+        }
+        input.visibility = View.VISIBLE
+        input.setText(pref.formatDisplayValue(current))
+        input.setSelection(input.text.length)
+        input.requestFocus()
+        val imm = requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun endFpsTapEdit() {
+        if (!fpsTapEdit) return
+        val input = numberInput ?: return
+        input.visibility = View.GONE
+        valueText.visibility = View.VISIBLE
+        valueUnit?.visibility = View.GONE
+        val current = seekBar?.progress ?: pref.currentValue
+        updateValueText(current)
     }
 
     private fun updateValueText(displayValue: Int) {

@@ -523,10 +523,14 @@
     <string name="summary_framegen_enabled_needs_dll">請先匯入插幀引擎檔案，然後在下一次串流中啟用。</string>
     <string name="title_framegen_adaptive_enabled">弱網補幀</string>
     <string name="summary_framegen_adaptive_enabled">網路丟幀或實際幀率不穩時，啟用插幀補償到接近目前目標幀率；不要求串流幀率設為 60 FPS。</string>
+    <string name="title_framegen_rate_mode">影格生成模式</string>
+    <string name="summary_framegen_rate_mode">在固定倍率與自適應目標影格率之間二選一。固定倍率沿用 2×～6× 倍率；自適應依真實輸入時間戳與目標影格率生成插幀。下次串流生效。</string>
+    <string name="framegen_rate_mode_fixed">固定倍率</string>
+    <string name="framegen_rate_mode_adaptive">自適應目標影格率</string>
     <string name="title_framegen_adaptive_pts_enabled">自適應非均勻插幀</string>
     <string name="summary_framegen_adaptive_pts_enabled">依真實輸入影格時間戳在目標影格率網格上動態計算每影格生成數量與插值相位，自動適配非均勻的擷取/傳輸節奏（例如原始畫面 40 FPS、擷取或傳輸為 30 FPS）。輸出的插幀時間戳會盡量保持均勻；未被擷取到的來源影格無法還原。僅 Frayxel 引擎支援，建議同時開啟 Frayxel 非同步雙槽輸出。下次串流生效。</string>
     <string name="title_framegen_adaptive_target_fps">自適應目標影格率</string>
-    <string name="summary_framegen_adaptive_target_fps">開啟自適應非均勻插幀時希望達到的目標輸出影格率（30–240，超過螢幕更新率時按更新率封頂）。每個輸入影格最多生成 6 倍輸出。下次串流生效。</string>
+    <string name="summary_framegen_adaptive_target_fps">自適應模式希望達到的目標輸出影格率（30–240，超過螢幕更新率時按更新率封頂）。滑動條步進為 5 FPS，點擊影格率數值可直接輸入精確影格率（如 144）。每個輸入影格最多生成 6 倍輸出。下次串流生效。</string>
     <string name="title_framegen_quality_preset">插幀畫質</string>
     <string name="summary_framegen_quality_preset">按串流解析度比例縮放插幀渲染解析度。</string>
     <string name="title_framegen_output_scale">畫質增強</string>

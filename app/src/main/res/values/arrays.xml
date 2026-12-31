@@ -633,6 +633,14 @@
         <item>frayxel</item>
         <item>lsfg</item>
     </string-array>
+    <string-array name="framegen_rate_mode_names">
+        <item>@string/framegen_rate_mode_fixed</item>
+        <item>@string/framegen_rate_mode_adaptive</item>
+    </string-array>
+    <string-array name="framegen_rate_mode_values" translatable="false">
+        <item>fixed</item>
+        <item>adaptive</item>
+    </string-array>
     <string-array name="framegen_frayxel_multiplier_names">
         <item>@string/framegen_multiplier_2x</item>
         <item>@string/framegen_multiplier_3x</item>

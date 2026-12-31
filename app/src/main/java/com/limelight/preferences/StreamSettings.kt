@@ -3942,13 +3942,14 @@ class StreamSettings : ThemedAppCompatActivity() {
             val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
             DeveloperUnlockSettings.migrateLegacyPrefs(prefs)
             FramegenSettings.migrateLegacyCustomScale(prefs, getSelectedStreamWidth(prefs))
+            FramegenSettings.migrateLegacyRateMode(prefs)
             setupDeveloperUnlockPreference()
             setupFramegenSelfTestPreference()
             setupFramegenEnginePreference()
             setupFramegenLosslessDllPreference()
             setupFramegenEnabledPreference()
             setupFramegenAdaptivePreference()
-            setupFramegenAdaptivePtsPreference()
+            setupFramegenRateModePreference()
             setupFramegenQualityPreference()
             setupFramegenNpuUpscalePreference()
             refreshDeveloperFeatureGateState()
@@ -3999,10 +4000,20 @@ class StreamSettings : ThemedAppCompatActivity() {
         }
 
         private fun updateFramegenEngineVisibility(engine: String?) {
+            val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
             val isFrayxel = engine != FramegenSettings.ENGINE_LSFG
+            val rateMode = FramegenSettings.rateMode(prefs)
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_RATE_MODE),
+                isFrayxel
+            )
             updateRuntimeVisibility(
                 findPreference(FramegenSettings.PREF_FRAYXEL_MULTIPLIER),
-                isFrayxel
+                isFrayxel && rateMode == FramegenSettings.RATE_MODE_FIXED
+            )
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_ADAPTIVE_TARGET_FPS),
+                isFrayxel && rateMode == FramegenSettings.RATE_MODE_ADAPTIVE
             )
             updateRuntimeVisibility(
                 findPreference(FramegenSettings.PREF_FRAYXEL_MODE),
@@ -4010,14 +4021,6 @@ class StreamSettings : ThemedAppCompatActivity() {
             )
             updateRuntimeVisibility(
                 findPreference(FramegenSettings.PREF_FRAYXEL_ASYNC),
-                isFrayxel
-            )
-            updateRuntimeVisibility(
-                findPreference(FramegenSettings.PREF_ADAPTIVE_PTS_ENABLED),
-                isFrayxel
-            )
-            updateRuntimeVisibility(
-                findPreference(FramegenSettings.PREF_ADAPTIVE_TARGET_FPS),
                 isFrayxel
             )
             updateRuntimeVisibility(
@@ -4092,23 +4095,31 @@ class StreamSettings : ThemedAppCompatActivity() {
                 }
         }
 
-        private fun setupFramegenAdaptivePtsPreference() {
-            findPreference<CheckBoxPreference>(FramegenSettings.PREF_ADAPTIVE_PTS_ENABLED)?.onPreferenceChangeListener =
+        private fun setupFramegenRateModePreference() {
+            val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
+            val rateModePref = findPreference<ListPreference>(FramegenSettings.PREF_RATE_MODE)
+            rateModePref?.value = FramegenSettings.rateMode(prefs)
+            rateModePref?.onPreferenceChangeListener =
                 Preference.OnPreferenceChangeListener { _, newValue ->
-                    if (newValue == true) {
-                        val ctx = requireContext()
-                        val prefs = PreferenceManager.getDefaultSharedPreferences(ctx)
-                        if (!com.limelight.framegen.FramegenInterceptor.isAvailable()) {
-                            Toast.makeText(ctx, R.string.toast_framegen_unavailable, Toast.LENGTH_LONG).show()
-                            return@OnPreferenceChangeListener false
-                        }
-                        if (!FramegenSettings.isReadyForUser(prefs)) {
-                            Toast.makeText(ctx, R.string.toast_framegen_need_lossless_dll, Toast.LENGTH_LONG).show()
-                            return@OnPreferenceChangeListener false
-                        }
-                    }
+                    val mode = newValue as? String
+                    val isFrayxel = FramegenSettings.engine(
+                        PreferenceManager.getDefaultSharedPreferences(requireContext())
+                    ) != FramegenSettings.ENGINE_LSFG
+                    updateRuntimeVisibility(
+                        findPreference(FramegenSettings.PREF_FRAYXEL_MULTIPLIER),
+                        isFrayxel && mode == FramegenSettings.RATE_MODE_FIXED
+                    )
+                    updateRuntimeVisibility(
+                        findPreference(FramegenSettings.PREF_ADAPTIVE_TARGET_FPS),
+                        isFrayxel && mode == FramegenSettings.RATE_MODE_ADAPTIVE
+                    )
                     true
                 }
+            updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_ADAPTIVE_TARGET_FPS),
+                FramegenSettings.engine(prefs) != FramegenSettings.ENGINE_LSFG &&
+                    FramegenSettings.rateMode(prefs) == FramegenSettings.RATE_MODE_ADAPTIVE
+            )
         }
 
         private fun setupFramegenQualityPreference() {

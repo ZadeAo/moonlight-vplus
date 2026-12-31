@@ -7,6 +7,7 @@ import kotlin.math.roundToInt
 object FramegenSettings {
     const val PREF_ENABLED = "checkbox_framegen_enabled"
     const val PREF_ADAPTIVE_ENABLED = "checkbox_framegen_adaptive_enabled"
+    const val PREF_RATE_MODE = "list_framegen_rate_mode"
     const val PREF_ADAPTIVE_PTS_ENABLED = "checkbox_framegen_adaptive_pts_enabled"
     const val PREF_ADAPTIVE_TARGET_FPS = "seekbar_framegen_adaptive_target_fps"
     const val PREF_ENGINE = "list_framegen_engine"
@@ -25,6 +26,9 @@ object FramegenSettings {
 
     const val ENGINE_FRAYXEL = "frayxel"
     const val ENGINE_LSFG = "lsfg"
+
+    const val RATE_MODE_FIXED = "fixed"
+    const val RATE_MODE_ADAPTIVE = "adaptive"
 
     const val FRAYXEL_MODE_STANDARD = "standard"
     const val FRAYXEL_MODE_BALANCED = "balanced"
@@ -74,9 +78,30 @@ object FramegenSettings {
     fun isAdaptiveEnabled(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(PREF_ADAPTIVE_ENABLED, false)
 
+    /** 帧生成模式：固定倍率或自适应目标帧率（二选一）。兼容旧版自适应开关。 */
+    fun rateMode(prefs: SharedPreferences): String {
+        val stored = prefs.getString(PREF_RATE_MODE, null)
+        if (stored == RATE_MODE_FIXED || stored == RATE_MODE_ADAPTIVE) {
+            return stored
+        }
+        return if (prefs.getBoolean(PREF_ADAPTIVE_PTS_ENABLED, false)) {
+            RATE_MODE_ADAPTIVE
+        } else {
+            RATE_MODE_FIXED
+        }
+    }
+
+    fun migrateLegacyRateMode(prefs: SharedPreferences) {
+        if (prefs.getString(PREF_RATE_MODE, null) == null &&
+            prefs.getBoolean(PREF_ADAPTIVE_PTS_ENABLED, false)
+        ) {
+            prefs.edit().putString(PREF_RATE_MODE, RATE_MODE_ADAPTIVE).apply()
+        }
+    }
+
     /** 自适应非均匀插帧：按真实输入 PTS 动态计算生成数量和插值相位。 */
     fun isAdaptivePtsEnabled(prefs: SharedPreferences): Boolean =
-        prefs.getBoolean(PREF_ADAPTIVE_PTS_ENABLED, false)
+        rateMode(prefs) == RATE_MODE_ADAPTIVE
 
     fun adaptiveTargetFps(prefs: SharedPreferences): Int =
         prefs.getInt(PREF_ADAPTIVE_TARGET_FPS, DEFAULT_ADAPTIVE_TARGET_FPS)
