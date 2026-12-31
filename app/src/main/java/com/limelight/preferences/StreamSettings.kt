@@ -3953,7 +3953,6 @@ class StreamSettings : ThemedAppCompatActivity() {
             setupFramegenRateModePreference()
             setupFramegenPacingModePreference()
             setupFramegenQualityPreference()
-            setupFramegenNpuUpscalePreference()
             refreshDeveloperFeatureGateState()
             updateFramegenDllPreferenceSummary()
         }
@@ -4218,21 +4217,6 @@ class StreamSettings : ThemedAppCompatActivity() {
                 PreferenceManager.getDefaultSharedPreferences(requireContext())
                     .getString(FramegenSettings.PREF_QUALITY_PRESET, null)
             )
-        }
-
-        private fun setupFramegenNpuUpscalePreference() {
-            val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
-            updateFramegenOutputScaleEnabled(FramegenSettings.npuUpscale(prefs))
-            findPreference<CheckBoxPreference>(FramegenSettings.PREF_NPU_UPSCALE)?.onPreferenceChangeListener =
-                Preference.OnPreferenceChangeListener { _, newValue ->
-                    updateFramegenOutputScaleEnabled(newValue == true)
-                    true
-                }
-        }
-
-        private fun updateFramegenOutputScaleEnabled(npuEnabled: Boolean) {
-            // NPU 超分固定输出 1920x1080，开启时画质增强选项不再适用。
-            findPreference<Preference>(FramegenSettings.PREF_OUTPUT_SCALE)?.isEnabled = !npuEnabled
         }
 
         private fun updateBackgroundPreferenceVisibility(sourceValue: String?) {

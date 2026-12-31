@@ -12,7 +12,6 @@
 #include "extract/extract.hpp"
 #include "extract/trans.hpp"
 #include "fsr_upscaler.hpp"
-#include "npu_upscaler.hpp"
 #include "frayxel_rt_vk.h"
 
 extern "C" int frayxel_vk_host_bind(VkDevice dev, VkInstance instance,
@@ -97,6 +96,7 @@ struct FrayxelAsyncJob {
     bool adaptivePacing{false};
     bool ptsSlotScheduling{false};
     std::array<float, FX_MAX_OUTPUTS> interpPhases{};
+    std::array<int64_t, FX_MAX_OUTPUTS> interpContentNs{};
 };
 
 // NPU 异步上采样流水线的展示任务：消费线程只做 GPU 真实帧处理并投递，
@@ -116,6 +116,7 @@ struct FrayxelPresentJob {
     bool adaptivePacing{false};
     bool ptsSlotScheduling{false};
     std::array<float, FX_MAX_OUTPUTS> interpPhases{};
+    std::array<int64_t, FX_MAX_OUTPUTS> interpContentNs{};
 };
 
 constexpr int32_t kDataspaceSrgbFull = static_cast<int32_t>(ADATASPACE_SRGB);
@@ -203,11 +204,6 @@ struct VulkanContext {
 std::mutex g_queueSubmitMutex;
 std::mutex g_enqueueMutex;
 std::atomic<bool> g_gpuTimedOut{false};
-
-VkResult npuSubmitHook(VkQueue queue, const VkSubmitInfo* submit, VkFence fence) {
-    std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
-    return vkQueueSubmit(queue, 1, submit, fence);
-}
 
 // 用“空提交 + fence”探测队列是否空闲，避免 vkDeviceWaitIdle/vkQueueWaitIdle
 // 在 GPU/驱动挂死时无限阻塞调用线程（共享 executor 或持 g_contextMutex 的线程）。
@@ -379,8 +375,9 @@ struct ContextResources {
     // binding 1 (storage image dst) 在 pipeline 创建时一次性 pre-write 到 input0/input1View；
     // binding 0 (combined sampler src) 每次 dispatch 用本帧 decoder image view 覆盖。
     VkDescriptorPool dsPool{VK_NULL_HANDLE};
-    VkDescriptorSet dsSets[6]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                              VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet dsSets[7]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                              VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                              VK_NULL_HANDLE};
     VkSampler rgbaSampler{VK_NULL_HANDLE};
     VkDescriptorSetLayout upscaleDsLayout{VK_NULL_HANDLE};
     VkPipelineLayout upscalePipelineLayout{VK_NULL_HANDLE};
@@ -491,6 +488,9 @@ struct ContextResources {
     std::mutex fxSlotMutex;
     std::condition_variable fxSlotCv;
     bool fxSlotInUse[kFrayxelAsyncSlots]{};
+    // 真实帧输出槽位占用标记（受 g_presentLeaseMutex 保护）：与输入 job slot 解耦，
+    // dispatch 可选择任意未被 lease 的真实输出槽，避免延迟较大时被迫丢输入帧。
+    bool fxRealSlotInUse[kRealOutputSlots]{};
     std::thread fxPresentThread;
     std::mutex fxPresentMutex;
     std::condition_variable fxPresentCv;
@@ -829,9 +829,6 @@ std::atomic<uint64_t> g_pacingConfigGeneration{0};
 std::atomic<uint64_t> g_adaptiveResyncDropBeforeFrame{0};
 std::atomic<int64_t> g_activeSessionId{0};
 std::atomic<int32_t> g_upscaler{kUpscalerFsr1};
-std::atomic<bool> g_npuUpscale{false};
-std::mutex g_npuDirMutex;
-std::string g_npuFsr4Dir;
 std::atomic<ProbeState> g_probeState{ProbeState::kUninitialized};
 std::atomic<ContextBootState> g_contextBootState{ContextBootState::kUninitialized};
 // 当前已 bootstrap 上下文绑定的流/decoder AHB 尺寸，用于每帧快速校验实际解码尺寸。
@@ -1036,6 +1033,37 @@ VkImageView realOutputViewFor(ContextResources& ctx, uint32_t index) {
     }
 }
 
+// 选择并占用一个未被 Presenter 租约持有的真实帧输出槽（0..realOutputSlotCount-1），
+// 优先从 preferred 开始轮转。返回 UINT32_MAX 表示全部被占用。
+uint32_t acquireFrayxelRealSlot(ContextResources& ctx, uint32_t preferred) {
+    const uint32_t count = std::clamp(ctx.realOutputSlotCount, 1U, kRealOutputSlots);
+    std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+    for (uint32_t n = 0; n < count; ++n) {
+        const uint32_t idx = (preferred + n) % count;
+        if (ctx.fxRealSlotInUse[idx]) {
+            continue;
+        }
+        AHardwareBuffer* ahb = realOutputAhbFor(ctx, idx);
+        if (ahb == nullptr) {
+            continue;
+        }
+        if (g_presentLeases.find(ahb) != g_presentLeases.end()) {
+            continue;
+        }
+        ctx.fxRealSlotInUse[idx] = true;
+        return idx;
+    }
+    return UINT32_MAX;
+}
+
+void releaseFrayxelRealSlot(ContextResources& ctx, uint32_t index) {
+    if (index >= kRealOutputSlots) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+    ctx.fxRealSlotInUse[index] = false;
+}
+
 VkImage fxSlotInputImage(const ContextResources& ctx, uint32_t slot) {
     if (slot == 0) return ctx.input0Image;
     if (slot == 1) return ctx.input1Image;
@@ -1045,7 +1073,8 @@ VkImage fxSlotInputImage(const ContextResources& ctx, uint32_t slot) {
 VkImage fxSlotRealImage(const ContextResources& ctx, uint32_t slot) {
     if (slot == 0) return ctx.realOutputImage;
     if (slot == 1) return ctx.realOutput1Image;
-    return ctx.realOutput2Image;
+    if (slot == 2) return ctx.realOutput2Image;
+    return ctx.realOutput3Image;
 }
 
 VkDescriptorSet fxSlotInputDs(const ContextResources& ctx, uint32_t slot) {
@@ -1057,7 +1086,8 @@ VkDescriptorSet fxSlotInputDs(const ContextResources& ctx, uint32_t slot) {
 VkDescriptorSet fxSlotRealDs(const ContextResources& ctx, uint32_t slot) {
     if (slot == 0) return ctx.dsSets[2];
     if (slot == 1) return ctx.dsSets[3];
-    return ctx.dsSets[5];
+    if (slot == 2) return ctx.dsSets[5];
+    return ctx.dsSets[6];
 }
 
 VkImage fxSlotOutImage(const ContextResources& ctx, uint32_t slot, int32_t index) {
@@ -1483,6 +1513,8 @@ struct AdaptivePtsPlan {
     // 真实帧吸附到输出网格后的内容时间戳（ns）：与插帧一起落在统一网格上，
     // 避免真实帧自身 PTS 抖动导致它和相邻插帧抢同一个 vsync 槽位。
     int64_t realContentNs{0};
+    // 每个插帧对应的输出网格内容时间戳（ns），与 phases 一一对应。
+    std::array<int64_t, FX_MAX_OUTPUTS> interpContentNs{};
 };
 
 AdaptivePtsPlan buildAdaptivePtsPlan(int64_t& lastNs,
@@ -1519,8 +1551,6 @@ AdaptivePtsPlan buildAdaptivePtsPlan(int64_t& lastNs,
         const __int128 num = static_cast<__int128>(tick) * 1'000'000'000LL;
         return anchorNs + static_cast<int64_t>((num + fps / 2) / fps);
     };
-    const int64_t prevNs = lastNs;
-    const int64_t spanNs = curNs - prevNs;
     const int64_t rel = curNs - anchorNs;
     // 吸附到最近的输出网格刻度：输入 PTS 抖动（实测 40fps 为 22/28ms 交替，
     // 约 ±3ms）小于半格时真实帧仍落在同一刻度，输出槽位不会来回跳。
@@ -1543,6 +1573,11 @@ AdaptivePtsPlan buildAdaptivePtsPlan(int64_t& lastNs,
     if (available > static_cast<int64_t>(maxCount)) {
         count = maxCount;
     }
+    // 插帧的运动插值比例按“吸附后真实帧占用的网格刻度”均匀分配：
+    // 例如总跨度 3 格 → 1/3、2/3；4 格 → 1/4、2/4、3/4。
+    // 不能直接用原始 PTS 比例再配吸附后的真实帧时间，否则真实帧前后会出现
+    // 速度突变（如 8.3/8.3/11.6/5.0ms 交替），视觉上表现为拖影/重影感。
+    const double tickSpan = static_cast<double>(std::max<int64_t>(1, realTick - lastTick));
     for (uint32_t i = 0; i < count; ++i) {
         int64_t tick = lastTick + 1 + static_cast<int64_t>(i);
         if (available > static_cast<int64_t>(maxCount)) {
@@ -1552,9 +1587,8 @@ AdaptivePtsPlan buildAdaptivePtsPlan(int64_t& lastNs,
                 ((realTick - lastTick) * static_cast<int64_t>(i + 1U)) /
                     static_cast<int64_t>(count + 1U);
         }
-        const int64_t tickNs = tickTimeNs(tick);
-        double alpha = static_cast<double>(tickNs - prevNs) /
-                       static_cast<double>(spanNs);
+        plan.interpContentNs[i] = tickTimeNs(tick);
+        double alpha = static_cast<double>(tick - lastTick) / tickSpan;
         alpha = std::clamp(alpha, 1e-5, 0.99999);
         if (i > 0) {
             const double prevPhase = static_cast<double>(plan.phases[i - 1]);
@@ -1603,6 +1637,23 @@ int64_t computeInterpContentTimestampNs(uint32_t interpIndex,
     const uint32_t m = std::max(2U, multiplier);
     return prevTs + (span * static_cast<int64_t>(interpIndex + 1U)) /
                         static_cast<int64_t>(m);
+}
+
+int64_t resolveInterpContentTimestampNs(
+        uint32_t interpIndex,
+        uint32_t multiplier,
+        int64_t frameTimestampNs,
+        int64_t frameIntervalNs,
+        bool adaptivePacing,
+        const std::array<float, FX_MAX_OUTPUTS>& phases,
+        const std::array<int64_t, FX_MAX_OUTPUTS>& explicitNs) {
+    if (adaptivePacing && interpIndex < FX_MAX_OUTPUTS &&
+        explicitNs[interpIndex] > 0) {
+        return explicitNs[interpIndex];
+    }
+    return computeInterpContentTimestampNs(
+        interpIndex, multiplier, frameTimestampNs, frameIntervalNs,
+        adaptivePacing, phases);
 }
 
 std::mutex g_outputPhaseMutex;
@@ -3906,6 +3957,12 @@ void destroyFrayxelStreamLocked(ContextResources& resources) {
 // 释放异步双槽额外准备的 input1/realOutput1（含 import 句柄）、第二套中间帧输出与录制
 // command buffer，并关闭异步标志。必须在异步消费线程未运行（未启动或已停止）时调用。
 void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
+    {
+        std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+        for (uint32_t i = 0; i < kRealOutputSlots; ++i) {
+            resources.fxRealSlotInUse[i] = false;
+        }
+    }
     VkDevice device = resources.ownerDevice != VK_NULL_HANDLE
         ? resources.ownerDevice
         : (g_vk != nullptr ? g_vk->device : VK_NULL_HANDLE);
@@ -3958,6 +4015,7 @@ void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
         resources.dsSets[3] = VK_NULL_HANDLE;
         resources.dsSets[4] = VK_NULL_HANDLE;
         resources.dsSets[5] = VK_NULL_HANDLE;
+        resources.dsSets[6] = VK_NULL_HANDLE;
         resources.input1.release();
         resources.input2.release();
         resources.realOutput1.release();
@@ -4068,6 +4126,7 @@ void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
     resources.dsSets[3] = VK_NULL_HANDLE;
     resources.dsSets[4] = VK_NULL_HANDLE;
     resources.dsSets[5] = VK_NULL_HANDLE;
+    resources.dsSets[6] = VK_NULL_HANDLE;
     resources.input1.reset();
     resources.input2.reset();
     resources.realOutput1.reset();
@@ -4253,6 +4312,9 @@ void ensureFrayxelStreamLocked(ContextResources& resources) {
                 resources.fxAsyncInputInitialized[s] = false;
                 resources.fxSlotInUse[s] = false;
             }
+            for (uint32_t i = 0; i < kRealOutputSlots; ++i) {
+                resources.fxRealSlotInUse[i] = false;
+            }
             resources.fxAsyncNextSlot = 0;
         }
     }
@@ -4364,11 +4426,9 @@ bool teardownContextForRebootstrapLocked() {
                                           1'000'000'000ULL, "context rebuild");
     }
     if (vkIdle) {
-        NpuUpscaler::shutdown();
         g_vk.reset();
     } else {
         LOGW("context rebuild: GPU stalled; leaking Vulkan device");
-        NpuUpscaler::abandon();
         g_vk.release();
         g_contextBootState.store(ContextBootState::kFailed, std::memory_order_release);
         return false;
@@ -4536,7 +4596,6 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
         resources->srcUvScaleX = geometry.srcUvScaleX;
         resources->srcUvScaleY = geometry.srcUvScaleY;
         const int32_t outputScalePercent = g_outputScalePercent.load(std::memory_order_acquire);
-        const bool npuRequested = g_npuUpscale.load(std::memory_order_acquire);
         const int32_t hdrMode = g_hdrMode.load(std::memory_order_acquire);
         const bool hdrFullRange = g_hdrFullRange.load(std::memory_order_acquire);
         resources->hdrMode = hdrMode;
@@ -4579,63 +4638,8 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
                 }
             }
         }
-        bool npuConfigured = false;
-        {
-            NpuUpscaler::setSubmitHook(npuSubmitHook);
-            std::string npuDir;
-            {
-                std::lock_guard<std::mutex> lock(g_npuDirMutex);
-                npuDir = g_npuFsr4Dir;
-            }
-            if (npuRequested) {
-                // 仅当实际流尺寸/格式适配 FSR4 Lite NPU（SDR RGBA8、<=1080p、16:9）
-                // 且配置成功时才强制 1920x1080 输出；否则回退到原画质增强/原尺寸。
-                const uint64_t aspectScaled =
-                    static_cast<uint64_t>(streamWidth) * 9ULL * 100ULL;
-                const uint64_t target16x9 =
-                    static_cast<uint64_t>(streamHeight) * 16ULL;
-                const bool aspectNear16x9 =
-                    aspectScaled >= target16x9 * 95ULL &&
-                    aspectScaled <= target16x9 * 105ULL;
-                const bool sourceEligible =
-                    !resources->hdrPassthrough &&
-                    resources->vkFormat == VK_FORMAT_R8G8B8A8_UNORM &&
-                    streamWidth >= 426 && streamHeight >= 240 &&
-                    streamWidth <= 1920 && streamHeight <= 1080 &&
-                    aspectNear16x9;
-                if (!sourceEligible || npuDir.empty()) {
-                    LOGW("NPU upscale skipped: stream=%ux%u fmt=%d hdr=%d aspect16x9=%d dir=%s",
-                         streamWidth, streamHeight,
-                         static_cast<int>(resources->vkFormat),
-                         static_cast<int>(resources->hdrPassthrough),
-                         static_cast<int>(aspectNear16x9),
-                         npuDir.empty() ? "<empty>" : npuDir.c_str());
-                } else {
-                    NpuUpscaler::VulkanInfo info{};
-                    info.instance = g_vk->instance;
-                    info.physicalDevice = g_vk->physicalDevice;
-                    info.device = g_vk->device;
-                    info.queue = g_vk->queue;
-                    info.queueFamilyIndex = g_vk->queueFamilyIndex;
-                    info.instanceProcAddr = g_vk->instanceProcAddr;
-                    info.deviceProcAddr = g_vk->deviceProcAddr;
-                    npuConfigured = NpuUpscaler::configure(info, npuDir);
-                    if (!npuConfigured) {
-                        LOGW("NPU upscale requested but FSR4 Lite NPU is unavailable; using GPU upscaler");
-                    }
-                }
-            }
-        }
-        if (npuConfigured) {
-            // NPU 超分固定输出 1920x1080，画质增强选项在 UI 中同时禁用。
-            resources->presentWidth = 1920u;
-            resources->presentHeight = 1080u;
-            LOGI("NPU upscale enabled: forcing present output 1920x1080 (outputScale=%d%% ignored)",
-                 outputScalePercent);
-        } else {
-            resources->presentWidth = scaleOutputDimension(streamWidth, outputScalePercent);
-            resources->presentHeight = scaleOutputDimension(streamHeight, outputScalePercent);
-        }
+        resources->presentWidth = scaleOutputDimension(streamWidth, outputScalePercent);
+        resources->presentHeight = scaleOutputDimension(streamHeight, outputScalePercent);
         resources->realUpscaleEnabled =
             resources->presentWidth != resources->streamWidth ||
             resources->presentHeight != resources->streamHeight;
@@ -4663,7 +4667,7 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
                 resources->realOutput2.reset();
                 resources->fxAsyncEnabled = false;
             }
-            if (resources->fxAsyncEnabled && resources->realUpscaleEnabled) {
+            if (resources->fxAsyncEnabled) {
                 try {
                     resources->realOutput3 = allocateOwnedColorAhb(
                         resources->presentWidth, resources->presentHeight,
@@ -5078,11 +5082,9 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
                                               1'000'000'000ULL, "bootstrap cleanup");
         }
         if (vkIdle) {
-            NpuUpscaler::shutdown();
             g_vk.reset();
         } else {
             LOGW("bootstrap cleanup: GPU stalled; leaking Vulkan device");
-            NpuUpscaler::abandon();
             g_vk.release();
         }
         resetBootGeometry();
@@ -5192,11 +5194,9 @@ void reset(int64_t sessionId) {
                                           1'000'000'000ULL, "reset");
     }
     if (vkIdle) {
-        NpuUpscaler::shutdown();
         g_vk.reset();
     } else {
         LOGW("reset: GPU stalled; leaking Vulkan device");
-        NpuUpscaler::abandon();
         g_vk.release();
     }
     g_probeState.store(ProbeState::kUninitialized, std::memory_order_release);
@@ -5253,19 +5253,6 @@ void setUpscaler(int32_t upscaler) {
     const int32_t prev = g_upscaler.exchange(clamped, std::memory_order_acq_rel);
     if (prev != clamped) {
         LOGI("setUpscaler: %d -> %d (effective on next bootstrap)", prev, clamped);
-    }
-}
-
-void setNpuUpscale(bool enabled, const char* fsr4Dir) {
-    const bool prev = g_npuUpscale.exchange(enabled, std::memory_order_acq_rel);
-    std::string dir = fsr4Dir != nullptr ? fsr4Dir : "";
-    {
-        std::lock_guard<std::mutex> lock(g_npuDirMutex);
-        g_npuFsr4Dir = dir;
-    }
-    if (prev != enabled || enabled) {
-        LOGI("setNpuUpscale: enabled=%d dir=%s (effective on next bootstrap)",
-             static_cast<int>(enabled), dir.empty() ? "<empty>" : dir.c_str());
     }
 }
 
@@ -5709,7 +5696,10 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         g_context->realOutput1View != VK_NULL_HANDLE &&
         g_context->realOutput2View != VK_NULL_HANDLE &&
         g_context->input2View != VK_NULL_HANDLE;
-    const uint32_t dsCount = asyncFx ? 6U : (needInput1 ? 3U : 2U);
+    const bool asyncFxHasReal3 =
+        asyncFx && g_context->realOutput3View != VK_NULL_HANDLE;
+    const uint32_t dsCount = asyncFx ? (asyncFxHasReal3 ? 7U : 6U)
+                                     : (needInput1 ? 3U : 2U);
     VkDescriptorPoolSize poolSizes[2]{
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, dsCount },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dsCount },
@@ -5727,11 +5717,12 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         return rollbackPipelineCreationLocked();
     }
 
-    VkDescriptorSetLayout setLayouts[6]{
+    VkDescriptorSetLayout setLayouts[7]{
         g_context->dsLayout, g_context->dsLayout, g_context->dsLayout,
         g_context->dsLayout, g_context->dsLayout, g_context->dsLayout,
+        g_context->dsLayout,
     };
-    VkDescriptorSet allocatedSets[6]{};
+    VkDescriptorSet allocatedSets[7]{};
     VkDescriptorSetAllocateInfo dsAi{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .pNext = nullptr,
@@ -5753,6 +5744,9 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         g_context->dsSets[3] = allocatedSets[3];
         g_context->dsSets[4] = allocatedSets[4];
         g_context->dsSets[5] = allocatedSets[5];
+        if (asyncFxHasReal3) {
+            g_context->dsSets[6] = allocatedSets[6];
+        }
     } else if (needInput1) {
         g_context->dsSets[0] = allocatedSets[0];
         g_context->dsSets[1] = allocatedSets[1];
@@ -5771,17 +5765,18 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     const VkImageView realYuvDstView2 = g_context->realUpscaleEnabled
         ? g_context->realSourceViews[2]
         : g_context->realOutput2View;
-    VkDescriptorImageInfo dstInfos[6]{
+    VkDescriptorImageInfo dstInfos[7]{
         { VK_NULL_HANDLE, g_context->input0View, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, g_context->input1View, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, realYuvDstView0, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, realYuvDstView1, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, g_context->input2View, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, realYuvDstView2, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, g_context->realOutput3View, VK_IMAGE_LAYOUT_GENERAL },
     };
-    VkWriteDescriptorSet preWrites[6]{};
+    VkWriteDescriptorSet preWrites[7]{};
     uint32_t preWriteCount = 0;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 7; ++i) {
         if (g_context->dsSets[i] == VK_NULL_HANDLE || dstInfos[i].imageView == VK_NULL_HANDLE) continue;
         preWrites[preWriteCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         preWrites[preWriteCount].dstSet = g_context->dsSets[i];
@@ -6689,87 +6684,6 @@ bool upscaleImageFromLocked(VkImage srcImage,
         g_context->vkFormat == g_context->presentVkFormat &&
         g_context->width == g_context->presentWidth &&
         g_context->height == g_context->presentHeight;
-    // 原画 1:1 仍优先走直拷；否则在独立上采样命令中尝试 FSR4 Lite NPU 同步路径。
-    if (!fused && !useCopy && NpuUpscaler::isConfigured() &&
-        NpuUpscaler::isEligible(g_context->width, g_context->height, g_context->vkFormat,
-                                g_context->presentWidth, g_context->presentHeight,
-                                g_context->presentVkFormat, g_context->hdrPassthrough) &&
-        ensureUpscaleObjectsLocked()) {
-        VkDevice npuDevice = g_vk->device;
-        VkCommandBuffer npuCmd = g_context->upscaleCmd;
-        VkFence npuFence = g_context->upscaleFence;
-        vkResetCommandBuffer(npuCmd, 0);
-        vkResetFences(npuDevice, 1, &npuFence);
-        VkCommandBufferBeginInfo npuBi{
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            .pNext = nullptr,
-            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            .pInheritanceInfo = nullptr,
-        };
-        vkBeginCommandBuffer(npuCmd, &npuBi);
-        const bool npuRecorded = NpuUpscaler::recordUpscale(
-            npuCmd,
-            srcImage, srcView, g_context->vkFormat,
-            g_context->width, g_context->height, externalSource,
-            interpDstImage, interpDstView, g_context->presentVkFormat,
-            g_context->presentWidth, g_context->presentHeight);
-        if (npuRecorded && vkEndCommandBuffer(npuCmd) == VK_SUCCESS) {
-            VkSubmitInfo npuSi{
-                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                .pNext = nullptr,
-                .waitSemaphoreCount = 0,
-                .pWaitSemaphores = nullptr,
-                .pWaitDstStageMask = nullptr,
-                .commandBufferCount = 1,
-                .pCommandBuffers = &npuCmd,
-                .signalSemaphoreCount = 0,
-                .pSignalSemaphores = nullptr,
-            };
-            VkResult npuSubmit = VK_SUCCESS;
-            {
-                std::lock_guard<std::mutex> queueLock(g_queueSubmitMutex);
-                npuSubmit = vkQueueSubmit(g_vk->queue, 1, &npuSi, npuFence);
-            }
-            if (npuSubmit == VK_SUCCESS) {
-                const auto npuT0 = std::chrono::steady_clock::now();
-                VkResult npuWait = VK_TIMEOUT;
-                if (cancelFlag == nullptr) {
-                    npuWait = vkWaitForFences(npuDevice, 1, &npuFence, VK_TRUE, 1'000'000'000ULL);
-                } else {
-                    const auto npuDeadline = npuT0 + std::chrono::seconds(1);
-                    while (!cancelFlag->load(std::memory_order_acquire)) {
-                        npuWait = vkWaitForFences(npuDevice, 1, &npuFence, VK_TRUE, 10'000'000ULL);
-                        if (npuWait == VK_SUCCESS || npuWait != VK_TIMEOUT) break;
-                        if (std::chrono::steady_clock::now() >= npuDeadline) break;
-                    }
-                    if (cancelFlag->load(std::memory_order_acquire)) {
-                        if (outWaitMs != nullptr) {
-                            *outWaitMs = elapsedMs(npuT0, std::chrono::steady_clock::now());
-                        }
-                        return false;
-                    }
-                }
-                const int64_t npuWaitMs = elapsedMs(npuT0, std::chrono::steady_clock::now());
-                if (npuWait == VK_SUCCESS) {
-                    if (outWaitMs != nullptr) {
-                        *outWaitMs = npuWaitMs;
-                    }
-                    if (logThisFrame || (npuWaitMs >= 4 && shouldLogSlowEvent())) {
-                        LOGI("stage3.3u: upscale ok wait=%lldms src=%ux%u dst=%ux%u upscaler=npu",
-                             static_cast<long long>(npuWaitMs),
-                             g_context->width, g_context->height,
-                             g_context->presentWidth, g_context->presentHeight);
-                    }
-                    return true;
-                }
-                LOGW("stage3.3u: NPU upscale fence wait failed res=%d; falling back", npuWait);
-            } else {
-                LOGW("stage3.3u: NPU upscale submit failed res=%d; falling back", npuSubmit);
-            }
-        } else {
-            vkEndCommandBuffer(npuCmd);
-        }
-    }
     const bool upscaleObjectsReady = useSgsr
         ? (g_context->sgsrPipeline != VK_NULL_HANDLE && sets.sgsr != VK_NULL_HANDLE)
         : (g_context->upscalePipeline != VK_NULL_HANDLE &&
@@ -7060,9 +6974,8 @@ bool upscaleInterpLocked(bool logThisFrame, int64_t* outWaitMs) {
 
 // Frayxel 异步双槽消费线程：等待已提交 job 的 fence、retire 对应 slot，
 // 然后按 validMask 上采样中间帧并连同真实帧一起入队 presenter。
-// 采集线程只负责录制+提交，不再阻塞在 vkWaitForFences/上采样上。
-// NPU 异步展示工作线程：按提交顺序完成插帧 NPU 超分并上屏入队，最后入队真实帧并释放 slot。
-// 这样消费线程只负责等待 Frayxel fence 与 GPU 真实帧超分，不再同步等待 HTP。
+// NPU 超分功能已移除：保留该空实现占位以维持结构体/清理路径兼容，不再启动 NPU 上屏线程。
+#if 0
 void frayxelAsyncPresentLoop(ContextResources* ctx) {
     if (ctx == nullptr) {
         return;
@@ -7098,9 +7011,9 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
             auto enqueueInterpResult = [&](uint32_t interpIndex, uint32_t interpBuf) {
                 const auto t0 = std::chrono::steady_clock::now();
                 int64_t desiredPresentNs = 0;
-                const int64_t contentTs = computeInterpContentTimestampNs(
+                const int64_t contentTs = resolveInterpContentTimestampNs(
                     interpIndex, multiplier, job.frameTimestampNs, job.frameIntervalNs,
-                    job.adaptivePacing, job.interpPhases);
+                    job.adaptivePacing, job.interpPhases, job.interpContentNs);
                 const auto dueAt = assignOutputPhaseDueForContent(
                     contentTs, job.ptsSlotScheduling, &desiredPresentNs);
                 if (enqueueAhbToPresenterLocked(
@@ -7347,6 +7260,9 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
                     contentTs, desiredPresentNs);
             }
         }
+        if (!ctx->realUpscaleEnabled) {
+            releaseFrayxelRealSlot(*ctx, job.realOutputIndex);
+        }
         {
             std::lock_guard<std::mutex> lock(ctx->fxSlotMutex);
             ctx->fxSlotInUse[slot] = false;
@@ -7365,6 +7281,7 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
     LOGI("Frayxel NPU present exited jobs=%llu",
          static_cast<unsigned long long>(jobsProcessed));
 }
+#endif
 
 void frayxelAsyncConsumerLoop(ContextResources* ctx) {
     if (ctx == nullptr) {
@@ -7392,7 +7309,10 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
             ctx->fxJobs.pop_front();
         }
         const uint32_t slot = job.slot % static_cast<uint32_t>(kFrayxelAsyncSlots);
-        auto releaseSlotOnFailure = [ctx, slot]() {
+        auto releaseSlotOnFailure = [ctx, slot, &job]() {
+            if (!ctx->realUpscaleEnabled) {
+                releaseFrayxelRealSlot(*ctx, job.realOutputIndex);
+            }
             {
                 std::lock_guard<std::mutex> lock(ctx->fxSlotMutex);
                 ctx->fxSlotInUse[slot] = false;
@@ -7453,11 +7373,9 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
         const bool disabledNow = ctx->fxDisabled.load(std::memory_order_acquire);
         const bool staleJob =
             job.sourceFrame < g_adaptiveResyncDropBeforeFrame.load(std::memory_order_acquire);
-        const bool npuAsync = NpuUpscaler::isConfigured() &&
-            ctx->fxPresentReady.load(std::memory_order_acquire);
         int enqueuedInterp = 0;
         const auto interpStart = std::chrono::steady_clock::now();
-        if (!staleJob && !npuAsync && fenceOk && !stopping && !disabledNow && job.validMask != 0U) {
+        if (!staleJob && fenceOk && !stopping && !disabledNow && job.validMask != 0U) {
             const uint32_t multiplier = std::max(2U, job.multiplier);
             const uint32_t generationCapacity = static_cast<uint32_t>(
                 std::clamp(ctx->fxInterpCapacity, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
@@ -7482,9 +7400,9 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                     continue;
                 }
                 int64_t desiredPresentNs = 0;
-                const int64_t contentTs = computeInterpContentTimestampNs(
+                const int64_t contentTs = resolveInterpContentTimestampNs(
                     i, multiplier, job.frameTimestampNs, job.frameIntervalNs,
-                    job.adaptivePacing, job.interpPhases);
+                    job.adaptivePacing, job.interpPhases, job.interpContentNs);
                 const bool schedulePhase = job.adaptivePacing || job.ptsSlotScheduling;
                 const auto dueAt = schedulePhase
                     ? assignOutputPhaseDueForContent(
@@ -7516,42 +7434,6 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
         }
         const auto realDone = std::chrono::steady_clock::now();
         const int64_t realMs = elapsedMs(interpDone, realDone);
-        if (npuAsync && fenceOk && !stopping && realFrameReady) {
-            {
-                std::lock_guard<std::mutex> lock(ctx->fxPresentMutex);
-                ctx->fxPresentJobs.push_back(FrayxelPresentJob{
-                    .slot = slot,
-                    .validMask = job.validMask,
-                    .multiplier = job.multiplier,
-                    .sourceFrame = job.sourceFrame,
-                    .frameTimestampNs = job.frameTimestampNs,
-                    .frameIntervalNs = job.frameIntervalNs,
-                    .realContentTimestampNs = job.realContentTimestampNs,
-                    .bypassFramegen = job.bypassFramegen,
-                    .realReady = true,
-                    .logThisFrame = job.logThisFrame,
-                    .realOutputIndex = job.realOutputIndex,
-                    .adaptivePacing = job.adaptivePacing,
-                    .ptsSlotScheduling = job.ptsSlotScheduling,
-                    .interpPhases = job.interpPhases});
-            }
-            ctx->fxPresentCv.notify_one();
-            jobsProcessed += 1;
-            const int64_t totalMs = elapsedMs(jobStart, std::chrono::steady_clock::now());
-            if (job.logThisFrame || (totalMs >= kSlowFrameMs && shouldLogSlowEvent())) {
-                LOGI("Frayxel async consumer job#%llu slot=%u total=%lldms fence=%lldms retire=%lldms "
-                     "interp=%lldms real=%lldms mask=%#x mult=%u npu_async=1 bypass=%d stopping=%d",
-                     static_cast<unsigned long long>(jobsProcessed), slot,
-                     static_cast<long long>(totalMs),
-                     static_cast<long long>(fenceWaitMs),
-                     static_cast<long long>(retireMs),
-                     static_cast<long long>(interpMs),
-                     static_cast<long long>(realMs),
-                     job.validMask, job.multiplier,
-                     static_cast<int>(job.bypassFramegen), static_cast<int>(stopping));
-            }
-            continue;
-        }
         if (fenceOk && !stopping && realFrameReady && !staleJob) {
             AHardwareBuffer* realAhb = realOutputAhbFor(*ctx, job.realOutputIndex);
             if (realAhb != nullptr) {
@@ -7573,6 +7455,9 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                     enqueuedInterp > 0 ? job.multiplier : 0U, dueAt,
                     contentTs, desiredPresentNs);
             }
+        }
+        if (!ctx->realUpscaleEnabled) {
+            releaseFrayxelRealSlot(*ctx, job.realOutputIndex);
         }
         {
             std::lock_guard<std::mutex> lock(ctx->fxSlotMutex);
@@ -7618,58 +7503,14 @@ void startFrayxelAsyncConsumerLocked(ContextResources& resources) {
                 resources.fxSlotInUse[slot] = false;
             }
         }
+        {
+            std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+            for (uint32_t i = 0; i < kRealOutputSlots; ++i) {
+                resources.fxRealSlotInUse[i] = false;
+            }
+        }
         resources.fxAsyncThread = std::thread(frayxelAsyncConsumerLoop, &resources);
         LOGI("Frayxel async consumer started slots=%d", kFrayxelAsyncSlots);
-    }
-    if (NpuUpscaler::isConfigured() && !resources.fxPresentThread.joinable() &&
-        g_vk != nullptr && g_vk->device != VK_NULL_HANDLE) {
-        if (resources.fxPresentCmd == VK_NULL_HANDLE) {
-            if (resources.fxPresentPool == VK_NULL_HANDLE) {
-                VkCommandPoolCreateInfo cpi{
-                    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-                    .pNext = nullptr,
-                    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-                    .queueFamilyIndex = g_vk->queueFamilyIndex,
-                };
-                if (vkCreateCommandPool(g_vk->device, &cpi, nullptr, &resources.fxPresentPool) != VK_SUCCESS) {
-                    resources.fxPresentPool = VK_NULL_HANDLE;
-                }
-            }
-            if (resources.fxPresentPool != VK_NULL_HANDLE) {
-                VkCommandBufferAllocateInfo cmdAi{
-                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                    .pNext = nullptr,
-                    .commandPool = resources.fxPresentPool,
-                    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                    .commandBufferCount = 1,
-                };
-                if (vkAllocateCommandBuffers(g_vk->device, &cmdAi, &resources.fxPresentCmd) != VK_SUCCESS) {
-                    LOGW("Frayxel NPU present: command buffer allocation failed; falling back to sync upscale");
-                    resources.fxPresentCmd = VK_NULL_HANDLE;
-                }
-            }
-        }
-        if (resources.fxPresentFence == VK_NULL_HANDLE && resources.fxPresentCmd != VK_NULL_HANDLE) {
-            VkFenceCreateInfo fci{
-                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-                .pNext = nullptr,
-                .flags = 0,
-            };
-            if (vkCreateFence(g_vk->device, &fci, nullptr, &resources.fxPresentFence) != VK_SUCCESS) {
-                LOGW("Frayxel NPU present: fence creation failed; falling back to sync upscale");
-                resources.fxPresentFence = VK_NULL_HANDLE;
-            }
-        }
-        if (resources.fxPresentCmd != VK_NULL_HANDLE && resources.fxPresentFence != VK_NULL_HANDLE) {
-            {
-                std::lock_guard<std::mutex> lock(resources.fxPresentMutex);
-                resources.fxPresentJobs.clear();
-                resources.fxPresentStop.store(false, std::memory_order_release);
-            }
-            resources.fxPresentThread = std::thread(frayxelAsyncPresentLoop, &resources);
-            resources.fxPresentReady.store(true, std::memory_order_release);
-            LOGI("Frayxel NPU async present worker started");
-        }
     }
 }
 
@@ -7699,6 +7540,12 @@ void stopFrayxelAsyncConsumerLocked(ContextResources& resources) {
         std::lock_guard<std::mutex> lock(resources.fxSlotMutex);
         for (int slot = 0; slot < kFrayxelAsyncSlots; ++slot) {
             resources.fxSlotInUse[slot] = false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_presentLeaseMutex);
+        for (uint32_t i = 0; i < kRealOutputSlots; ++i) {
+            resources.fxRealSlotInUse[i] = false;
         }
     }
     resources.fxSlotCv.notify_all();
@@ -8213,7 +8060,8 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
                                 bool adaptivePacing,
                                 bool ptsSlotScheduling,
                                 uint32_t interpCount,
-                                const std::array<float, FX_MAX_OUTPUTS>& interpPhases) {
+                                const std::array<float, FX_MAX_OUTPUTS>& interpPhases,
+                                const std::array<int64_t, FX_MAX_OUTPUTS>& interpContentNs) {
     if (g_vk == nullptr || g_vk->device == VK_NULL_HANDLE ||
         ctx.fxAsyncCmds[0] == VK_NULL_HANDLE || ctx.fxAsyncCmds[1] == VK_NULL_HANDLE ||
         ctx.fxAsyncCmds[2] == VK_NULL_HANDLE ||
@@ -8226,6 +8074,10 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
         ctx.input2Image == VK_NULL_HANDLE ||
         ctx.realOutputImage == VK_NULL_HANDLE || ctx.realOutput1Image == VK_NULL_HANDLE ||
         ctx.realOutput2Image == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (!ctx.realUpscaleEnabled && ctx.realOutputSlotCount >= kRealOutputSlots &&
+        (ctx.realOutput3Image == VK_NULL_HANDLE || ctx.dsSets[6] == VK_NULL_HANDLE)) {
         return false;
     }
     VkDevice device = g_vk->device;
@@ -8249,7 +8101,41 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
         }
         ctx.fxSlotInUse[jobSlot] = true;
     }
-    auto releaseJobSlot = [&ctx, jobSlot]() {
+    // 真实帧输出槽与输入 job slot 解耦：优先选未被 lease 持有的槽位，
+    // 避免 jitter buffer 延迟较大时因某个 realOutput AHB 尚未回收而丢掉输入帧。
+    uint32_t realOutputIndex = jobSlot;
+    bool realSlotReserved = false;
+    if (!ctx.realUpscaleEnabled) {
+        uint32_t chosen = acquireFrayxelRealSlot(ctx, jobSlot);
+        if (chosen == UINT32_MAX) {
+            waitAhbReuseInternal(realOutputAhbFor(ctx, jobSlot), "realOutput", 2);
+            chosen = acquireFrayxelRealSlot(ctx, jobSlot);
+        }
+        if (chosen == UINT32_MAX) {
+            static std::atomic<uint64_t> s_reuseDrops{0};
+            const uint64_t drops =
+                s_reuseDrops.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (drops == 1 || drops <= 8 || (drops % 120) == 0) {
+                LOGW("Frayxel async: all realOutput slots busy; dropped=%llu frames",
+                     static_cast<unsigned long long>(drops));
+            }
+            ctx.fxAsyncNextSlot =
+                (jobSlot + 1U) % static_cast<uint32_t>(kFrayxelAsyncSlots);
+            {
+                std::lock_guard<std::mutex> slotLock(ctx.fxSlotMutex);
+                ctx.fxSlotInUse[jobSlot] = false;
+            }
+            ctx.fxSlotCv.notify_one();
+            return false;
+        }
+        realOutputIndex = chosen;
+        realSlotReserved = true;
+    }
+    auto releaseJobSlot = [&ctx, jobSlot, &realOutputIndex, &realSlotReserved]() {
+        if (realSlotReserved) {
+            releaseFrayxelRealSlot(ctx, realOutputIndex);
+            realSlotReserved = false;
+        }
         {
             std::lock_guard<std::mutex> slotLock(ctx.fxSlotMutex);
             ctx.fxSlotInUse[jobSlot] = false;
@@ -8260,9 +8146,9 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
     const VkImage inputImage = fxSlotInputImage(ctx, jobSlot);
     const VkImage decoderImage = decoderImport.image;
     const VkImageView decoderView = decoderImport.view;
-    const VkImage realOutputImage = fxSlotRealImage(ctx, jobSlot);
+    const VkImage realOutputImage = fxSlotRealImage(ctx, realOutputIndex);
     const VkDescriptorSet inputDs = fxSlotInputDs(ctx, jobSlot);
-    const VkDescriptorSet realDs = fxSlotRealDs(ctx, jobSlot);
+    const VkDescriptorSet realDs = fxSlotRealDs(ctx, realOutputIndex);
 
     VkDescriptorImageInfo srcInfo{
         .sampler = VK_NULL_HANDLE,
@@ -8288,24 +8174,6 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
 
     VkCommandBuffer cmd = ctx.fxAsyncCmds[jobSlot];
     VkFence fence = ctx.fxFences[jobSlot];
-    if (!ctx.realUpscaleEnabled) {
-        // 采集线程不能无限等待 SurfaceFlinger 释放 AHB：一旦卡住会触发上游丢帧，
-        // 进而拉大输入间隔估计并让重同步/节奏进一步恶化。这里改为有界等待，
-        // 超时则跳过本帧并轮转到下一个槽位，让 worker 继续处理后续输入。
-        if (!waitAhbReuseInternal(realOutputAhbFor(ctx, jobSlot), "realOutput", 2)) {
-            static std::atomic<uint64_t> s_reuseDrops{0};
-            const uint64_t drops =
-                s_reuseDrops.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (drops == 1 || drops <= 8 || (drops % 120) == 0) {
-                LOGW("Frayxel async: realOutput slot %u still leased; dropped=%llu frames",
-                     jobSlot, static_cast<unsigned long long>(drops));
-            }
-            ctx.fxAsyncNextSlot =
-                (jobSlot + 1U) % static_cast<uint32_t>(kFrayxelAsyncSlots);
-            releaseJobSlot();
-            return false;
-        }
-    }
     vkResetCommandBuffer(cmd, 0);
     vkResetFences(device, 1, &fence);
 
@@ -8551,7 +8419,6 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
         ctx.fxNeedReset = false;
     }
     ctx.fxAsyncNextSlot = (jobSlot + 1U) % static_cast<uint32_t>(kFrayxelAsyncSlots);
-    uint32_t realOutputIndex = jobSlot;
     if (ctx.realUpscaleEnabled && ctx.realOutputSlotCount > 1U) {
         realOutputIndex = ctx.fxRealOutputNext % ctx.realOutputSlotCount;
         ctx.fxRealOutputNext = (realOutputIndex + 1U) % ctx.realOutputSlotCount;
@@ -8578,6 +8445,7 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
             .adaptivePacing = adaptivePacing,
             .ptsSlotScheduling = ptsSlotScheduling,
             .interpPhases = interpPhases,
+            .interpContentNs = interpContentNs,
         });
     } catch (const std::exception& e) {
         // 命令已提交但无法入队交给消费线程：等待 fence、retire 并释放 slot 后回退同步。
@@ -9112,7 +8980,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         return dispatchFrayxelAsyncLocked(
             ctx, decoderImport, logThisFrame, bypassFramegen, multiplier, outputMask,
             effectiveTimestampNs, frameIntervalNs, realContentTimestampNs,
-            adaptivePacing, preferPtsSlots, generations, adaptivePlan.phases);
+            adaptivePacing, preferPtsSlots, generations, adaptivePlan.phases,
+            adaptivePlan.interpContentNs);
     }
     const VkImage inputImage = ctx.input0Image;
     const VkImage decoderImage = decoderImport.image;
@@ -9314,7 +9183,6 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             const bool realFirst = !adaptivePacing &&
                 g_presentMode.load(std::memory_order_acquire) == 1;
             if (validMask != 0U && !realFirst && !ctx.realUpscaleEnabled &&
-                !NpuUpscaler::isConfigured() &&
                 !ctx.fxDisabled.load(std::memory_order_acquire)) {
                 uint32_t firstBit = 0;
                 for (uint32_t bit = 0; bit < FX_MAX_OUTPUTS; ++bit) {
@@ -9468,9 +9336,9 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
                 continue;
             }
             int64_t desiredPresentNs = 0;
-            const int64_t contentTs = computeInterpContentTimestampNs(
+            const int64_t contentTs = resolveInterpContentTimestampNs(
                 i, multiplier, effectiveTimestampNs, frameIntervalNs,
-                adaptivePacing, adaptivePlan.phases);
+                adaptivePacing, adaptivePlan.phases, adaptivePlan.interpContentNs);
             const bool schedulePhase = adaptivePacing || preferPtsSlots;
             const auto dueAt = schedulePhase
                 ? assignOutputPhaseDueForContent(

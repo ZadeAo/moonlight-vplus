@@ -137,16 +137,6 @@ class FramegenInterceptor {
         }
 
         @JvmStatic
-        fun configureNpuUpscale(enabled: Boolean, fsr4Dir: String?) {
-            if (!isAvailable()) return
-            try {
-                nativeSetNpuUpscale(enabled, if (enabled) fsr4Dir else null)
-            } catch (t: Throwable) {
-                Log.w(TAG, "failed to configure NPU upscaler", t)
-            }
-        }
-
-        @JvmStatic
         fun configureOutputScale(percent: Int) {
             if (!isAvailable()) return
             try {
@@ -401,9 +391,6 @@ class FramegenInterceptor {
 
         @JvmStatic
         private external fun nativeSetUpscaler(upscaler: Int)
-
-        @JvmStatic
-        private external fun nativeSetNpuUpscale(enabled: Boolean, fsr4Dir: String?)
 
         @JvmStatic
         private external fun nativeSetOutputScalePercent(percent: Int)

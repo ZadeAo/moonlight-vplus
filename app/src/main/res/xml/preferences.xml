@@ -403,11 +403,6 @@
             android:entries="@array/framegen_upscaler_names"
             android:entryValues="@array/framegen_upscaler_values"
             android:defaultValue="fsr1" />
-        <CheckBoxPreference
-            android:key="checkbox_framegen_npu_upscale"
-            android:title="@string/title_framegen_npu_upscale"
-            android:summary="@string/summary_framegen_npu_upscale"
-            android:defaultValue="false" />
         <PreferenceScreen
             android:key="settings_frame_generation"
             android:title="@string/settings_page_frame_generation_title"

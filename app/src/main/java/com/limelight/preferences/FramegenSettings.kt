@@ -21,7 +21,6 @@ object FramegenSettings {
     const val PREF_FRAYXEL_ASYNC = "checkbox_framegen_frayxel_async"
     const val PREF_QUALITY_PRESET = "list_framegen_quality_preset"
     const val PREF_UPSCALER = "list_framegen_upscaler"
-    const val PREF_NPU_UPSCALE = "checkbox_framegen_npu_upscale"
     const val PREF_OUTPUT_SCALE = "list_framegen_output_scale"
     const val PREF_INTERNAL_WIDTH = "seekbar_framegen_internal_width"
     const val PREF_SLOW_THRESHOLD_MS = "seekbar_framegen_slow_threshold_ms"
@@ -183,10 +182,6 @@ object FramegenSettings {
         prefs.getString(PREF_UPSCALER, null)
             ?.takeIf { it == UPSCALER_FSR1 || it == UPSCALER_SGSR }
             ?: UPSCALER_FSR1
-
-    /** 尝试在 Qualcomm HTP NPU 上运行 FSR 4.1 Lite 超分（仅 1080p SDR 插帧帧生效）。 */
-    fun npuUpscale(prefs: SharedPreferences): Boolean =
-        prefs.getBoolean(PREF_NPU_UPSCALE, false)
 
     /** 画质增强：最终提交给 SurfaceView 前的输出分辨率相对串流分辨率的百分比。 */
     fun outputScalePercent(prefs: SharedPreferences): Int =
