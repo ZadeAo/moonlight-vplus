@@ -250,6 +250,12 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeSetOutputFrameRate(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_framegen_FramegenInterceptor_nativeSetAdaptivePtsEnabled(
+        JNIEnv * /*env*/, jclass /* clazz */, jboolean enabled) {
+    FramegenPipeline::setAdaptivePtsEnabled(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativeSetTuningConfig(
         JNIEnv * /*env*/, jclass /* clazz */,
         jint internalWidth, jint presentMode, jint slowLsfgThresholdMs, jint presentQueueMax,

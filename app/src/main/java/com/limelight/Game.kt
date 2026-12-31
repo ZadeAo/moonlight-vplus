@@ -3645,6 +3645,7 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         config.losslessDllPath?.let { FramegenInterceptor.configureLosslessDllPath(it) }
         FramegenInterceptor.configureHdrMode(config.inputHdrMode, config.inputHdrFullRange)
         FramegenInterceptor.configureOutputFrameRate(config.presentationFps)
+        FramegenInterceptor.configureAdaptivePts(config.adaptivePtsEnabled)
         FramegenInterceptor.configureTuning(
             config.internalWidth,
             config.presentMode,

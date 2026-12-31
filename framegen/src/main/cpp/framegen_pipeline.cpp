@@ -91,6 +91,9 @@ struct FrayxelAsyncJob {
     bool submittedOk{false};
     bool bypassFramegen{false};
     bool logThisFrame{false};
+    // 自适应非均匀插帧：按真实输入 PTS 计算的每个生成帧相位（0,1），与 validMask 位一一对应。
+    bool adaptivePacing{false};
+    std::array<float, FX_MAX_OUTPUTS> interpPhases{};
 };
 
 // NPU 异步上采样流水线的展示任务：消费线程只做 GPU 真实帧处理并投递，
@@ -106,6 +109,8 @@ struct FrayxelPresentJob {
     bool realReady{true};
     bool logThisFrame{false};
     uint32_t realOutputIndex{0};
+    bool adaptivePacing{false};
+    std::array<float, FX_MAX_OUTPUTS> interpPhases{};
 };
 
 constexpr int32_t kDataspaceSrgbFull = static_cast<int32_t>(ADATASPACE_SRGB);
@@ -415,6 +420,13 @@ struct ContextResources {
     // peanuts-native 风格的自适应生成计数：支持非整数倍目标帧率（如 60→144）。
     double fxOutputCredit{0.0};
     double fxSmoothedIntervalMs{0.0};
+
+    // 自适应非均匀插帧：把真实输入 PTS 映射到目标输出帧率的统一网格。
+    // anchor 为起始输入 PTS，lastTick 为上一帧占用的真实帧网格序号。
+    int64_t adaptivePtsLastNs{0};
+    int64_t adaptivePtsAnchorNs{0};
+    int64_t adaptivePtsLastTick{0};
+    int32_t adaptivePtsTargetFps{0};
 
     // Frayxel 可选异步双槽（关闭时全部保持空/不分配，不占额外显存）。
     bool fxAsyncEnabled{false};
@@ -735,6 +747,7 @@ std::atomic<int32_t> g_framegenEngine{kEngineLsfg};
 std::atomic<int32_t> g_frayxelMultiplier{2};
 std::atomic<int32_t> g_frayxelMode{0};
 std::atomic<bool> g_frayxelAsync{false};
+std::atomic<bool> g_adaptivePtsEnabled{false};
 std::atomic<int64_t> g_activeSessionId{0};
 std::atomic<int32_t> g_upscaler{kUpscalerFsr1};
 std::atomic<bool> g_npuUpscale{false};
@@ -1340,6 +1353,269 @@ std::atomic<int64_t> g_vsyncLastNs{0};
 std::atomic<int64_t> g_vsyncPeriodNs{0};
 std::atomic<uint64_t> g_vsyncSamples{0};
 std::atomic<bool> g_vsyncMonitorStarted{false};
+
+struct AdaptivePtsPlan {
+    bool active{false};
+    uint32_t interpCount{0};
+    std::array<float, FX_MAX_OUTPUTS> phases{};
+};
+
+AdaptivePtsPlan buildAdaptivePtsPlan(int64_t& lastNs,
+                                     int64_t& anchorNs,
+                                     int64_t& lastTick,
+                                     int32_t& stateTargetFps,
+                                     int64_t curNs,
+                                     int32_t targetFps,
+                                     uint32_t maxInterps) {
+    AdaptivePtsPlan plan;
+    plan.active = true;
+    const int32_t clampedFps = std::clamp(targetFps, 30, 240);
+    if (curNs <= 0 || targetFps < 30) {
+        lastNs = 0;
+        anchorNs = 0;
+        lastTick = 0;
+        stateTargetFps = 0;
+        return plan;
+    }
+    // 首帧、时钟回退、目标帧率变化或长时间停顿：重新锚定输出网格，不生成插帧。
+    if (lastNs <= 0 || curNs <= lastNs || stateTargetFps != clampedFps ||
+        (curNs - lastNs) > 250'000'000LL) {
+        lastNs = curNs;
+        anchorNs = curNs;
+        lastTick = 0;
+        stateTargetFps = clampedFps;
+        return plan;
+    }
+    const int64_t fps = clampedFps;
+    // 用有理数网格 q_k = anchor + round(k * 1e9 / fps) 计算刻度位置，避免
+    // floor(1e9/fps) 截断误差随时间累积导致真实帧刻度多算一格、相位错位。
+    auto tickTimeNs = [&](int64_t tick) -> int64_t {
+        const __int128 num = static_cast<__int128>(tick) * 1'000'000'000LL;
+        return anchorNs + static_cast<int64_t>((num + fps / 2) / fps);
+    };
+    auto ceilTickIndex = [&](int64_t relNs) -> int64_t {
+        if (relNs <= 0) {
+            return 0;
+        }
+        const __int128 num = static_cast<__int128>(relNs) * fps;
+        return static_cast<int64_t>(
+            (num + 999'999'999LL) / 1'000'000'000LL);
+    };
+    const int64_t prevNs = lastNs;
+    const int64_t spanNs = curNs - prevNs;
+    const int64_t rel = curNs - anchorNs;
+    int64_t realTick = ceilTickIndex(rel);
+    if (realTick <= lastTick) {
+        realTick = lastTick + 1;
+    }
+    const int64_t available = std::max<int64_t>(0, realTick - lastTick - 1);
+    const uint32_t maxCount = std::min<uint32_t>(maxInterps, FX_MAX_OUTPUTS);
+    uint32_t count = static_cast<uint32_t>(std::min<int64_t>(available, maxCount));
+    if (available > static_cast<int64_t>(maxCount)) {
+        // 输入间隔过大、超出单帧最大生成能力时，用均匀分布相位尽量平滑运动，
+        // 真实帧仍锚定在原绝对网格上，下一帧恢复网格计数。
+        count = maxCount;
+        for (uint32_t i = 0; i < count; ++i) {
+            double alpha = static_cast<double>(i + 1U) /
+                           static_cast<double>(count + 1U);
+            alpha = std::clamp(alpha, 1e-5, 0.99999);
+            plan.phases[i] = static_cast<float>(alpha);
+        }
+    } else {
+        for (uint32_t i = 0; i < count; ++i) {
+            const int64_t tickNs =
+                tickTimeNs(lastTick + 1 + static_cast<int64_t>(i));
+            double alpha = static_cast<double>(tickNs - prevNs) /
+                           static_cast<double>(spanNs);
+            alpha = std::clamp(alpha, 1e-5, 0.99999);
+            if (i > 0) {
+                const double prevPhase = static_cast<double>(plan.phases[i - 1]);
+                if (alpha <= prevPhase) {
+                    alpha = std::min(0.99999, prevPhase + 1e-5);
+                }
+            }
+            plan.phases[i] = static_cast<float>(alpha);
+        }
+    }
+    plan.interpCount = count;
+    lastTick = realTick;
+    lastNs = curNs;
+    stateTargetFps = clampedFps;
+    return plan;
+}
+
+int64_t computeInterpContentTimestampNs(uint32_t interpIndex,
+                                        uint32_t multiplier,
+                                        int64_t frameTimestampNs,
+                                        int64_t frameIntervalNs,
+                                        bool adaptivePacing,
+                                        const std::array<float, FX_MAX_OUTPUTS>& phases) {
+    if (frameTimestampNs <= 0) {
+        return 0;
+    }
+    int64_t span = frameIntervalNs;
+    if (span <= 0) {
+        const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
+        std::chrono::nanoseconds nominal = presenterIntervalForTarget(targetFps);
+        if (adaptivePacing && targetFps >= 30) {
+            nominal = std::chrono::nanoseconds(
+                1'000'000'000LL / std::clamp(targetFps, 30, 240));
+        }
+        span = nominal.count() * static_cast<int64_t>(std::max(2U, multiplier));
+    }
+    if (span <= 0) {
+        return frameTimestampNs;
+    }
+    const int64_t prevTs = frameTimestampNs - span;
+    if (adaptivePacing && interpIndex < FX_MAX_OUTPUTS) {
+        const double alpha = std::clamp(
+            static_cast<double>(phases[interpIndex]), 1e-5, 0.99999);
+        return prevTs + static_cast<int64_t>(
+            std::llround(static_cast<double>(span) * alpha));
+    }
+    const uint32_t m = std::max(2U, multiplier);
+    return prevTs + (span * static_cast<int64_t>(interpIndex + 1U)) /
+                        static_cast<int64_t>(m);
+}
+
+std::mutex g_outputPhaseMutex;
+std::chrono::steady_clock::time_point g_outputPhaseNextAt{};
+int64_t g_outputPhaseNominalPostNs{0};
+int64_t g_outputPhaseLastBoundaryNs{0};
+uint64_t g_outputPhaseAppliedGeneration{0};
+
+void resetOutputPhaseClock() {
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    g_outputPhaseNextAt = {};
+    g_outputPhaseNominalPostNs = 0;
+    g_outputPhaseLastBoundaryNs = 0;
+    g_outputPhaseAppliedGeneration =
+        g_presentPhaseGeneration.load(std::memory_order_acquire);
+}
+
+// 相位时钟：按目标输出帧率给出每张插帧/配对真实帧的目标展示时间，
+// 让同一输入帧产生的多张输出在时间轴上均匀铺开，而不是集中突发上屏。
+std::chrono::steady_clock::time_point assignOutputPhaseDue(int64_t* outDesiredPresentNs) {
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    if (outDesiredPresentNs != nullptr) {
+        *outDesiredPresentNs = 0;
+    }
+    const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
+    std::chrono::nanoseconds interval = presenterIntervalForTarget(targetFps);
+    if (g_adaptivePtsEnabled.load(std::memory_order_acquire) && targetFps >= 30) {
+        interval = std::chrono::nanoseconds(
+            1'000'000'000LL / std::clamp(targetFps, 30, 240));
+    }
+    if (interval <= std::chrono::nanoseconds::zero()) {
+        return {};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        now.time_since_epoch()).count();
+    const int64_t intervalNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count();
+    const uint64_t phaseGeneration =
+        g_presentPhaseGeneration.load(std::memory_order_acquire);
+    if (phaseGeneration != g_outputPhaseAppliedGeneration) {
+        g_outputPhaseAppliedGeneration = phaseGeneration;
+        g_outputPhaseNominalPostNs = 0;
+        g_outputPhaseLastBoundaryNs = 0;
+        g_outputPhaseNextAt = {};
+    }
+    const bool surfaceDirect = outDesiredPresentNs != nullptr &&
+        g_surfaceControlDirectEnabled.load(std::memory_order_acquire);
+    const int64_t lastVsync = g_vsyncLastNs.load(std::memory_order_acquire);
+    const int64_t vsyncPeriod = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    const bool vsyncGridReady =
+        lastVsync > 0 && vsyncPeriod >= 3'000'000LL &&
+        nowNs - lastVsync <= 200'000'000LL &&
+        lastVsync <= nowNs + 50'000'000LL;
+    if (!vsyncGridReady) {
+        // 没有真实 vsync 信息时退回旧的名义相位时钟。
+        g_outputPhaseNominalPostNs = 0;
+        g_outputPhaseLastBoundaryNs = 0;
+        const auto presentLead = interval * 5 / 4;
+        const auto earliestDue = now + presentLead;
+        if (isUnsetTimePoint(g_outputPhaseNextAt) ||
+            now - g_outputPhaseNextAt > interval * 3 ||
+            g_outputPhaseNextAt > now + interval * 3) {
+            g_outputPhaseNextAt = earliestDue;
+        }
+        if (g_outputPhaseNextAt < earliestDue) {
+            g_outputPhaseNextAt = earliestDue;
+        }
+        const auto due = g_outputPhaseNextAt;
+        g_outputPhaseNextAt += interval;
+        return due;
+    }
+
+    // 用累计名义时间轴（不是每帧吸附后的边界）做最近 vsync 对齐：这样即使名义
+    // 120Hz 与测得面板周期(如 8.286ms)有微小差异，也按 nearest 网格推进，不会因
+    // 几十微秒误差被 ceil 跳过整整一个 vsync。
+    // ASurfaceControl 直通路径的 desiredPresentTime 直接就是 vsync 边界；旧拷贝路径
+    // 仍需在边界后 3ms 完成 post。两种模式都把目标约束在足够预留的网格点上。
+    constexpr int64_t kPostAfterVsyncNs = 3'000'000LL;
+    const int64_t leadNs =
+        surfaceDirect ? surfaceControlApplyLeadNs() : (intervalNs / 4);
+    const int64_t minPostNs = nowNs + leadNs;
+    if (g_outputPhaseNominalPostNs <= 0) {
+        g_outputPhaseNominalPostNs = minPostNs;
+    } else {
+        g_outputPhaseNominalPostNs += intervalNs;
+    }
+    if (g_outputPhaseNominalPostNs < minPostNs - intervalNs) {
+        g_outputPhaseNominalPostNs = minPostNs;
+    }
+    const int64_t maxAheadNs = nowNs + intervalNs * 3;
+    if (g_outputPhaseNominalPostNs > maxAheadNs) {
+        g_outputPhaseNominalPostNs = minPostNs;
+    }
+    auto nearestGridNs = [&](int64_t targetNs) -> int64_t {
+        const int64_t rel = targetNs - lastVsync;
+        const int64_t k = rel >= 0
+            ? (rel + vsyncPeriod / 2) / vsyncPeriod
+            : -((-rel + vsyncPeriod / 2) / vsyncPeriod);
+        return lastVsync + k * vsyncPeriod;
+    };
+    auto ceilGridNs = [&](int64_t targetNs) -> int64_t {
+        if (targetNs <= lastVsync) {
+            return lastVsync + vsyncPeriod;
+        }
+        const int64_t rel = targetNs - lastVsync;
+        return lastVsync + ((rel + vsyncPeriod - 1) / vsyncPeriod) * vsyncPeriod;
+    };
+    const int64_t postOffsetNs = surfaceDirect ? 0 : kPostAfterVsyncNs;
+    int64_t desiredBoundaryNs = g_outputPhaseNominalPostNs - postOffsetNs;
+    int64_t boundaryNs = nearestGridNs(desiredBoundaryNs);
+    const int64_t minBoundaryNs = minPostNs - postOffsetNs;
+    if (boundaryNs < minBoundaryNs) {
+        boundaryNs = ceilGridNs(minBoundaryNs);
+    }
+    if (g_outputPhaseLastBoundaryNs > 0 &&
+        boundaryNs <= g_outputPhaseLastBoundaryNs) {
+        boundaryNs = g_outputPhaseLastBoundaryNs + vsyncPeriod;
+    }
+    if (boundaryNs > nowNs + intervalNs * 3 + vsyncPeriod) {
+        g_outputPhaseNominalPostNs = minPostNs;
+        boundaryNs = ceilGridNs(minBoundaryNs);
+        if (g_outputPhaseLastBoundaryNs > 0 &&
+            boundaryNs <= g_outputPhaseLastBoundaryNs) {
+            boundaryNs = g_outputPhaseLastBoundaryNs + vsyncPeriod;
+        }
+    }
+    g_outputPhaseLastBoundaryNs = boundaryNs;
+    const int64_t chosenPostNs = boundaryNs + postOffsetNs;
+    if (chosenPostNs > g_outputPhaseNominalPostNs) {
+        g_outputPhaseNominalPostNs = chosenPostNs;
+    }
+    if (outDesiredPresentNs != nullptr && surfaceDirect) {
+        *outDesiredPresentNs = boundaryNs;
+    }
+    return std::chrono::steady_clock::time_point(
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::nanoseconds(chosenPostNs)));
+}
+
 using VsPost64Fn = void (*)(void*, void (*)(int64_t, void*), void*);
 using VsPost32Fn = void (*)(void*, void (*)(long, void*), void*);
 void* g_vsyncChoreographer = nullptr;
@@ -2519,6 +2795,7 @@ void stopPresenterThread() {
         g_presentDropped = 0;
         presenter = std::move(g_presentThread);
     }
+    resetOutputPhaseClock();
     g_presentCv.notify_all();
     if (presenter.joinable()) {
         // 等待体有界且会检查 epoch，正常情况下旧线程会很快退出；优先 join 回收，
@@ -4583,8 +4860,18 @@ void setOutputFrameRate(int32_t fps) {
     g_adaptiveResetRequest.fetch_add(1, std::memory_order_acq_rel);
     const int32_t prev = g_outputFrameRate.exchange(clampedFps, std::memory_order_acq_rel);
     if (prev != clampedFps) {
+        resetOutputPhaseClock();
         LOGI("stage3.3d: output target fps %d -> %d; adaptive state reset",
              prev, clampedFps);
+    }
+}
+
+void setAdaptivePtsEnabled(bool enabled) {
+    const bool prev = g_adaptivePtsEnabled.exchange(enabled, std::memory_order_acq_rel);
+    if (prev != enabled) {
+        resetOutputPhaseClock();
+        LOGI("stage3.3d: adaptive PTS frame generation %d -> %d (effective on next bootstrap)",
+             static_cast<int>(prev), static_cast<int>(enabled));
     }
 }
 
@@ -6257,152 +6544,9 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
         return;
     }
     uint64_t jobsProcessed = 0;
-    // 相位时钟：按目标输出帧率给出每张插帧/配对真实帧的目标展示时间，
-    // 让同一输入帧产生的多张输出在时间轴上均匀铺开，而不是集中突发上屏。
-    std::chrono::steady_clock::time_point nextPhaseAt{};
-    int64_t nominalPhasePostNs = 0;
-    int64_t lastBoundaryNs = 0;
-    uint64_t appliedPhaseGeneration =
-        g_presentPhaseGeneration.load(std::memory_order_acquire);
-    // 在 vsync 边界之后留一点余量再完成 post，确保它稳定落到下一次 SurfaceFlinger
-    // 合成（而不是卡在边界前后随机选中当前或下一次 vsync）；这样每张图与真实刷新
-    // 严格 1:1 对齐，不会因为名义刷新周期与面板实际周期差产生周期性顿挫。
-    constexpr int64_t kPostAfterVsyncNs = 3'000'000LL;
-    auto assignPhaseDue = [&](int64_t* outDesiredPresentNs)
+    auto assignPhaseDue = [](int64_t* outDesiredPresentNs)
         -> std::chrono::steady_clock::time_point {
-        if (outDesiredPresentNs != nullptr) {
-            *outDesiredPresentNs = 0;
-        }
-        const auto interval = presenterIntervalForTarget(
-            g_outputFrameRate.load(std::memory_order_acquire));
-        if (interval <= std::chrono::nanoseconds::zero()) {
-            return {};
-        }
-        const auto now = std::chrono::steady_clock::now();
-        const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            now.time_since_epoch()).count();
-        const int64_t intervalNs =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count();
-        const uint64_t phaseGeneration =
-            g_presentPhaseGeneration.load(std::memory_order_acquire);
-        const bool queueReset = phaseGeneration != appliedPhaseGeneration;
-        if (queueReset) {
-            appliedPhaseGeneration = phaseGeneration;
-            nominalPhasePostNs = 0;
-            lastBoundaryNs = 0;
-            nextPhaseAt = {};
-        }
-        const bool surfaceDirect = outDesiredPresentNs != nullptr &&
-            g_surfaceControlDirectEnabled.load(std::memory_order_acquire);
-        const int64_t lastVsync = g_vsyncLastNs.load(std::memory_order_acquire);
-        const int64_t vsyncPeriod = g_vsyncPeriodNs.load(std::memory_order_acquire);
-        const bool vsyncGridReady =
-            lastVsync > 0 && vsyncPeriod >= 3'000'000LL &&
-            nowNs - lastVsync <= 200'000'000LL &&
-            lastVsync <= nowNs + 50'000'000LL;
-        if (!vsyncGridReady) {
-            // 没有真实 vsync 信息时退回旧的名义相位时钟。
-            nominalPhasePostNs = 0;
-            lastBoundaryNs = 0;
-            const auto presentLead = interval * 5 / 4;
-            const auto earliestDue = now + presentLead;
-            if (isUnsetTimePoint(nextPhaseAt) ||
-                now - nextPhaseAt > interval * 3 ||
-                nextPhaseAt > now + interval * 3) {
-                nextPhaseAt = earliestDue;
-            }
-            if (nextPhaseAt < earliestDue) {
-                nextPhaseAt = earliestDue;
-            }
-            const auto due = nextPhaseAt;
-            nextPhaseAt += interval;
-            return due;
-        }
-
-        // 用累计名义时间轴（不是每帧吸附后的边界）做最近 vsync 对齐：这样即使名义
-        // 120Hz 与测得面板周期(如 8.286ms)有微小差异，也按 nearest 网格推进，不会因
-        // 几十微秒误差被 ceil 跳过整整一个 vsync。
-        // ASurfaceControl 直通路径的 desiredPresentTime 直接就是 vsync 边界；旧拷贝路径
-        // 仍需在边界后 3ms 完成 post。两种模式都把目标约束在足够预留的网格点上。
-        const int64_t leadNs =
-            surfaceDirect ? surfaceControlApplyLeadNs() : (intervalNs / 4);
-        const int64_t minPostNs = nowNs + leadNs;
-        if (nominalPhasePostNs <= 0) {
-            nominalPhasePostNs = minPostNs;
-        } else {
-            nominalPhasePostNs += intervalNs;
-        }
-        if (nominalPhasePostNs < minPostNs - intervalNs) {
-            nominalPhasePostNs = minPostNs;
-        }
-        const int64_t maxAheadNs = nowNs + intervalNs * 3;
-        if (nominalPhasePostNs > maxAheadNs) {
-            nominalPhasePostNs = minPostNs;
-        }
-        auto nearestGridNs = [&](int64_t targetNs) -> int64_t {
-            const int64_t rel = targetNs - lastVsync;
-            const int64_t k = rel >= 0
-                ? (rel + vsyncPeriod / 2) / vsyncPeriod
-                : -((-rel + vsyncPeriod / 2) / vsyncPeriod);
-            return lastVsync + k * vsyncPeriod;
-        };
-        auto ceilGridNs = [&](int64_t targetNs) -> int64_t {
-            if (targetNs <= lastVsync) {
-                return lastVsync + vsyncPeriod;
-            }
-            const int64_t rel = targetNs - lastVsync;
-            return lastVsync + ((rel + vsyncPeriod - 1) / vsyncPeriod) * vsyncPeriod;
-        };
-        const int64_t postOffsetNs = surfaceDirect ? 0 : kPostAfterVsyncNs;
-        int64_t desiredBoundaryNs = nominalPhasePostNs - postOffsetNs;
-        int64_t boundaryNs = nearestGridNs(desiredBoundaryNs);
-        const int64_t minBoundaryNs = minPostNs - postOffsetNs;
-        if (boundaryNs < minBoundaryNs) {
-            boundaryNs = ceilGridNs(minBoundaryNs);
-        }
-        if (lastBoundaryNs > 0 && boundaryNs <= lastBoundaryNs) {
-            boundaryNs = lastBoundaryNs + vsyncPeriod;
-        }
-        if (boundaryNs > nowNs + intervalNs * 3 + vsyncPeriod) {
-            nominalPhasePostNs = minPostNs;
-            boundaryNs = ceilGridNs(minBoundaryNs);
-            if (lastBoundaryNs > 0 && boundaryNs <= lastBoundaryNs) {
-                boundaryNs = lastBoundaryNs + vsyncPeriod;
-            }
-        }
-        lastBoundaryNs = boundaryNs;
-        const int64_t chosenPostNs = boundaryNs + postOffsetNs;
-        if (chosenPostNs > nominalPhasePostNs) {
-            nominalPhasePostNs = chosenPostNs;
-        }
-        if (outDesiredPresentNs != nullptr && surfaceDirect) {
-            *outDesiredPresentNs = boundaryNs;
-        }
-        return std::chrono::steady_clock::time_point(
-            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                std::chrono::nanoseconds(chosenPostNs)));
-    };
-    auto computeInterpContentTimestampNs = [&](uint32_t interpIndex,
-                                               uint32_t multiplier,
-                                               int64_t frameTimestampNs,
-                                               int64_t frameIntervalNs) -> int64_t {
-        if (frameTimestampNs <= 0) {
-            return 0;
-        }
-        int64_t span = frameIntervalNs;
-        if (span <= 0) {
-            const int64_t nominal = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                presenterIntervalForTarget(
-                    g_outputFrameRate.load(std::memory_order_acquire))).count();
-            span = nominal * static_cast<int64_t>(std::max(2U, multiplier));
-        }
-        if (span <= 0) {
-            return frameTimestampNs;
-        }
-        const uint32_t m = std::max(2U, multiplier);
-        const int64_t prevTs = frameTimestampNs - span;
-        return prevTs + (span * static_cast<int64_t>(interpIndex + 1U)) /
-                            static_cast<int64_t>(m);
+        return assignOutputPhaseDue(outDesiredPresentNs);
     };
     for (;;) {
         FrayxelPresentJob job;
@@ -6434,7 +6578,8 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
                 int64_t desiredPresentNs = 0;
                 const auto dueAt = assignPhaseDue(&desiredPresentNs);
                 const int64_t contentTs = computeInterpContentTimestampNs(
-                    interpIndex, multiplier, job.frameTimestampNs, job.frameIntervalNs);
+                    interpIndex, multiplier, job.frameTimestampNs, job.frameIntervalNs,
+                    job.adaptivePacing, job.interpPhases);
                 if (enqueueAhbToPresenterLocked(
                         interpOutputAhbFor(*ctx, interpBuf), "interp-up",
                         job.sourceFrame, interpIndex + 1U, dueAt, contentTs,
@@ -6668,7 +6813,8 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
                     ? "real-bypass"
                     : (disabledReal ? "real-fallback" : (enqueuedInterp > 0 ? "real-pair" : "real"));
                 int64_t desiredPresentNs = 0;
-                const auto dueAt = enqueuedInterp > 0
+                const bool schedulePhase = enqueuedInterp > 0 || job.adaptivePacing;
+                const auto dueAt = schedulePhase
                     ? assignPhaseDue(&desiredPresentNs)
                     : std::chrono::steady_clock::time_point{};
                 enqueueAhbToPresenterLocked(
@@ -6806,10 +6952,18 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                     }
                     continue;
                 }
+                int64_t desiredPresentNs = 0;
+                const auto dueAt = job.adaptivePacing
+                    ? assignOutputPhaseDue(&desiredPresentNs)
+                    : std::chrono::steady_clock::time_point{};
+                const int64_t contentTs = computeInterpContentTimestampNs(
+                    i, multiplier, job.frameTimestampNs, job.frameIntervalNs,
+                    job.adaptivePacing, job.interpPhases);
                 if (enqueueAhbToPresenterLocked(
                         interpOutputAhbFor(
                             *ctx, ctx->lastInterpOutputIndex.load(std::memory_order_acquire)),
-                        "interp-up", job.sourceFrame, i + 1U)) {
+                        "interp-up", job.sourceFrame, i + 1U, dueAt, contentTs,
+                        desiredPresentNs)) {
                     enqueuedInterp += 1;
                 }
             }
@@ -6831,10 +6985,18 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
             {
                 std::lock_guard<std::mutex> lock(ctx->fxPresentMutex);
                 ctx->fxPresentJobs.push_back(FrayxelPresentJob{
-                    slot, job.validMask, job.multiplier, job.sourceFrame,
-                    job.frameTimestampNs, job.frameIntervalNs,
-                    job.bypassFramegen, true, job.logThisFrame,
-                    job.realOutputIndex});
+                    .slot = slot,
+                    .validMask = job.validMask,
+                    .multiplier = job.multiplier,
+                    .sourceFrame = job.sourceFrame,
+                    .frameTimestampNs = job.frameTimestampNs,
+                    .frameIntervalNs = job.frameIntervalNs,
+                    .bypassFramegen = job.bypassFramegen,
+                    .realReady = true,
+                    .logThisFrame = job.logThisFrame,
+                    .realOutputIndex = job.realOutputIndex,
+                    .adaptivePacing = job.adaptivePacing,
+                    .interpPhases = job.interpPhases});
             }
             ctx->fxPresentCv.notify_one();
             jobsProcessed += 1;
@@ -6855,9 +7017,14 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                 const char* tag = job.bypassFramegen
                     ? "real-bypass"
                     : (disabledReal ? "real-fallback" : (enqueuedInterp > 0 ? "real-pair" : "real"));
+                int64_t desiredPresentNs = 0;
+                const auto dueAt = job.adaptivePacing
+                    ? assignOutputPhaseDue(&desiredPresentNs)
+                    : std::chrono::steady_clock::time_point{};
                 enqueueAhbToPresenterLocked(
                     realAhb, tag, job.sourceFrame,
-                    enqueuedInterp > 0 ? job.multiplier : 0U);
+                    enqueuedInterp > 0 ? job.multiplier : 0U, dueAt,
+                    job.adaptivePacing ? job.frameTimestampNs : 0, desiredPresentNs);
             }
         }
         {
@@ -7489,7 +7656,10 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
                                 uint32_t multiplier,
                                 uint32_t outputMask,
                                 int64_t frameTimestampNs,
-                                int64_t frameIntervalNs) {
+                                int64_t frameIntervalNs,
+                                bool adaptivePacing,
+                                uint32_t interpCount,
+                                const std::array<float, FX_MAX_OUTPUTS>& interpPhases) {
     if (g_vk == nullptr || g_vk->device == VK_NULL_HANDLE ||
         ctx.fxAsyncCmds[0] == VK_NULL_HANDLE || ctx.fxAsyncCmds[1] == VK_NULL_HANDLE ||
         ctx.dsSets[0] == VK_NULL_HANDLE || ctx.dsSets[1] == VK_NULL_HANDLE ||
@@ -7708,7 +7878,17 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
     FxRtResult fxResult{};
     fxResult.structSize = sizeof(fxResult);
     int32_t recordRc = FXRT_OK;
-    {
+    if (adaptivePacing) {
+        FxRtPhases phases{};
+        phases.count = std::min<uint32_t>(interpCount, FX_MAX_OUTPUTS);
+        for (uint32_t i = 0; i < phases.count; ++i) {
+            phases.times[i] = interpPhases[i];
+        }
+        fxIn.multiplier = 0;
+        fxIn.outputMask = 0;
+        std::lock_guard<std::mutex> apiLock(ctx.fxApiMutex);
+        recordRc = fxRecordPhasesVulkan(ctx.fxStream, &fxIn, &phases, &fxResult);
+    } else {
         std::lock_guard<std::mutex> apiLock(ctx.fxApiMutex);
         recordRc = ctx.fxApi.record(ctx.fxStream, &fxIn, &fxResult);
     }
@@ -7822,6 +8002,8 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
             .submittedOk = submittedOk,
             .bypassFramegen = bypassFramegen,
             .logThisFrame = logThisFrame,
+            .adaptivePacing = adaptivePacing,
+            .interpPhases = interpPhases,
         });
     } catch (const std::exception& e) {
         // 命令已提交但无法入队交给消费线程：等待 fence、retire 并释放 slot 后回退同步。
@@ -7910,9 +8092,12 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     const bool bypassFramegen =
         shouldBypassFramegenLocked(effectiveTimestampNs, observedInputFps, logThisFrame);
 
+    const bool adaptivePtsCapable =
+        g_adaptivePtsEnabled.load(std::memory_order_acquire) &&
+        (ctx.fxCapFlags & FXRT_CAP_PHASES) != 0;
     double inputGapMs = 0.0;
     bool cadenceBreak = false;
-    if (effectiveTimestampNs > 0 && prevTimestampNs > 0 &&
+    if (!adaptivePtsCapable && effectiveTimestampNs > 0 && prevTimestampNs > 0 &&
         effectiveTimestampNs > prevTimestampNs) {
         inputGapMs = static_cast<double>(effectiveTimestampNs - prevTimestampNs) / 1'000'000.0;
         const int32_t targetFps = g_outputFrameRate.load(std::memory_order_acquire);
@@ -7979,8 +8164,27 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     // 参考 peanuts-native 的 lsfg_pacer：用信用累积按目标输出帧率分配每对输入的生成帧数，
     // 支持 60→144Hz 这类非整数倍目标帧率，同时在设备受限降频时自然退回少生成或不生成。
     const int32_t targetFpsNow = g_outputFrameRate.load(std::memory_order_acquire);
+    bool adaptivePacing = false;
+    AdaptivePtsPlan adaptivePlan{};
+    if (adaptivePtsCapable && !suppressInterp && targetFpsNow >= 30) {
+        const uint32_t maxInterps = static_cast<uint32_t>(
+            std::clamp(ctx.fxMultiplier - 1, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
+        adaptivePlan = buildAdaptivePtsPlan(
+            ctx.adaptivePtsLastNs, ctx.adaptivePtsAnchorNs,
+            ctx.adaptivePtsLastTick, ctx.adaptivePtsTargetFps,
+            effectiveTimestampNs, targetFpsNow, maxInterps);
+        adaptivePacing = true;
+        ctx.fxOutputCredit = 0.0;
+    } else if (adaptivePtsCapable) {
+        ctx.adaptivePtsLastNs = 0;
+        ctx.adaptivePtsAnchorNs = 0;
+        ctx.adaptivePtsLastTick = 0;
+        ctx.adaptivePtsTargetFps = 0;
+    }
     uint32_t generations = 0U;
-    if (!suppressInterp && configuredMultiplier >= 2U &&
+    if (adaptivePacing) {
+        generations = adaptivePlan.interpCount;
+    } else if (!suppressInterp && configuredMultiplier >= 2U &&
         targetFpsNow > 0 && ctx.fxSmoothedIntervalMs > 0.0) {
         double desiredOutputs =
             ctx.fxSmoothedIntervalMs * static_cast<double>(targetFpsNow) / 1000.0;
@@ -8011,14 +8215,15 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     const uint32_t multiplier = generations + 1U;
     const uint32_t outputMask =
         generations == 0U ? 0U : ((1U << generations) - 1U);
+    const int64_t frameIntervalNs =
+        (prevTimestampNs > 0 && effectiveTimestampNs > prevTimestampNs)
+            ? (effectiveTimestampNs - prevTimestampNs)
+            : 0;
     if (ctx.fxAsyncEnabled) {
-        const int64_t frameIntervalNs =
-            (prevTimestampNs > 0 && effectiveTimestampNs > prevTimestampNs)
-                ? (effectiveTimestampNs - prevTimestampNs)
-                : 0;
         return dispatchFrayxelAsyncLocked(
             ctx, decoderImport, logThisFrame, bypassFramegen, multiplier, outputMask,
-            effectiveTimestampNs, frameIntervalNs);
+            effectiveTimestampNs, frameIntervalNs,
+            adaptivePacing, generations, adaptivePlan.phases);
     }
     const VkImage inputImage = ctx.input0Image;
     const VkImage decoderImage = decoderImport.image;
@@ -8195,7 +8400,19 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     }
     FxRtResult fxResult{};
     fxResult.structSize = sizeof(fxResult);
-    const int32_t recordRc = ctx.fxApi.record(ctx.fxStream, &fxIn, &fxResult);
+    int32_t recordRc = FXRT_OK;
+    if (adaptivePacing) {
+        FxRtPhases phases{};
+        phases.count = std::min<uint32_t>(generations, FX_MAX_OUTPUTS);
+        for (uint32_t i = 0; i < phases.count; ++i) {
+            phases.times[i] = adaptivePlan.phases[i];
+        }
+        fxIn.multiplier = 0;
+        fxIn.outputMask = 0;
+        recordRc = fxRecordPhasesVulkan(ctx.fxStream, &fxIn, &phases, &fxResult);
+    } else {
+        recordRc = ctx.fxApi.record(ctx.fxStream, &fxIn, &fxResult);
+    }
     bool staged = false;
     uint32_t validMask = 0;
     // 将首张有效中间帧的上采样并入同一个 command buffer，省掉一次独立的
@@ -8205,7 +8422,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         staged = true;
         if (recordRc == FXRT_OK) {
             validMask = fxResult.validMask & outputMask;
-            const bool realFirst = g_presentMode.load(std::memory_order_acquire) == 1;
+            const bool realFirst = !adaptivePacing &&
+                g_presentMode.load(std::memory_order_acquire) == 1;
             if (validMask != 0U && !realFirst && !ctx.realUpscaleEnabled &&
                 !NpuUpscaler::isConfigured() &&
                 !ctx.fxDisabled.load(std::memory_order_acquire)) {
@@ -8327,11 +8545,20 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
 
     const bool fxDisabledNow = ctx.fxDisabled.load(std::memory_order_acquire);
     const bool fxUsable = !fxDisabledNow && validMask != 0;
-    const bool presentRealFirst = g_presentMode.load(std::memory_order_acquire) == 1;
+    const bool presentRealFirst = !adaptivePacing &&
+        g_presentMode.load(std::memory_order_acquire) == 1;
+    auto enqueueRealSync = [&](const char* tag, uint32_t order) {
+        int64_t desiredPresentNs = 0;
+        const auto dueAt = adaptivePacing
+            ? assignOutputPhaseDue(&desiredPresentNs)
+            : std::chrono::steady_clock::time_point{};
+        enqueueAhbToPresenterLocked(
+            ctx.realOutput.get(), tag, ctx.dispatchCount, order,
+            dueAt, adaptivePacing ? effectiveTimestampNs : 0, desiredPresentNs);
+    };
     bool realEnqueued = false;
     if (fxUsable && presentRealFirst) {
-        enqueueAhbToPresenterLocked(
-            ctx.realOutput.get(), "real-pair", ctx.dispatchCount, 0);
+        enqueueRealSync("real-pair", 0);
         realEnqueued = true;
     }
     int enqueuedInterp = 0;
@@ -8347,10 +8574,20 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             if (!upscaled) {
                 continue;
             }
+            int64_t desiredPresentNs = 0;
+            const auto dueAt = adaptivePacing
+                ? assignOutputPhaseDue(&desiredPresentNs)
+                : std::chrono::steady_clock::time_point{};
+            const int64_t contentTs = adaptivePacing
+                ? computeInterpContentTimestampNs(
+                      i, multiplier, effectiveTimestampNs, frameIntervalNs,
+                      true, adaptivePlan.phases)
+                : 0;
             const bool enqueued = enqueueAhbToPresenterLocked(
                 interpOutputAhbFor(
                     ctx, ctx.lastInterpOutputIndex.load(std::memory_order_acquire)),
-                "interp-up", ctx.dispatchCount, i + 1U);
+                "interp-up", ctx.dispatchCount, i + 1U, dueAt, contentTs,
+                desiredPresentNs);
             if (enqueued) {
                 enqueuedInterp += 1;
             }
@@ -8358,14 +8595,10 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     }
     if (enqueuedInterp == 0) {
         if (!realEnqueued) {
-            enqueueAhbToPresenterLocked(
-                ctx.realOutput.get(),
-                bypassFramegen || fxDisabledNow ? "real-bypass" : "real",
-                ctx.dispatchCount, 0);
+            enqueueRealSync(bypassFramegen || fxDisabledNow ? "real-bypass" : "real", 0);
         }
     } else if (!realEnqueued) {
-        enqueueAhbToPresenterLocked(
-            ctx.realOutput.get(), "real-pair", ctx.dispatchCount, multiplier);
+        enqueueRealSync("real-pair", multiplier);
     }
 
     const int64_t totalMs = elapsedMs(frameStart, std::chrono::steady_clock::now());

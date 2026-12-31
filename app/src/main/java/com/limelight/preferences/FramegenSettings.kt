@@ -7,6 +7,8 @@ import kotlin.math.roundToInt
 object FramegenSettings {
     const val PREF_ENABLED = "checkbox_framegen_enabled"
     const val PREF_ADAPTIVE_ENABLED = "checkbox_framegen_adaptive_enabled"
+    const val PREF_ADAPTIVE_PTS_ENABLED = "checkbox_framegen_adaptive_pts_enabled"
+    const val PREF_ADAPTIVE_TARGET_FPS = "seekbar_framegen_adaptive_target_fps"
     const val PREF_ENGINE = "list_framegen_engine"
     const val PREF_FRAYXEL_MULTIPLIER = "list_framegen_frayxel_multiplier"
     const val PREF_FRAYXEL_MODE = "list_framegen_frayxel_mode"
@@ -48,6 +50,9 @@ object FramegenSettings {
     const val OUTPUT_SCALE_200 = 200
     const val DEFAULT_OUTPUT_SCALE_PERCENT = OUTPUT_SCALE_100
     const val DEFAULT_SLOW_THRESHOLD_MS = 18
+    const val DEFAULT_ADAPTIVE_TARGET_FPS = 120
+    const val MIN_ADAPTIVE_TARGET_FPS = 30
+    const val MAX_ADAPTIVE_TARGET_FPS = 240
     const val DEFAULT_CADENCE_BREAK_MS = 60
     const val MAX_CADENCE_BREAK_MS = 240
     const val DEFAULT_PRESENT_QUEUE_MAX = 2
@@ -68,6 +73,14 @@ object FramegenSettings {
 
     fun isAdaptiveEnabled(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(PREF_ADAPTIVE_ENABLED, false)
+
+    /** 自适应非均匀插帧：按真实输入 PTS 动态计算生成数量和插值相位。 */
+    fun isAdaptivePtsEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(PREF_ADAPTIVE_PTS_ENABLED, false)
+
+    fun adaptiveTargetFps(prefs: SharedPreferences): Int =
+        prefs.getInt(PREF_ADAPTIVE_TARGET_FPS, DEFAULT_ADAPTIVE_TARGET_FPS)
+            .coerceIn(MIN_ADAPTIVE_TARGET_FPS, MAX_ADAPTIVE_TARGET_FPS)
 
     fun cadenceBreakMs(prefs: SharedPreferences): Int =
         prefs.getInt(PREF_CADENCE_BREAK_MS, DEFAULT_CADENCE_BREAK_MS)

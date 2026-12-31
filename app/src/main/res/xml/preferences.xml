@@ -313,6 +313,23 @@
             android:title="@string/title_framegen_adaptive_enabled"
             android:summary="@string/summary_framegen_adaptive_enabled"
             android:defaultValue="false" />
+        <CheckBoxPreference
+            android:key="checkbox_framegen_adaptive_pts_enabled"
+            android:title="@string/title_framegen_adaptive_pts_enabled"
+            android:summary="@string/summary_framegen_adaptive_pts_enabled"
+            android:defaultValue="false" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_framegen_adaptive_target_fps"
+            android:dialogMessage="@string/summary_framegen_adaptive_target_fps"
+            seekbar:min="30"
+            android:max="240"
+            android:defaultValue="120"
+            seekbar:step="5"
+            seekbar:keyStep="5"
+            seekbar:divisor="1"
+            android:summary="@string/summary_framegen_adaptive_target_fps"
+            android:text="fps"
+            android:title="@string/title_framegen_adaptive_target_fps" />
         <ListPreference
             android:key="list_framegen_quality_preset"
             android:title="@string/title_framegen_quality_preset"

@@ -178,6 +178,16 @@ class FramegenInterceptor {
         }
 
         @JvmStatic
+        fun configureAdaptivePts(enabled: Boolean) {
+            if (!isAvailable()) return
+            try {
+                nativeSetAdaptivePtsEnabled(enabled)
+            } catch (t: Throwable) {
+                Log.w(TAG, "failed to configure adaptive PTS frame generation", t)
+            }
+        }
+
+        @JvmStatic
         fun configureTuning(
             internalWidth: Int,
             presentMode: Int,
@@ -372,6 +382,9 @@ class FramegenInterceptor {
 
         @JvmStatic
         private external fun nativeSetOutputFrameRate(fps: Int)
+
+        @JvmStatic
+        private external fun nativeSetAdaptivePtsEnabled(enabled: Boolean)
 
         @JvmStatic
         private external fun nativeSetTuningConfig(
