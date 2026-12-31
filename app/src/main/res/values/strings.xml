@@ -1590,6 +1590,11 @@
     <string name="summary_framegen_adaptive_pts_enabled">Use real input timestamps to schedule generated frames on a uniform target-FPS grid, adapting the number and interpolation phase of frames to jittery or mismatched capture cadence (for example a 40 FPS source captured at 30 FPS). Output PTS stay uniform at the target FPS; source frames that were never captured cannot be recovered. Applies to the Frayxel engine; best with Frayxel async output enabled. Applies on next stream start.</string>
     <string name="title_framegen_adaptive_target_fps">Adaptive target FPS</string>
     <string name="summary_framegen_adaptive_target_fps">Target output FPS for adaptive non-uniform frame generation (30–240, capped at display refresh rate). The slider steps by 5 FPS; tap the FPS value to type an exact rate such as 144. At most 6× the input frame rate can be produced. Applies on next stream start.</string>
+    <string name="title_framegen_input_jitter_buffer">Input jitter buffer</string>
+    <string name="summary_framegen_input_jitter_buffer">Adds a fixed latency buffer in frame generation to absorb late input frames before triggering resync. 0 frames = lowest latency plus resync; 1 frame absorbs a single 30 ms burst with about one input frame of extra latency; 2 frames absorbs larger bursts. Applies on next stream start.</string>
+    <string name="framegen_jitter_buffer_0">Off (lowest latency + resync)</string>
+    <string name="framegen_jitter_buffer_1">1 input frame (about +33 ms)</string>
+    <string name="framegen_jitter_buffer_2">2 input frames (about +66 ms)</string>
     <string name="title_framegen_quality_preset">Frame generation quality</string>
     <string name="summary_framegen_quality_preset">Scale frame generation resolution from the stream size.</string>
     <string name="title_framegen_output_scale">Quality enhancement</string>

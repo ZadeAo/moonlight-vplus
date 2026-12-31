@@ -256,6 +256,12 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeSetAdaptivePtsEnabled(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_framegen_FramegenInterceptor_nativeSetInputJitterBuffer(
+        JNIEnv * /*env*/, jclass /* clazz */, jint frames) {
+    FramegenPipeline::setInputJitterBuffer(static_cast<int32_t>(frames));
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativeSetTuningConfig(
         JNIEnv * /*env*/, jclass /* clazz */,
         jint internalWidth, jint presentMode, jint slowLsfgThresholdMs, jint presentQueueMax,

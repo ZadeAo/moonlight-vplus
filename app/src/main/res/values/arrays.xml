@@ -641,6 +641,16 @@
         <item>fixed</item>
         <item>adaptive</item>
     </string-array>
+    <string-array name="framegen_input_jitter_buffer_names">
+        <item>@string/framegen_jitter_buffer_0</item>
+        <item>@string/framegen_jitter_buffer_1</item>
+        <item>@string/framegen_jitter_buffer_2</item>
+    </string-array>
+    <string-array name="framegen_input_jitter_buffer_values" translatable="false">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </string-array>
     <string-array name="framegen_frayxel_multiplier_names">
         <item>@string/framegen_multiplier_2x</item>
         <item>@string/framegen_multiplier_3x</item>

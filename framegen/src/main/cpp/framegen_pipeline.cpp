@@ -427,6 +427,11 @@ struct ContextResources {
     int64_t adaptivePtsAnchorNs{0};
     int64_t adaptivePtsLastTick{0};
     int32_t adaptivePtsTargetFps{0};
+    // 输入到达抖动监测（steady_clock 单调到达时钟，不依赖解码 PTS 是否体现网络晚到）。
+    int64_t adaptiveArrivalLastNs{0};
+    double adaptiveArrivalGapEmaNs{0.0};
+    int64_t adaptiveResyncCooldownUntilNs{0};
+    bool adaptiveArrivalSkipNextGap{false};
 
     // Frayxel 可选异步双槽（关闭时全部保持空/不分配，不占额外显存）。
     bool fxAsyncEnabled{false};
@@ -748,6 +753,10 @@ std::atomic<int32_t> g_frayxelMultiplier{2};
 std::atomic<int32_t> g_frayxelMode{0};
 std::atomic<bool> g_frayxelAsync{false};
 std::atomic<bool> g_adaptivePtsEnabled{false};
+std::atomic<int32_t> g_inputJitterBufferFrames{0};
+std::atomic<int64_t> g_inputJitterBufferExtraNs{0};
+std::atomic<int64_t> g_inputJitterBufferDelayNs{0};
+std::atomic<uint64_t> g_adaptiveResyncDropBeforeFrame{0};
 std::atomic<int64_t> g_activeSessionId{0};
 std::atomic<int32_t> g_upscaler{kUpscalerFsr1};
 std::atomic<bool> g_npuUpscale{false};
@@ -1495,6 +1504,8 @@ void resetOutputPhaseClock() {
 
 // 相位时钟：按目标输出帧率给出每张插帧/配对真实帧的目标展示时间，
 // 让同一输入帧产生的多张输出在时间轴上均匀铺开，而不是集中突发上屏。
+// 可选的输入抖动缓冲会先在起始/重建时预置 extraLead，使输出时间轴整体后移，
+// 用来吸收一定范围内的输入晚到而不必立即触发重同步。
 std::chrono::steady_clock::time_point assignOutputPhaseDue(int64_t* outDesiredPresentNs) {
     std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
     if (outDesiredPresentNs != nullptr) {
@@ -1509,6 +1520,8 @@ std::chrono::steady_clock::time_point assignOutputPhaseDue(int64_t* outDesiredPr
     if (interval <= std::chrono::nanoseconds::zero()) {
         return {};
     }
+    const int64_t extraLeadNs =
+        std::max<int64_t>(0, g_inputJitterBufferExtraNs.load(std::memory_order_acquire));
     const auto now = std::chrono::steady_clock::now();
     const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
         now.time_since_epoch()).count();
@@ -1559,16 +1572,16 @@ std::chrono::steady_clock::time_point assignOutputPhaseDue(int64_t* outDesiredPr
         surfaceDirect ? surfaceControlApplyLeadNs() : (intervalNs / 4);
     const int64_t minPostNs = nowNs + leadNs;
     if (g_outputPhaseNominalPostNs <= 0) {
-        g_outputPhaseNominalPostNs = minPostNs;
+        g_outputPhaseNominalPostNs = minPostNs + extraLeadNs;
     } else {
         g_outputPhaseNominalPostNs += intervalNs;
     }
     if (g_outputPhaseNominalPostNs < minPostNs - intervalNs) {
-        g_outputPhaseNominalPostNs = minPostNs;
+        g_outputPhaseNominalPostNs = minPostNs + extraLeadNs;
     }
-    const int64_t maxAheadNs = nowNs + intervalNs * 3;
+    const int64_t maxAheadNs = nowNs + intervalNs * 3 + extraLeadNs;
     if (g_outputPhaseNominalPostNs > maxAheadNs) {
-        g_outputPhaseNominalPostNs = minPostNs;
+        g_outputPhaseNominalPostNs = minPostNs + extraLeadNs;
     }
     auto nearestGridNs = [&](int64_t targetNs) -> int64_t {
         const int64_t rel = targetNs - lastVsync;
@@ -1595,8 +1608,8 @@ std::chrono::steady_clock::time_point assignOutputPhaseDue(int64_t* outDesiredPr
         boundaryNs <= g_outputPhaseLastBoundaryNs) {
         boundaryNs = g_outputPhaseLastBoundaryNs + vsyncPeriod;
     }
-    if (boundaryNs > nowNs + intervalNs * 3 + vsyncPeriod) {
-        g_outputPhaseNominalPostNs = minPostNs;
+    if (boundaryNs > nowNs + intervalNs * 3 + vsyncPeriod + extraLeadNs) {
+        g_outputPhaseNominalPostNs = minPostNs + extraLeadNs;
         boundaryNs = ceilGridNs(minBoundaryNs);
         if (g_outputPhaseLastBoundaryNs > 0 &&
             boundaryNs <= g_outputPhaseLastBoundaryNs) {
@@ -1614,6 +1627,25 @@ std::chrono::steady_clock::time_point assignOutputPhaseDue(int64_t* outDesiredPr
     return std::chrono::steady_clock::time_point(
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::nanoseconds(chosenPostNs)));
+}
+
+// 估算当前输出相位时钟相对稳态的积压量（纳秒）。用于重同步判定：
+// 只在输出排期已经明显超出正常提前量时触发，避免小抖动频繁丢插帧。
+int64_t outputPhaseBacklogExcessNs(int64_t nowNs,
+                                   int64_t extraLeadNs,
+                                   int32_t targetFps,
+                                   int64_t intervalNs) {
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    if (g_outputPhaseLastBoundaryNs <= 0) {
+        return 0;
+    }
+    const int64_t vsyncPeriod = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    const int64_t leadNs = (vsyncPeriod >= 3'000'000LL && vsyncPeriod <= 25'000'000LL)
+        ? vsyncPeriod
+        : (intervalNs / 4);
+    const int64_t steadySlackNs = extraLeadNs + leadNs + intervalNs;
+    return std::max<int64_t>(
+        0, g_outputPhaseLastBoundaryNs - nowNs - steadySlackNs);
 }
 
 using VsPost64Fn = void (*)(void*, void (*)(int64_t, void*), void*);
@@ -4760,6 +4792,8 @@ void reset(int64_t sessionId) {
     g_contextBootState.store(ContextBootState::kUninitialized, std::memory_order_release);
     g_adaptive = AdaptiveFramegenState{};
     g_adaptiveAppliedReset = g_adaptiveResetRequest.load(std::memory_order_acquire);
+    g_adaptiveResyncDropBeforeFrame.store(0, std::memory_order_release);
+    resetOutputPhaseClock();
     {
         std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
         if (g_outputWindow != nullptr) {
@@ -4872,6 +4906,19 @@ void setAdaptivePtsEnabled(bool enabled) {
         resetOutputPhaseClock();
         LOGI("stage3.3d: adaptive PTS frame generation %d -> %d (effective on next bootstrap)",
              static_cast<int>(prev), static_cast<int>(enabled));
+    }
+}
+
+void setInputJitterBuffer(int32_t frames) {
+    const int32_t clamped = std::clamp(frames, 0, 2);
+    const int32_t prev =
+        g_inputJitterBufferFrames.exchange(clamped, std::memory_order_acq_rel);
+    if (prev != clamped) {
+        g_inputJitterBufferExtraNs.store(0, std::memory_order_release);
+        g_inputJitterBufferDelayNs.store(0, std::memory_order_release);
+        resetOutputPhaseClock();
+        LOGI("stage3.3d: frame generation input jitter buffer %d -> %d frames",
+             prev, clamped);
     }
 }
 
@@ -6568,7 +6615,9 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
         const auto jobStart = std::chrono::steady_clock::now();
         int enqueuedInterp = 0;
         const bool disabledNow = ctx->fxDisabled.load(std::memory_order_acquire);
-        if (!job.bypassFramegen && job.validMask != 0U && !disabledNow) {
+        const bool staleJob =
+            job.sourceFrame < g_adaptiveResyncDropBeforeFrame.load(std::memory_order_acquire);
+        if (!staleJob && !job.bypassFramegen && job.validMask != 0U && !disabledNow) {
             const uint32_t multiplier = std::max(2U, job.multiplier);
             const uint32_t generationCapacity = static_cast<uint32_t>(
                 std::clamp(ctx->fxMultiplier - 1, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
@@ -6804,7 +6853,7 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
                 pending.pop_front();
             }
         }
-        if (job.realReady) {
+        if (job.realReady && !staleJob) {
             AHardwareBuffer* realAhb =
                 realOutputAhbFor(*ctx, job.realOutputIndex);
             if (realAhb != nullptr) {
@@ -6923,10 +6972,12 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
         }
         stopping = stopping || ctx->fxAsyncStop.load(std::memory_order_acquire);
         const bool disabledNow = ctx->fxDisabled.load(std::memory_order_acquire);
+        const bool staleJob =
+            job.sourceFrame < g_adaptiveResyncDropBeforeFrame.load(std::memory_order_acquire);
         const bool npuAsync = NpuUpscaler::isConfigured() &&
             ctx->fxPresentReady.load(std::memory_order_acquire);
         int enqueuedInterp = 0;
-        if (!npuAsync && fenceOk && !stopping && !disabledNow && job.validMask != 0U) {
+        if (!staleJob && !npuAsync && fenceOk && !stopping && !disabledNow && job.validMask != 0U) {
             const uint32_t multiplier = std::max(2U, job.multiplier);
             const uint32_t generationCapacity = static_cast<uint32_t>(
                 std::clamp(ctx->fxMultiplier - 1, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
@@ -7010,7 +7061,7 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
             }
             continue;
         }
-        if (fenceOk && !stopping && realFrameReady) {
+        if (fenceOk && !stopping && realFrameReady && !staleJob) {
             AHardwareBuffer* realAhb = realOutputAhbFor(*ctx, job.realOutputIndex);
             if (realAhb != nullptr) {
                 const bool disabledReal = ctx->fxDisabled.load(std::memory_order_acquire);
@@ -8164,6 +8215,95 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     // 参考 peanuts-native 的 lsfg_pacer：用信用累积按目标输出帧率分配每对输入的生成帧数，
     // 支持 60→144Hz 这类非整数倍目标帧率，同时在设备受限降频时自然退回少生成或不生成。
     const int32_t targetFpsNow = g_outputFrameRate.load(std::memory_order_acquire);
+    const int64_t arrivalNowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        frameStart.time_since_epoch()).count();
+    const int32_t bufferFrames = std::clamp(
+        g_inputJitterBufferFrames.load(std::memory_order_acquire), 0, 2);
+    const int64_t targetPeriodNs = targetFpsNow >= 30
+        ? std::max<int64_t>(1, 1'000'000'000LL / std::clamp(targetFpsNow, 30, 240))
+        : 0;
+    int64_t inputIntervalNs = ctx.fxSmoothedIntervalMs > 1.0
+        ? static_cast<int64_t>(std::llround(ctx.fxSmoothedIntervalMs * 1'000'000.0))
+        : 33'333'333LL;
+    inputIntervalNs = std::clamp<int64_t>(inputIntervalNs, 4'000'000LL, 100'000'000LL);
+    const int64_t bufferDelayNs =
+        bufferFrames > 0 ? static_cast<int64_t>(bufferFrames) * inputIntervalNs : 0;
+    int64_t extraLeadNs = 0;
+    if (bufferFrames > 0 && targetPeriodNs > 0) {
+        const int32_t slotsPerInput = std::clamp(
+            static_cast<int32_t>(std::llround(
+                static_cast<double>(inputIntervalNs) / static_cast<double>(targetPeriodNs))),
+            1, 6);
+        extraLeadNs = bufferDelayNs + static_cast<int64_t>(slotsPerInput) * targetPeriodNs;
+    }
+    g_inputJitterBufferDelayNs.store(bufferDelayNs, std::memory_order_release);
+    g_inputJitterBufferExtraNs.store(extraLeadNs, std::memory_order_release);
+
+    bool adaptiveResync = false;
+    const char* resyncReason = "";
+    if (adaptivePtsCapable && !suppressInterp && targetFpsNow >= 30) {
+        const int64_t arrivalGapNs =
+            (ctx.adaptiveArrivalLastNs > 0 && arrivalNowNs > ctx.adaptiveArrivalLastNs)
+                ? (arrivalNowNs - ctx.adaptiveArrivalLastNs)
+                : 0;
+        if (ctx.adaptiveArrivalGapEmaNs <= 0.0) {
+            ctx.adaptiveArrivalGapEmaNs = static_cast<double>(inputIntervalNs);
+        }
+        const int64_t emaGapNs = std::max<int64_t>(
+            4'000'000LL,
+            static_cast<int64_t>(std::llround(ctx.adaptiveArrivalGapEmaNs)));
+        const int64_t excessGapNs = std::max<int64_t>(0, arrivalGapNs - emaGapNs);
+        const int64_t gapBudgetNs = bufferDelayNs +
+            std::max<int64_t>(2 * targetPeriodNs, emaGapNs * 3 / 4);
+        const int64_t hardGapNs = std::max<int64_t>(250'000'000LL, emaGapNs * 4);
+        const int64_t backlogExcessNs = outputPhaseBacklogExcessNs(
+            arrivalNowNs, extraLeadNs, targetFpsNow, targetPeriodNs);
+        const int64_t backlogBudgetNs = 2 * targetPeriodNs;
+        const bool cooldownOk = arrivalNowNs >= ctx.adaptiveResyncCooldownUntilNs;
+        if (excessGapNs > gapBudgetNs && cooldownOk) {
+            adaptiveResync = true;
+            resyncReason = "arrival-gap";
+        } else if (backlogExcessNs > backlogBudgetNs && cooldownOk) {
+            adaptiveResync = true;
+            resyncReason = "output-backlog";
+        } else if (arrivalGapNs > hardGapNs) {
+            adaptiveResync = true;
+            resyncReason = "hard-gap";
+        }
+        if (adaptiveResync) {
+            ctx.adaptiveArrivalSkipNextGap = true;
+            ctx.adaptiveResyncCooldownUntilNs = arrivalNowNs + 400'000'000LL;
+            clearPresenterQueue("adaptive-resync");
+            g_adaptiveResyncDropBeforeFrame.store(
+                ctx.dispatchCount + 1, std::memory_order_release);
+            ctx.adaptivePtsLastNs = 0;
+            ctx.adaptivePtsAnchorNs = 0;
+            ctx.adaptivePtsLastTick = 0;
+            ctx.adaptivePtsTargetFps = 0;
+            resetOutputPhaseClock();
+            LOGW("Frayxel adaptive resync reason=%s gap=%.2fms ema=%.2fms excess=%.2fms "
+                 "budget=%.2fms backlog=%.2fms buffer=%d",
+                 resyncReason,
+                 static_cast<double>(arrivalGapNs) / 1'000'000.0,
+                 static_cast<double>(emaGapNs) / 1'000'000.0,
+                 static_cast<double>(excessGapNs) / 1'000'000.0,
+                 static_cast<double>(gapBudgetNs) / 1'000'000.0,
+                 static_cast<double>(backlogExcessNs) / 1'000'000.0,
+                 bufferFrames);
+        } else if (ctx.adaptiveArrivalSkipNextGap) {
+            ctx.adaptiveArrivalSkipNextGap = false;
+        } else if (arrivalGapNs > 1'000'000LL && arrivalGapNs < 250'000'000LL) {
+            ctx.adaptiveArrivalGapEmaNs =
+                ctx.adaptiveArrivalGapEmaNs * 0.8 +
+                static_cast<double>(arrivalGapNs) * 0.2;
+        }
+        ctx.adaptiveArrivalLastNs = arrivalNowNs;
+    } else {
+        ctx.adaptiveArrivalLastNs = 0;
+        ctx.adaptiveArrivalGapEmaNs = 0.0;
+        ctx.adaptiveArrivalSkipNextGap = false;
+    }
+
     bool adaptivePacing = false;
     AdaptivePtsPlan adaptivePlan{};
     if (adaptivePtsCapable && !suppressInterp && targetFpsNow >= 30) {

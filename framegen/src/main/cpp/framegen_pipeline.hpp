@@ -46,6 +46,7 @@ void setOutputScalePercent(int32_t percent);
 void setHdrMode(int32_t mode, bool fullRange);
 void setOutputFrameRate(int32_t fps);
 void setAdaptivePtsEnabled(bool enabled);
+void setInputJitterBuffer(int32_t frames);
 void setTuningConfig(int32_t internalWidth,
                      int32_t presentMode,
                      int32_t slowLsfgThresholdMs,

@@ -22,6 +22,7 @@ data class FramegenRuntimeConfig(
     val inputHdrFullRange: Boolean,
     val adaptiveEnabled: Boolean,
     val adaptivePtsEnabled: Boolean,
+    val inputJitterBufferFrames: Int,
     val allowAdaptiveWithoutDoubling: Boolean,
     val internalWidth: Int,
     val outputScalePercent: Int,
@@ -171,6 +172,11 @@ object FramegenRuntimePlanner {
             inputHdrFullRange = inputHdrEnabled && inputHdrFullRange,
             adaptiveEnabled = adaptiveEnabled,
             adaptivePtsEnabled = adaptivePtsEnabled,
+            inputJitterBufferFrames = if (isFrayxel) {
+                FramegenSettings.inputJitterBufferFrames(prefs)
+            } else {
+                0
+            },
             allowAdaptiveWithoutDoubling = (adaptiveEnabled || adaptivePtsEnabled) && !regularEnabled,
             internalWidth = FramegenSettings.resolveInternalWidth(prefs, width),
             outputScalePercent = FramegenSettings.outputScalePercent(prefs),

@@ -531,6 +531,11 @@
     <string name="summary_framegen_adaptive_pts_enabled">依真實輸入影格時間戳在目標影格率網格上動態計算每影格生成數量與插值相位，自動適配非均勻的擷取/傳輸節奏（例如原始畫面 40 FPS、擷取或傳輸為 30 FPS）。輸出的插幀時間戳會盡量保持均勻；未被擷取到的來源影格無法還原。僅 Frayxel 引擎支援，建議同時開啟 Frayxel 非同步雙槽輸出。下次串流生效。</string>
     <string name="title_framegen_adaptive_target_fps">自適應目標影格率</string>
     <string name="summary_framegen_adaptive_target_fps">自適應模式希望達到的目標輸出影格率（30–240，超過螢幕更新率時按更新率封頂）。滑動條步進為 5 FPS，點擊影格率數值可直接輸入精確影格率（如 144）。每個輸入影格最多生成 6 倍輸出。下次串流生效。</string>
+    <string name="title_framegen_input_jitter_buffer">輸入抖動緩衝</string>
+    <string name="summary_framegen_input_jitter_buffer">在插幀側增加固定延遲緩衝，吸收輸入影格晚到、減少頻發重同步。0 影格＝最低延遲並依賴重同步；1 影格可吸收約 30ms 突發，代價約 1 個輸入影格延遲；2 影格可吸收更大突發。下次串流生效。</string>
+    <string name="framegen_jitter_buffer_0">關閉（最低延遲 + 重同步）</string>
+    <string name="framegen_jitter_buffer_1">1 個輸入影格（約 +33ms）</string>
+    <string name="framegen_jitter_buffer_2">2 個輸入影格（約 +66ms）</string>
     <string name="title_framegen_quality_preset">插幀畫質</string>
     <string name="summary_framegen_quality_preset">按串流解析度比例縮放插幀渲染解析度。</string>
     <string name="title_framegen_output_scale">畫質增強</string>

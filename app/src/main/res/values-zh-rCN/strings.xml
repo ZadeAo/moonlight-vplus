@@ -1832,6 +1832,11 @@
     <string name="summary_framegen_adaptive_pts_enabled">按真实输入帧时间戳在目标帧率网格上动态计算每帧生成数量和插值相位，自动适配非均匀的采集/传输节奏（例如原始画面 40 FPS、采集或传输为 30 FPS）。输出的插帧时间戳会尽量保持均匀；未被采集到的源帧无法恢复。仅 Frayxel 引擎支持，建议同时开启 Frayxel 异步双槽输出。下次串流生效。</string>
     <string name="title_framegen_adaptive_target_fps">自适应目标帧率</string>
     <string name="summary_framegen_adaptive_target_fps">自适应模式希望达到的目标输出帧率（30–240，超过屏幕刷新率时按刷新率封顶）。滑动条步进为 5 FPS，点击帧率数值可直接输入精确帧率（如 144）。每个输入帧最多生成 6 倍输出。下次串流生效。</string>
+    <string name="title_framegen_input_jitter_buffer">输入抖动缓冲</string>
+    <string name="summary_framegen_input_jitter_buffer">在插帧侧增加固定延迟缓冲，用来吸收输入帧晚到、减少频发重同步。0 帧＝最低延迟并依赖重同步；1 帧可吸收约 30ms 突发，代价约 1 个输入帧延迟；2 帧可吸收更大突发。下次串流生效。</string>
+    <string name="framegen_jitter_buffer_0">关闭（最低延迟 + 重同步）</string>
+    <string name="framegen_jitter_buffer_1">1 个输入帧（约 +33ms）</string>
+    <string name="framegen_jitter_buffer_2">2 个输入帧（约 +66ms）</string>
     <string name="title_framegen_quality_preset">插帧画质</string>
     <string name="summary_framegen_quality_preset">按串流分辨率比例缩放插帧渲染分辨率。</string>
     <string name="title_framegen_output_scale">画质增强</string>

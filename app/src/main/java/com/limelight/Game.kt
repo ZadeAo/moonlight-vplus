@@ -3646,6 +3646,7 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         FramegenInterceptor.configureHdrMode(config.inputHdrMode, config.inputHdrFullRange)
         FramegenInterceptor.configureOutputFrameRate(config.presentationFps)
         FramegenInterceptor.configureAdaptivePts(config.adaptivePtsEnabled)
+        FramegenInterceptor.configureInputJitterBuffer(config.inputJitterBufferFrames)
         FramegenInterceptor.configureTuning(
             config.internalWidth,
             config.presentMode,

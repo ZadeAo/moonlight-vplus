@@ -10,6 +10,7 @@ object FramegenSettings {
     const val PREF_RATE_MODE = "list_framegen_rate_mode"
     const val PREF_ADAPTIVE_PTS_ENABLED = "checkbox_framegen_adaptive_pts_enabled"
     const val PREF_ADAPTIVE_TARGET_FPS = "seekbar_framegen_adaptive_target_fps"
+    const val PREF_INPUT_JITTER_BUFFER = "list_framegen_input_jitter_buffer"
     const val PREF_ENGINE = "list_framegen_engine"
     const val PREF_FRAYXEL_MULTIPLIER = "list_framegen_frayxel_multiplier"
     const val PREF_FRAYXEL_MODE = "list_framegen_frayxel_mode"
@@ -106,6 +107,13 @@ object FramegenSettings {
     fun adaptiveTargetFps(prefs: SharedPreferences): Int =
         prefs.getInt(PREF_ADAPTIVE_TARGET_FPS, DEFAULT_ADAPTIVE_TARGET_FPS)
             .coerceIn(MIN_ADAPTIVE_TARGET_FPS, MAX_ADAPTIVE_TARGET_FPS)
+
+    /** 帧生成输入抖动缓冲：0=最低延迟+重同步，1/2=额外缓冲 1/2 个输入帧。 */
+    fun inputJitterBufferFrames(prefs: SharedPreferences): Int =
+        prefs.getString(PREF_INPUT_JITTER_BUFFER, null)
+            ?.toIntOrNull()
+            ?.coerceIn(0, 2)
+            ?: 0
 
     fun cadenceBreakMs(prefs: SharedPreferences): Int =
         prefs.getInt(PREF_CADENCE_BREAK_MS, DEFAULT_CADENCE_BREAK_MS)

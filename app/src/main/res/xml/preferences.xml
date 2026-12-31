@@ -307,6 +307,13 @@
             android:text="fps"
             android:title="@string/title_framegen_adaptive_target_fps" />
         <ListPreference
+            android:key="list_framegen_input_jitter_buffer"
+            android:title="@string/title_framegen_input_jitter_buffer"
+            android:summary="@string/summary_framegen_input_jitter_buffer"
+            android:entries="@array/framegen_input_jitter_buffer_names"
+            android:entryValues="@array/framegen_input_jitter_buffer_values"
+            android:defaultValue="0" />
+        <ListPreference
             android:key="list_framegen_frayxel_mode"
             android:title="@string/title_framegen_frayxel_mode"
             android:summary="@string/summary_framegen_frayxel_mode"

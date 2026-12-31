@@ -188,6 +188,16 @@ class FramegenInterceptor {
         }
 
         @JvmStatic
+        fun configureInputJitterBuffer(frames: Int) {
+            if (!isAvailable()) return
+            try {
+                nativeSetInputJitterBuffer(frames.coerceIn(0, 2))
+            } catch (t: Throwable) {
+                Log.w(TAG, "failed to configure input jitter buffer", t)
+            }
+        }
+
+        @JvmStatic
         fun configureTuning(
             internalWidth: Int,
             presentMode: Int,
@@ -385,6 +395,9 @@ class FramegenInterceptor {
 
         @JvmStatic
         private external fun nativeSetAdaptivePtsEnabled(enabled: Boolean)
+
+        @JvmStatic
+        private external fun nativeSetInputJitterBuffer(frames: Int)
 
         @JvmStatic
         private external fun nativeSetTuningConfig(
