@@ -1779,6 +1779,12 @@ int64_t currentOutputPtsLateShiftNs() {
     std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
     return g_outputPtsLateShiftNs;
 }
+
+// 锚点本身的基础偏移（不含迟到平移累计量），用于按真实内容前瞻限制节奏延迟/平移预算。
+int64_t currentOutputPtsAnchorOffsetNs() {
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    return g_outputPtsBaseOffsetNs - g_outputPtsLateShiftNs;
+}
 int64_t g_outputPtsLastContentNs{0};
 
 void resetOutputPhaseClockInternal(bool preservePtsAnchor) {
@@ -1955,19 +1961,9 @@ void anchorOutputPtsClock(int64_t inputPtsNs,
         return;
     }
     std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
-    const uint64_t phaseGeneration =
-        g_presentPhaseGeneration.load(std::memory_order_acquire);
-    if (phaseGeneration != g_outputPhaseAppliedGeneration) {
-        g_outputPhaseAppliedGeneration = phaseGeneration;
-        g_outputPhaseNominalPostNs = 0;
-        g_outputPhaseLastBoundaryNs = 0;
-        g_outputPhaseNextAt = {};
-        g_outputPtsAnchored = false;
-        g_outputPtsBaseOffsetNs = 0;
-        g_outputPtsLateShiftNs = 0;
-        g_outputPtsLastBoundaryNs = 0;
-        g_outputPtsLastContentNs = 0;
-    }
+    // PTS 锚点只在 resetOutputPhaseClock()/invalidateOutputPtsAnchor() 时显式清除，
+    // 不随 cadence break 清队列而重建：断档后的首帧往往晚到，若重建锚点会把一次性
+    // 到达滞后永久写进 baseOffset，抬高整段会话的显示前瞻并挤占 realOutput 槽位。
     if (g_outputPtsAnchored) {
         return;
     }
@@ -2032,16 +2028,6 @@ bool assignOutputPtsSlotDue(int64_t contentTimestampNs,
         return false;
     }
     std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
-    const uint64_t phaseGeneration =
-        g_presentPhaseGeneration.load(std::memory_order_acquire);
-    if (phaseGeneration != g_outputPhaseAppliedGeneration) {
-        g_outputPtsAnchored = false;
-        g_outputPtsBaseOffsetNs = 0;
-        g_outputPtsLateShiftNs = 0;
-        g_outputPtsLastBoundaryNs = 0;
-        g_outputPtsLastContentNs = 0;
-        return false;
-    }
     const int64_t lastVsync = g_vsyncLastNs.load(std::memory_order_acquire);
     const int64_t vsyncPeriod = g_vsyncPeriodNs.load(std::memory_order_acquire);
     const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2620,6 +2606,80 @@ void releasePresentFrame(PresentFrame& frame) {
     }
 }
 
+// 延迟释放 AHB 租约：ASurfaceTransaction 的 OnComplete 在 buffer 被 SF 接管/latch 时
+// 即可能回调，早于显示扫描窗口 [latch, latch+vsync] 结束。若此时立刻允许生产者复用该 AHB，
+// 在突发/迟到平移把池占满时会把正在扫描的 buffer 覆盖写，产生重影（1.19 的池安全预算只是
+// 间接规避）。所有已提交 SurfaceControl 事务的 PresentFrame 改为在回调后再多保留一个 vsync
+// 才释放租约，保证复用一定发生在扫描结束之后。
+struct DeferredPresentReleaseState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::pair<int64_t, PresentFrame>> queue;
+    bool started{false};
+    std::thread thread;
+
+    void run() {
+        for (;;) {
+            PresentFrame frame;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                for (;;) {
+                    if (queue.empty()) {
+                        cv.wait(lock);
+                        continue;
+                    }
+                    size_t best = 0;
+                    for (size_t i = 1; i < queue.size(); ++i) {
+                        if (queue[i].first < queue[best].first) {
+                            best = i;
+                        }
+                    }
+                    const int64_t nowNs =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                    if (queue[best].first <= nowNs) {
+                        frame = std::move(queue[best].second);
+                        queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(best));
+                        break;
+                    }
+                    cv.wait_until(lock,
+                                  std::chrono::steady_clock::time_point(
+                                      std::chrono::steady_clock::duration(
+                                          std::chrono::nanoseconds(queue[best].first))));
+                }
+            }
+            releasePresentFrame(frame);
+        }
+    }
+};
+
+DeferredPresentReleaseState& deferredPresentReleaseState() {
+    // 故意在堆上长期存活：进程退出时仍有 SF OnComplete/延迟释放回调在途，避免静态析构顺序问题。
+    static DeferredPresentReleaseState* state = new DeferredPresentReleaseState();
+    return *state;
+}
+
+void releasePresentFrameAfterScanWindow(PresentFrame&& frame) {
+    int64_t vsyncPeriodNs = g_vsyncPeriodNs.load(std::memory_order_acquire);
+    if (vsyncPeriodNs < 3'000'000LL || vsyncPeriodNs > 25'000'000LL) {
+        vsyncPeriodNs = 8'333'333LL;
+    }
+    const int64_t releaseAtNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count() + vsyncPeriodNs;
+    auto& state = deferredPresentReleaseState();
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (!state.started) {
+            state.started = true;
+            state.thread = std::thread([&state]() { state.run(); });
+            state.thread.detach();
+        }
+        state.queue.emplace_back(releaseAtNs, std::move(frame));
+    }
+    state.cv.notify_one();
+}
+
 void releaseLastPresentedFrameLocked() {
     if (g_lastPresentedFrame.window != nullptr) {
         ANativeWindow_release(g_lastPresentedFrame.window);
@@ -2957,7 +3017,7 @@ void onSurfaceTransactionComplete(void* context, ASurfaceTransactionStats* stats
     if (g_presenterEpoch.load(std::memory_order_acquire) == entry.epoch) {
         recordPresentedFrame(entry.frame, 0);
     }
-    releasePresentFrame(entry.frame);
+    releasePresentFrameAfterScanWindow(std::move(entry.frame));
 }
 
 // 同槽位丢弃旧帧：ASurfaceControl 直通路径新帧提交前，释放已提交到同一
@@ -2985,7 +3045,8 @@ void dropPendingSurfaceSlot(int64_t slotNs, uint64_t newSourceFrame) {
         return;
     }
     for (auto& frame : dropped) {
-        releasePresentFrame(frame);
+        // 该事务已提交给 SF（可能刚 latch），同样延迟一个 vsync 再释放租约。
+        releasePresentFrameAfterScanWindow(std::move(frame));
     }
     g_statsPresenterDrops.fetch_add(dropped.size(), std::memory_order_relaxed);
     static std::atomic<uint64_t> s_slotDrops{0};
@@ -9384,6 +9445,15 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         g_statsMode.store(kModeCatchup, std::memory_order_release);
     }
 
+    // 异步提交失败（slot busy / realOutput 全忙丢帧）时回滚网格与上一帧时间戳，
+    // 否则被丢弃的帧仍推进了网格 tick 和 lastTimestampNs：下一帧的 Frayxel 相位会按
+    // “只隔 1 帧”计算，但 Frayxel 实际拿到的是跨越 2 帧的输入，插帧位置错位表现为拖影。
+    const int64_t savedGridLastNs = ctx.adaptivePtsLastNs;
+    const int64_t savedGridAnchorNs = ctx.adaptivePtsAnchorNs;
+    const int64_t savedGridLastTick = ctx.adaptivePtsLastTick;
+    const int32_t savedGridTargetFps = ctx.adaptivePtsTargetFps;
+    const double savedOutputCredit = ctx.fxOutputCredit;
+
     bool adaptiveResync = false;
     const char* resyncReason = "";
     if (adaptivePtsCapable && !suppressInterp && targetFpsNow >= 30) {
@@ -9400,8 +9470,13 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             4'000'000LL,
             static_cast<int64_t>(std::llround(ctx.adaptiveContentGapEmaNs)));
         const int64_t excessGapNs = std::max<int64_t>(0, contentGapNs - emaGapNs);
-        const int64_t gapBudgetNs = pacingDelayNs +
-            std::max<int64_t>(2 * targetPeriodNs, emaGapNs * 3 / 4);
+        // 内容间隔容差与节奏延迟无关（旧公式把 pacingDelay 加进 gapBudget，导致 d0 预算只有
+        // 18.75ms：40fps 丢一帧 gap=50ms、excess=25ms 就频繁 content-gap resync；d1/d2 反而
+        // 因为延迟数值大而碰巧容忍）。单帧丢失由统一网格的插帧填充即可，不应清队列重锚；
+        // 这里允许约 2.5×正常输入间隔的 gap（40fps 下 62.5ms，可容忍 1 帧丢失及时间戳抖动），
+        // 连续丢 2 帧（75ms）或更长断档才走 resync 抑制跨大间隔的插帧。
+        const int64_t gapBudgetNs = std::max<int64_t>(
+            2 * targetPeriodNs, emaGapNs * 5 / 2);
         const int64_t hardGapNs = std::max<int64_t>(250'000'000LL, emaGapNs * 4);
         const int64_t outPeriodForBudgetNs =
             targetPeriodNs > 0 ? targetPeriodNs : 8'333'333LL;
@@ -9435,6 +9510,17 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             adaptiveResync = true;
             resyncReason = "hard-content-gap";
         }
+        // EMA 用鲁棒更新：接近正常 cadence 的变化（含 fps 缓慢切换）按 0.2 跟踪；
+        // 丢帧造成的 2×/3× 离群 gap 只用 0.05 慢速吸收，避免偶发丢帧把 ema 拉大后
+        // 让后续真正的大断档更难触发 resync；即使本帧 resync 也继续学习真实内容节奏。
+        if (contentGapNs > 1'000'000LL && contentGapNs < 250'000'000LL) {
+            const double ratio =
+                static_cast<double>(contentGapNs) / static_cast<double>(emaGapNs);
+            const double alpha = (ratio > 1.5 || ratio < 0.67) ? 0.05 : 0.2;
+            ctx.adaptiveContentGapEmaNs =
+                ctx.adaptiveContentGapEmaNs * (1.0 - alpha) +
+                static_cast<double>(contentGapNs) * alpha;
+        }
         if (adaptiveResync) {
             ctx.adaptiveResyncCooldownUntilNs = arrivalNowNs + 400'000'000LL;
             clearPresenterQueue("adaptive-resync");
@@ -9455,10 +9541,6 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
                  static_cast<double>(backlogExcessNs) / 1'000'000.0,
                  bufferFrames,
                  static_cast<double>(pacingDelayNs) / 1'000'000.0);
-        } else if (contentGapNs > 1'000'000LL && contentGapNs < 250'000'000LL) {
-            ctx.adaptiveContentGapEmaNs =
-                ctx.adaptiveContentGapEmaNs * 0.8 +
-                static_cast<double>(contentGapNs) * 0.2;
         }
     } else {
         ctx.adaptiveContentGapEmaNs = 0.0;
@@ -9608,11 +9690,26 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         static_cast<int64_t>(interpCap) * outPeriodNs;
     const int64_t realCycleNs =
         static_cast<int64_t>(realCap) * inputIntervalNs;
-    const int64_t realHeadroomNs =
-        std::max<int64_t>(0, realCycleNs - baseRealLeadNs - leadMarginNs);
-    const int64_t interpHeadroomNs =
-        std::max<int64_t>(0, interpCycleNs - baseInterpLeadNs - leadMarginNs);
-    const int64_t maxSafeDelayNs = std::min(realHeadroomNs, interpHeadroomNs);
+    // 输出前瞻预算必须按“锚点实际内容前瞻 + 节奏延迟 + 迟到平移”整体计算：
+    // 旧逻辑只扣了固定 baseLead，锚点带有 burstLead/取整/允许的小到达差时会低估真实前瞻，
+    // 弱网多次迟到平移把池占满后，所有槽位都被显示租约占住，下一次写入只能复用刚 latch 的
+    // buffer（扫描期覆盖风险）。这里按最大池容量预留安全余量：
+    // - interp 池预留 1 个输出周期（当前在生产/等待租约的下一帧）
+    // - real 池预留 2 个输入周期（异步在途 job + 延迟一个 vsync 释放的扫描保护租约）
+    const int64_t interpMaxContentLeadNs =
+        std::max<int64_t>(0, interpCycleNs - outPeriodNs);
+    const int64_t realMaxContentLeadNs =
+        std::max<int64_t>(0, realCycleNs - 2 * inputIntervalNs);
+    const int64_t maxContentLeadNs =
+        std::min(interpMaxContentLeadNs, realMaxContentLeadNs);
+    const int64_t anchorOffsetNs = currentOutputPtsAnchorOffsetNs();
+    const int64_t legacyHeadroomNs = std::min(
+        std::max<int64_t>(0, realCycleNs - baseRealLeadNs - leadMarginNs),
+        std::max<int64_t>(0, interpCycleNs - baseInterpLeadNs - leadMarginNs));
+    const int64_t maxSafeDelayNs = std::clamp<int64_t>(
+        std::min(legacyHeadroomNs,
+                 std::max<int64_t>(0, maxContentLeadNs - anchorOffsetNs)),
+        0, legacyHeadroomNs);
     g_outputPoolBaseInterpLeadNs.store(
         baseInterpLeadNs + leadMarginNs, std::memory_order_release);
     g_outputPoolOutPeriodNs.store(outPeriodNs, std::memory_order_release);
@@ -9657,14 +9754,40 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         ctx.pacingGapCount >= ContextResources::kPacingWarmupSamples &&
         generations >= minAnchorGenerations &&
         generations <= expectedGenerations + 1U) {
-        anchorOutputPtsClock(effectiveTimestampNs, arrivalNowNs, burstLeadForAnchorNs);
+        // 断档/启动后的首帧往往带有较大的瞬态到达滞后（worker 排队、解码/重建停顿）。
+        // 锚点只吸收正常的小幅到达差（最多 min(12ms, 输入间隔/2)），超出部分交给迟到
+        // 平移和追赶模式处理，避免把一次性晚到永久写进 baseOffset、抬高整段会话的
+        // 显示前瞻并挤占 realOutput 槽位导致持续丢帧。
+        const int64_t anchorLagNs = std::clamp<int64_t>(
+            arrivalNowNs - effectiveTimestampNs, 0,
+            std::max<int64_t>(0, std::min<int64_t>(12'000'000LL, inputIntervalNs / 2)));
+        anchorOutputPtsClock(effectiveTimestampNs, effectiveTimestampNs + anchorLagNs,
+                             burstLeadForAnchorNs);
     }
     if (ctx.fxAsyncEnabled) {
-        return dispatchFrayxelAsyncLocked(
+        const bool dispatched = dispatchFrayxelAsyncLocked(
             ctx, decoderImport, logThisFrame, bypassFramegen, multiplier, outputMask,
             effectiveTimestampNs, frameIntervalNs, realContentTimestampNs,
             adaptivePacing, preferPtsSlots, catchupBypass, generations, adaptivePlan.phases,
             adaptivePlan.interpContentNs);
+        if (!dispatched) {
+            ctx.adaptivePtsLastNs = savedGridLastNs;
+            ctx.adaptivePtsAnchorNs = savedGridAnchorNs;
+            ctx.adaptivePtsLastTick = savedGridLastTick;
+            ctx.adaptivePtsTargetFps = savedGridTargetFps;
+            ctx.fxOutputCredit = savedOutputCredit;
+            g_adaptive.lastTimestampNs = prevTimestampNs;
+            static std::atomic<uint32_t> s_dispatchFailRollbacks{0};
+            const uint32_t rollbacks =
+                s_dispatchFailRollbacks.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (rollbacks <= 4 || (rollbacks % 120) == 0) {
+                LOGW("Frayxel async dispatch dropped; rolled back grid/lastTs "
+                     "(rollbacks=%u droppedTs=%lld prevTs=%lld)",
+                     rollbacks, static_cast<long long>(effectiveTimestampNs),
+                     static_cast<long long>(prevTimestampNs));
+            }
+        }
+        return dispatched;
     }
     const VkImage inputImage = ctx.input0Image;
     const VkImage decoderImage = decoderImport.image;

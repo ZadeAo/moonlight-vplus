@@ -313,6 +313,46 @@
   - 开启追赶：每次断流后追赶 45 帧、最长 135ms，期间 `interpInCatch=0`；源到显示延迟恢复约 142ms 内回到基线+15ms，插帧在 158~208ms 恢复；稳态恢复后插帧/真实帧输出比仍为 80/40（约 2:1），baseOffset 不被固化（d0/d1/d2 基线分别保持 ~43/68/93ms）；全模式（固定/自适应 × d0/d1/d2/动态）一致，全矩阵 `silence_1s_burst` 的 `cInterp=0`、`shifts=0`。
   - 真机 Android 采集侧 `FramegenCapture` 的 `MAX_PENDING_FRAMES=4` 会在突发时丢弃更旧的积压帧，实际只保留部分尾部帧，追平只会更快；若尾部帧造成 >60ms 映射内容缺口，仍由既有 cadence break/自适应 hard-content-gap 路径兜底。
 
+### 1.23 再次出现鬼影/拖影（153448 日志）：cadence 重建锚点写入瞬态迟到 + 丢帧未回滚网格
+- 真机日志（153448，固定 3× 延迟 0，mode=1 async=1）：
+  - 两次会话启动/突发时都因采集队列丢帧/worker 停顿出现多次 `Frayxel cadence break ... gap=100~527ms`，每次 cadence break 调 `clearPresenterQueue("cadence")` 推进 `g_presentPhaseGeneration`，导致下一帧重新 `pts slot anchor`；
+  - 首次会话锚点：`offset=57.29ms`（lag=11.4ms）→ 31.195s 在 gap=95.87ms 后重锚 `offset=82.45ms`（该帧 arrival-pts=34.2ms）。第二会话：`58.00ms` → `91.63ms`（lag=48.6ms）→ `66.59ms` → `64.20ms`，短时间多次重锚/跳变。
+  - 锚点把瞬态 `arrivalNow-effectiveTimestampNs` 直接写进 `baseOffset`，整段会话显示前瞻从 ~50ms 被永久抬到 ~80~90ms；interp 池按压力从 4 一路扩到 12/16、real 池扩到 6；40fps 下 real 槽位需同时容纳 ~4 个显示租约 + 异步在途 job，首次会话 16:30:40~42s 连续 `AHB reuse wait timeout tag=realOutput` / `all realOutput slots busy; dropped=1..8`（日志只打印前 8 次，后续节流），pacing `contentInt max` 升到 25~41ms，持续约 7s；
+  - 丢帧路径在 `dispatchFrayxelAsyncLocked` 返回 false 前已由 `shouldBypassFramegenLocked`/`buildAdaptivePtsPlan` 改写 `g_adaptive.lastTimestampNs` 与网格 tick：下一帧按 25ms 间隔计算相位（1/3、2/3），但 Frayxel 实际上一帧是 50ms 前的 A，插值运动位置相对输出内容时间偏差 16.7ms/8.3ms，形成拖影；`Frayxel async dispatch dropped` 之后也没有回滚。
+- 修复（`framegen_pipeline.cpp`）：
+  - **cadence break 不再重建 PTS 锚点**：`assignOutputPtsSlotDue`/`anchorOutputPtsClock` 去掉对 `g_presentPhaseGeneration` 的清锚逻辑；锚点只在 `resetOutputPhaseClock()`/`invalidateOutputPtsAnchor()`（会话/配置/分辨率/帧率变更）显式清除；cadence break 清队列保留原内容时间轴锚点，避免输出时间轴跳变与重锚。
+  - **锚点只吸收正常小滞后**：`anchorOutputPtsClock` 传入的 arrival 使用 `effectiveTimestampNs + clamp(arrivalNow-effectiveTimestampNs, 0, min(12ms, inputInterval/2))`，超出部分交给迟到平移/追赶模式；日志中的 34~49ms 瞬态迟到不会再固化进 `baseOffset`（steady 显示前瞻保持 ~53ms，而非 ~75~90ms），real 槽位需求回到 ~3 租约 + 在途 job，不再持续 all busy。
+  - **异步丢帧回滚网格**：`dispatchFrayxelAsyncLocked` 失败（slot busy / realOutput 全忙等）时恢复 `adaptivePtsLastNs/AnchorNs/LastTick/TargetFps`、`fxOutputCredit` 与 `g_adaptive.lastTimestampNs`（回到上一帧），并打印 `Frayxel async dispatch dropped; rolled back grid/lastTs (rollbacks=..)`，保证 Frayxel 实际输入对与相位/内容时间戳一致。
+- 拟真验证：
+  - `fg_sim_anchor.py`：旧锚点 lag=34.2/48.6ms 时 steady lead≈75/90ms，新钳制后 ≈53ms；丢帧未回滚相位误差 16.7/8.3ms，回滚后 0ms。
+  - `fg_sim_ghost.py`（含 1s 断流突发场景）全部模式新增 ghost=0；`fg_sim_catchup.py` 追赶结果无回归；`fg_sim_matrix.py` 全场景无回归。
+
+### 1.24 弱网全面拟真与其他鬼影隐患（OnComplete 早于扫描窗口结束、前瞻预算未计锚点）
+- 复盘 1.23 为何之前没发现：
+  - 旧鬼影模型假定 `baseOffset` 接近固定 `baseInterpLead≈43ms`，lateShift 上限按 82ms 计算，总前瞻约 125ms 仍低于 interp 16 槽的 133ms；但 cadence break 重锚会把瞬态 `arrival-pts`（16~49ms）写进 `baseOffset`，且 1.23 之前锚点允许吸收 12ms，真实总前瞻可达 125~145ms，超过池容量与 real 槽位在途余量；
+  - 旧模型把异步丢帧当作普通节流，没有模拟丢帧后网格/PTS 状态已推进导致 Frayxel 相位错位。
+- 新增/加固的两个根因级修复（[framegen_pipeline.cpp](file:///d:/work/framegen/moonlight-vplus/framegen/src/main/cpp/framegen_pipeline.cpp)）：
+  1. **AHB 租约延迟到扫描窗口结束后释放**：`ASurfaceTransaction_setOnComplete` 在 buffer 被 SF 接管/latch 前后就可能回调（日志 `releaseLag=0`），早于显示扫描 `[latch, latch+vsync]` 结束；旧逻辑在 OnComplete 立即 `releasePresentLease`，当池被占满时下一次 acquire 会复用刚 latch 的槽位，写入落在扫描窗口内即鬼影。新增延迟释放线程：所有已提交 SurfaceControl 事务（含 `dropPendingSurfaceSlot` 替换掉的旧事务）在回调后再保留一个 vsync 才真正 `releasePresentFrame`，从机制上保证复用一定发生在扫描结束之后。
+  2. **前瞻预算纳入锚点实际偏移**：`maxSafeDelayNs = min(legacyHeadroom, maxContentLead - anchorOffset)`，其中 `maxContentLead = min((interpCap-1)×outPeriod, (realCap-2)×inputInterval)`（1080p 40fps 约 100ms）；把 `baseOffset-lateShift` 作为锚点偏移扣除，确保 `锚点偏移 + 节奏延迟 + 迟到平移 ≤ 池安全内容前瞻`，同时给在途 job 与延迟释放租约预留 2 个实帧槽位。
+- 弱网拟真（`fg_sim_matrix.py` / `fg_sim_ghost.py` 新增 `weak_jitter15/30`（±15/30ms 抖动）、`weak_stall60/100/150`（定期 60/100/150ms 断档）、`weak_loss5`（5% 随机丢帧）、`weak_burst4`（每 1s 攒 4 帧突发）、`weak_mixed`（±20ms 抖动 + 4% 丢帧 + 120ms 断档），覆盖固定/自适应 × d0/d1/d2/动态延迟）：
+  - 新配置（16/6 池 + 动态内容前瞻预算 + 延迟租约释放）所有弱网场景 `newGhost=0`、`newDrop=0`；interp 池峰值 ≤14/16，real 池按需长到 6/6，未出现 `localized all realOutput busy`；
+  - 对比旧配置（12 槽 + 固定 82ms 预算 + OnComplete 即释放）在弱网下 d0 出现大量扫描期复用：`weak_jitter15` 767 次、`weak_jitter30` 649 次、`weak_stall100/150` 689 次、`weak_loss5` 615 次、`weak_burst4` 478 次、`weak_mixed` 173~221 次；d1/d2 因 delay 提高了槽位轮转余量在模型里为 0，但 d0 证明风险真实存在；
+  - 弱网非鬼影观察：`weak_loss5/weak_mixed` 下固定倍率 cadence break 各 3~5 次；自适应模式对单帧丢失较敏感（content-gap 预算 18.75ms，单帧丢失 50ms gap 会触发 resync，30s 约 44~53 次，队列清理可能带来额外顿挫），后续若要优化可单独讨论放宽自适应单帧丢帧阈值，本次不改动既有 resync 语义。
+
+### 1.25 自适应模式对丢帧敏感的原因与优化
+- 原因：
+  - 旧 `gapBudgetNs = pacingDelayNs + max(2*targetPeriod, ema*3/4)` 把节奏延迟误加进内容间隔预算：40fps→120Hz、固定延迟 0 时预算只有 `max(16.7ms, 18.75ms)=18.75ms`，丢 1 帧的 contentGap=50ms、excess=25ms 就触发 `content-gap` resync（清队列、drop 当前帧、重置网格/相位），5% 丢帧 30s 可触发 ~44~53 次；而固定倍率 cadence break 阈值是 60ms，单帧丢失 50ms 不会触发，所以自适应显得格外敏感；
+  - d1/d2 因为 pacingDelay 25/50ms 被加进预算，反而碰巧能容忍单帧丢失（所以旧日志里 d1 只对连续丢 2 帧 resync、d2 几乎不 resync），进一步说明预算项本身不合理；
+  - 旧的 EMA 更新 `ema=0.8*ema+0.2*gap` 会把单次丢帧的 2× gap 也按正常节奏吸收，偶发丢帧会拉大 ema，干扰后续阈值判断。
+- 优化（`framegen_pipeline.cpp`）：
+  - `gapBudgetNs = max(2*targetPeriod, ema*2.5)`，不再加 pacingDelay：40fps 下 62.5ms，可吸收单帧丢失（50ms±时间戳抖动）并交给统一网格的插帧填充；连续丢 2 帧（75ms）或 ≥250ms 硬断档才 resync，避免跨 75ms 以上大间隔插帧产生拖影；
+  - EMA 改为鲁棒更新：`gap/ema` 在 [0.67,1.5] 内按 0.2 跟踪正常节奏/fps 缓慢变化，偏离该范围的丢帧离群 gap 仅按 0.05 慢速吸收；resync 帧也继续更新 EMA，避免源 fps 真变化时反复 resync。
+- 拟真结果（`fg_sim_matrix.py` 弱网场景）：
+  - `weak_loss5`（5% 丢帧）：自适应 d0 resync 53→**0**、clears 47→0、big_c（≥35ms 内容空洞）51→0、maxC 75→25ms；d1 5→0；动态延迟 5→0；d2 0→0；
+  - `weak_mixed`（±20ms 抖动+4% 丢帧+120ms 断档）：自适应 d0 resync 44→**0**、clears 36→0、big_c 42→0、maxC 75→25ms；
+  - `host_content_gaps`（源内容 50/75ms 缺帧）：自适应 resync 16→5（只保留双帧 75ms 缺口的 resync），d0/d1/d2/动态均保持稳定；
+  - 全量 `fg_sim_ghost.py` 96 行（含全部弱网场景）`newGhost=0`、`newDrop=0` 无回归。
+
 ## 2. 约束与不变量
 
 - 输出槽位映射必须严格单调：同一 vsync 槽位只保留最新帧；连续输出内容周期应等于 `1e9 / presentationFps`。
