@@ -384,6 +384,20 @@
 - 同步删除 `checkbox_framegen_adaptive_enabled`（“弱网补帧”）选项、`FramegenAdaptiveController` 及其在 `Game.kt`/`FramegenRuntimePlanner.kt`/`StreamSettings.kt`/资源中的引用；该开关是旧的粗粒度整机性能模式切换，会覆盖自适应目标帧率的输出帧率/presentMode/内部分辨率，与新自适应 PTS 功能重叠且冲突。现在只有“插帧增强 + 帧生成模式（固定倍率/自适应目标帧率）”两条明确路径。
 - 真机验收：120fps 源 + 自适应 120 时日志应出现 `pts slot anchor`（即使处于 `high-input bypass`），`adaptive resync` 0、`same-slot` 极少、`pacing summary(surface)` 稳态 `postInt/contentInt` 约 8.33ms、无 `all realOutput slots busy`/鬼影。
 
+### 1.29 高输入旁路在自适应 PTS 模式下按缺口帧补插帧
+- 真机 1.28 验证（19:50:14~19:51:03 稳定 120fps 会话）：
+  - `pts slot anchor` 已能在 high-input bypass 期间建立（`offset=22.26ms burstLead=2.00ms`），98 次 `adaptive target` 采样全部 `bypass=1 high=1`，稳态无 `adaptive resync`/`late timeline shift`/`all realOutput slots busy`，`same-slot surface drop` 仅 1 条；
+  - 但 48 个 1 秒 pacing 窗口里 20 个出现 1 次 `contentInt max=16.67ms`，其余 22 个稳定 8.33ms；`worker observedFps` 最低 118、`inputEma` 最低 118.2，输入队列丢帧=0、dispatch 丢帧无增长，判断为源端/网络偶发缺 1 帧；old 高输入旁路强制 `suppressInterp` 导致这些缺口直接呈现为 16.67ms 间隔。
+- 修复（`framegen_pipeline.cpp`）：
+  - 新增 `highInputAdaptivePlan = adaptivePtsCapable && g_adaptive.highInputBypass && slowCooldownFrames == 0`：自适应 PTS 模式下高输入旁路只改变 `robust/旁路状态` 与日志，不再无条件 `suppressInterp`。`buildAdaptivePtsPlan` 在正常 120fps 输入时 `interpCount=0`（仍只出真实帧），源端缺 1~2 帧导致网格跨 2/3 格时 `interpCount=1/2` 并按统一网格相位生成补帧；若缺口更大（`interpCount>2`）则跳过本帧补帧（只输出真实帧，避免 3~5 帧拖影/GPU 尖峰）；固定倍率高输入旁路和 `slowCooldown` 仍保持真实帧旁路。
+  - 高输入旁路期间整段跳过自适应 resync 判定（120fps 下锚点偏移是正常显示前瞻，按 2ms burstLead 计算会被误判为 output-backlog；content-gap 在 GPU 卡顿时会反复清队列重锚），保持与 1.28 相同的稳定排期；仅做 ≤2 帧的小缺口补帧，大断档由 `buildAdaptivePtsPlan` 250ms 重置 / catchup 兜底。
+  - 新增限频日志 `high-input gap fill interp=..` 与 `high-input gap fill skipped interp=.. (large gap)`；异步消费线程的 tag 修正为 `bypass && enqueuedInterp==0` 才标记 `real-bypass`，补帧帧记为 `real-pair`。
+- 拟真（`fg_sim_highin.py`，新增 `src_gap_slow`：每 240 帧源端缺 1 帧，覆盖固定 d0/d1/d2/动态 × immed/smooth/gapfill，全场景 `ghost=0 drop=0`）：
+  - `src_gap_slow`：smooth 的 >12ms 内容间隔 10 次 → gapfill 1 次（max 16.7ms→1 次，p99 8.3ms），occupancy 1.00；
+  - `loss5`（5% 丢帧）：smooth >12ms 110 次 / big 6 次 → gapfill 11 次 / big 2 次，occupancy 0.95→0.99；
+  - 稳态/jitter8/jitter15/stall30/stall60/burst4/40→120 切换与 1.28 结果一致；既有 `fg_sim_matrix.py`/`fg_sim_ghost.py`/`fg_sim_catchup.py`/`fg_sim_anchor.py` 全量回归通过（newGhost=0/newDrop=0）。
+- 真机验收补充：120fps 源出现源缺帧时日志应出现 `high-input gap fill interp=1/2`，大断档出现 `high-input gap fill skipped interp=3..5 (large gap)`，`pacing summary(surface)` 的 `contentInt max` 应尽量保持 8.33ms；稳态仍保持 `mult=1/mask=0` 不插帧。
+
 ## 2. 约束与不变量
 
 - 输出槽位映射必须严格单调：同一 vsync 槽位只保留最新帧；连续输出内容周期应等于 `1e9 / presentationFps`。
@@ -400,6 +414,7 @@
 - host PTS 映射下，输出排期目标落后到最小呈现边界时必须平移输出 PTS 时间轴（按 vsync 整数倍），禁止把同一帧的多个输出分别钳到同一 vsync 造成同槽覆盖跳变。
 - 自适应模式 resync 只能由映射内容时间间隔超预算或输出积压超预算触发；到达迟到必须先走迟到时间轴平移，禁止再按到达间隔清队列/重置网格。
 - 高输入旁路只抑制插帧生成，真实帧仍必须走 PTS 网格/锚点/节奏延迟与迟到平移；只有断流追赶模式才允许跳过排期立即上屏。
+- 自适应 PTS 模式下高输入旁路仅在 `buildAdaptivePtsPlan` 出现网格缺口（`interpCount>0`）时补帧，正常 120fps 输入保持 `interpCount=0`；固定倍率旁路与 `slowCooldown` 仍禁止插帧。
 
 ## 3. 设备日志必看指标
 

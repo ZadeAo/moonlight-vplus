@@ -8080,7 +8080,7 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
             AHardwareBuffer* realAhb = realOutputAhbFor(*ctx, job.realOutputIndex);
             if (realAhb != nullptr) {
                 const bool disabledReal = ctx->fxDisabled.load(std::memory_order_acquire);
-                const char* tag = job.bypassFramegen
+                const char* tag = (job.bypassFramegen && enqueuedInterp == 0)
                     ? "real-bypass"
                     : (disabledReal ? "real-fallback" : (enqueuedInterp > 0 ? "real-pair" : "real"));
                 int64_t desiredPresentNs = 0;
@@ -9241,6 +9241,13 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     const bool adaptivePtsCapable =
         g_adaptivePtsEnabled.load(std::memory_order_acquire) &&
         (ctx.fxCapFlags & FXRT_CAP_PHASES) != 0;
+    // 自适应 PTS 模式下高输入旁路不再无条件抑制全部插帧：正常 120fps 输入时网格
+    // 本来就不会产出插帧；仅当源端/网络偶发缺 1~2 帧导致网格跨 2/3 格
+    // （plan.interpCount<=2）时补帧，保持目标 120Hz 输出均匀；更大断档不跨多格插帧，
+    // 避免高输入旁路生成 3~5 帧拖影/GPU 尖峰。设备受限 cooldown 仍保持真实帧旁路。
+    const bool highInputAdaptivePlan =
+        adaptivePtsCapable && g_adaptive.highInputBypass &&
+        g_adaptive.slowCooldownFrames == 0;
     double inputGapMs = 0.0;
     bool cadenceBreak = false;
     if (!adaptivePtsCapable && effectiveTimestampNs > 0 && prevTimestampNs > 0 &&
@@ -9296,7 +9303,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     }
 
     bool suppressInterp =
-        bypassFramegen || g_adaptive.interpSuppressFrames > 0;
+        (bypassFramegen && !highInputAdaptivePlan) ||
+        g_adaptive.interpSuppressFrames > 0;
     const uint32_t configuredMultiplier =
         static_cast<uint32_t>(std::clamp(ctx.fxMultiplier, 2, 6));
     if (inputGapMs > 1.0 && inputGapMs < 250.0) {
@@ -9486,7 +9494,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
 
     bool adaptiveResync = false;
     const char* resyncReason = "";
-    if (adaptivePtsCapable && !suppressInterp && targetFpsNow >= 30) {
+    if (adaptivePtsCapable && !suppressInterp && !highInputAdaptivePlan &&
+        targetFpsNow >= 30) {
         // 自适应重同步只看映射内容时间间隔或输出积压；网络/调度导致的到达迟到
         // 由 assignOutputPtsSlotDue 的迟到时间轴平移吸收，不再按到达间隔清队列重锚。
         const int64_t contentGapNs =
@@ -9641,9 +9650,32 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     } else {
         ctx.fxOutputCredit = 0.0;
     }
+    if (highInputAdaptivePlan && generations > 2U) {
+        static std::atomic<uint64_t> sHighInputGapSkips{0};
+        const uint64_t skips =
+            sHighInputGapSkips.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (skips <= 8 || (skips % 60) == 0) {
+            LOGI("stage3.3d: high-input gap fill skipped interp=%u (large gap) "
+                 "inputEma=%.1f contentTs=%lld",
+                 generations, g_adaptive.inputFpsEma,
+                 static_cast<long long>(effectiveTimestampNs));
+        }
+        generations = 0U;
+    }
     const uint32_t multiplier = generations + 1U;
     const uint32_t outputMask =
         generations == 0U ? 0U : ((1U << generations) - 1U);
+    if (highInputAdaptivePlan && generations > 0U) {
+        static std::atomic<uint64_t> sHighInputGapFills{0};
+        const uint64_t fills =
+            sHighInputGapFills.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (fills <= 8 || (fills % 60) == 0) {
+            LOGI("stage3.3d: high-input gap fill interp=%u inputEma=%.1f "
+                 "contentTs=%lld",
+                 generations, g_adaptive.inputFpsEma,
+                 static_cast<long long>(effectiveTimestampNs));
+        }
+    }
     const int64_t frameIntervalNs =
         (prevTimestampNs > 0 && effectiveTimestampNs > prevTimestampNs)
             ? (effectiveTimestampNs - prevTimestampNs)
