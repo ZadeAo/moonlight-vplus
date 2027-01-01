@@ -1785,6 +1785,35 @@ int64_t currentOutputPtsAnchorOffsetNs() {
     std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
     return g_outputPtsBaseOffsetNs - g_outputPtsLateShiftNs;
 }
+
+// 源帧率切换后旧锚点的 burstLead/迟到平移可能让 baseOffset 超过当前输入帧率下池可承受的
+// 内容前瞻（例如 40fps 阶段锚点 ~65ms，切到 120fps 后 realOutput 6 槽×8.33ms 只有 50ms）。
+// 调度时已有 g_outputPtsLastBoundaryNs 单调约束，降低 baseOffset 只会在旧槽位上保留最新帧，
+// 不会让 SF 收到时间倒退的 desiredPresentTime；这里把总 baseOffset 钳到安全上限并同步收缩
+// lateShift 记账，后续按当前帧率/池容量继续正常排期。
+void capOutputPtsBaseOffsetNs(int64_t maxBaseOffsetNs) {
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    if (!g_outputPtsAnchored || maxBaseOffsetNs <= 0 ||
+        g_outputPtsBaseOffsetNs <= maxBaseOffsetNs) {
+        return;
+    }
+    const int64_t anchorOffsetNs = g_outputPtsBaseOffsetNs - g_outputPtsLateShiftNs;
+    const int64_t oldBase = g_outputPtsBaseOffsetNs;
+    const int64_t oldLate = g_outputPtsLateShiftNs;
+    g_outputPtsBaseOffsetNs = maxBaseOffsetNs;
+    g_outputPtsLateShiftNs = std::max<int64_t>(0, maxBaseOffsetNs - anchorOffsetNs);
+    static std::atomic<uint64_t> sBaseCaps{0};
+    const uint64_t caps = sBaseCaps.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (caps <= 4 || (caps % 120) == 0) {
+        LOGW("stage3.3d: pts anchor base offset capped %.2f->%.2fms "
+             "(lateShift %.2f->%.2fms caps=%llu)",
+             static_cast<double>(oldBase) / 1e6,
+             static_cast<double>(g_outputPtsBaseOffsetNs) / 1e6,
+             static_cast<double>(oldLate) / 1e6,
+             static_cast<double>(g_outputPtsLateShiftNs) / 1e6,
+             static_cast<unsigned long long>(caps));
+    }
+}
 int64_t g_outputPtsLastContentNs{0};
 
 void resetOutputPhaseClockInternal(bool preservePtsAnchor) {
@@ -8186,11 +8215,9 @@ bool shouldBypassFramegenLocked(int64_t timestampNs, float observedInputFps, boo
             timestampFps = 1000.0 / deltaMs;
         }
     }
-    const double sampleFps = (allowHighInputBypass && timestampFps > 0.0)
-        ? timestampFps
-        : (observedInputFps > 1.0F
-               ? static_cast<double>(observedInputFps)
-               : timestampFps);
+    const double sampleFps = observedInputFps > 1.0F
+        ? static_cast<double>(observedInputFps)
+        : timestampFps;
     const double maxSampleFps = allowHighInputBypass
         ? static_cast<double>(targetFps) * 1.35
         : 500.0;
@@ -8198,55 +8225,53 @@ bool shouldBypassFramegenLocked(int64_t timestampNs, float observedInputFps, boo
         if (g_adaptive.inputFpsEma <= 0.0) {
             g_adaptive.inputFpsEma = sampleFps;
         } else {
-            g_adaptive.inputFpsEma = (g_adaptive.inputFpsEma * 0.88) +
-                                     (sampleFps * 0.12);
+            // 优先采用采集侧按内容时间戳统计的 observedInputFps，避免异步丢帧回滚
+            // 恢复 lastTimestampNs 后产生的 2× gap 被当成 60fps 样本把 EMA 拖低，
+            // 导致 120fps 源流始终无法进入 high-input bypass；上升沿适当加快跟踪。
+            const double alpha = sampleFps > g_adaptive.inputFpsEma ? 0.25 : 0.12;
+            g_adaptive.inputFpsEma = (g_adaptive.inputFpsEma * (1.0 - alpha)) +
+                                     (sampleFps * alpha);
         }
         g_statsInputFpsTenths.store(
             static_cast<int32_t>(std::clamp(g_adaptive.inputFpsEma * 10.0, 0.0, 10'000.0)),
             std::memory_order_release);
     }
     if (g_adaptive.inputFpsEma > 0.0) {
-        if (targetFps >= 100 && !allowHighInputBypass) {
-            if (g_adaptive.highInputBypass) {
-                LOGI("stage3.3d: adaptive exit high-input bypass for 2x target=%d inputEma=%.1f",
-                     targetFps, g_adaptive.inputFpsEma);
-            }
-            g_adaptive.highInputBypass = false;
-            g_adaptive.highInputFrames = 0;
-            g_adaptive.lowInputFrames = 0;
-        } else {
-            const double enterRatio = allowHighInputBypass ? 0.96 : 0.85;
-            const double exitRatio = allowHighInputBypass ? 0.82 : 0.70;
-            const uint32_t enterFrames = allowHighInputBypass ? 6U : 4U;
-            const uint32_t exitFrames = allowHighInputBypass ? 3U : 24U;
-            const double enterFps = static_cast<double>(targetFps) * enterRatio;
-            const double exitFps = static_cast<double>(targetFps) * exitRatio;
-            if (!g_adaptive.highInputBypass) {
-                if (g_adaptive.inputFpsEma >= enterFps) {
-                    g_adaptive.highInputFrames += 1;
-                    if (g_adaptive.highInputFrames >= enterFrames) {
-                        g_adaptive.highInputBypass = true;
-                        g_adaptive.highInputFrames = 0;
-                        g_adaptive.lowInputFrames = 0;
-                        LOGI("stage3.3d: adaptive enter high-input bypass target=%d inputEma=%.1f",
-                             targetFps, g_adaptive.inputFpsEma);
-                    }
-                } else {
+        // 高刷新目标（>=100）下允许 0.96 严格阈值进入高输入旁路（1:1 源流几乎不插帧）：
+        // 120fps 串流/自适应 120fps 不应因高输入旁路被 tuning 开关关闭而走网格插帧；
+        // 对低目标帧率仍由 tuning 的 allowHighInputBypass 控制，避免 30→45 类场景误旁路。
+        const bool strictHighInputBypass = allowHighInputBypass || targetFps >= 100;
+        const double enterRatio = strictHighInputBypass ? 0.96 : 0.85;
+        const double exitRatio = strictHighInputBypass ? 0.82 : 0.70;
+        const uint32_t enterFrames = strictHighInputBypass ? 6U : 4U;
+        const uint32_t exitFrames = strictHighInputBypass ? 3U : 24U;
+        const double enterFps = static_cast<double>(targetFps) * enterRatio;
+        const double exitFps = static_cast<double>(targetFps) * exitRatio;
+        if (!g_adaptive.highInputBypass) {
+            if (g_adaptive.inputFpsEma >= enterFps) {
+                g_adaptive.highInputFrames += 1;
+                if (g_adaptive.highInputFrames >= enterFrames) {
+                    g_adaptive.highInputBypass = true;
                     g_adaptive.highInputFrames = 0;
+                    g_adaptive.lowInputFrames = 0;
+                    LOGI("stage3.3d: adaptive enter high-input bypass target=%d inputEma=%.1f",
+                         targetFps, g_adaptive.inputFpsEma);
                 }
             } else {
-                if (g_adaptive.inputFpsEma <= exitFps) {
-                    g_adaptive.lowInputFrames += 1;
-                    if (g_adaptive.lowInputFrames >= exitFrames) {
-                        g_adaptive.highInputBypass = false;
-                        g_adaptive.highInputFrames = 0;
-                        g_adaptive.lowInputFrames = 0;
-                        LOGI("stage3.3d: adaptive exit high-input bypass target=%d inputEma=%.1f",
-                             targetFps, g_adaptive.inputFpsEma);
-                    }
-                } else {
+                g_adaptive.highInputFrames = 0;
+            }
+        } else {
+            if (g_adaptive.inputFpsEma <= exitFps) {
+                g_adaptive.lowInputFrames += 1;
+                if (g_adaptive.lowInputFrames >= exitFrames) {
+                    g_adaptive.highInputBypass = false;
+                    g_adaptive.highInputFrames = 0;
                     g_adaptive.lowInputFrames = 0;
+                    LOGI("stage3.3d: adaptive exit high-input bypass target=%d inputEma=%.1f",
+                         targetFps, g_adaptive.inputFpsEma);
                 }
+            } else {
+                g_adaptive.lowInputFrames = 0;
             }
         }
     }
@@ -9444,6 +9469,11 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         suppressInterp = true;
         g_statsMode.store(kModeCatchup, std::memory_order_release);
     }
+    // 只有断流追赶模式走“立即上屏”旁路；高输入旁路（例如串流 120fps + 自适应目标 120fps）
+    // 虽然抑制插帧，但真实帧仍走插帧的 PTS 网格/锚点/节奏延迟与迟到平移逻辑，
+    // 由内容时间轴而非网络到达时刻决定上屏 vsync，对抗网络抖动。旧锚点前瞻已由
+    // 动态内容预算与 capOutputPtsBaseOffsetNs 钳制到 realOutput 池可承受范围。
+    const bool catchupImmediate = catchupBypass;
 
     // 异步提交失败（slot busy / realOutput 全忙丢帧）时回滚网格与上一帧时间戳，
     // 否则被丢弃的帧仍推进了网格 tick 和 lastTimestampNs：下一帧的 Frayxel 相位会按
@@ -9698,8 +9728,11 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     // - real 池预留 2 个输入周期（异步在途 job + 延迟一个 vsync 释放的扫描保护租约）
     const int64_t interpMaxContentLeadNs =
         std::max<int64_t>(0, interpCycleNs - outPeriodNs);
+    // real 池除 2 个输入周期（异步在途 job + 延迟一个 vsync 释放的租约）外再预留 1 个输出周期：
+    // 120fps 时约 25ms 内容前瞻、80fps 约 41.7ms、40fps 约 91.7ms，避免源帧率提高后
+    // 继续沿用旧锚点前瞻把 6 个 real 槽位全部占满导致持续丢帧。
     const int64_t realMaxContentLeadNs =
-        std::max<int64_t>(0, realCycleNs - 2 * inputIntervalNs);
+        std::max<int64_t>(0, realCycleNs - 2 * inputIntervalNs - outPeriodNs);
     const int64_t maxContentLeadNs =
         std::min(interpMaxContentLeadNs, realMaxContentLeadNs);
     const int64_t anchorOffsetNs = currentOutputPtsAnchorOffsetNs();
@@ -9718,6 +9751,9 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     if (pacingDelayNs + lateShiftNs > maxSafeDelayNs) {
         pacingDelayNs = std::max<int64_t>(0, maxSafeDelayNs - lateShiftNs);
     }
+    // 按当前输入帧率/池容量钳制已有的锚点总偏移（含累计迟到平移），源帧率升高时
+    // 自动把过高前瞻压回安全范围，避免旧锚点在 120fps 下持续挤爆 realOutput 槽位。
+    capOutputPtsBaseOffsetNs(std::max<int64_t>(0, maxContentLeadNs - pacingDelayNs));
     g_dynamicPacingDelayNs.store(
         pacingModeNow == 1 ? pacingDelayNs : 0, std::memory_order_release);
     g_outputPacingDelayNs.store(pacingDelayNs, std::memory_order_release);
@@ -9739,7 +9775,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         }
     }
     const bool preferPtsSlots =
-        haveIntervalEstimate && !(!adaptivePacing && presentRealFirstMode);
+        haveIntervalEstimate &&
+        (adaptivePtsCapable || !(!adaptivePacing && presentRealFirstMode));
     // 网格调度启用时真实帧也使用吸附后的内容时间戳，与插帧落在同一 120Hz 网格；
     // 被抑制插帧的帧同样使用网格时间戳，避免内容时间轴出现 7~14ms 的非网格间隔。
     const int64_t realContentTimestampNs =
@@ -9750,7 +9787,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     // 每次重建都会清空待上屏队列并移动整条内容时间轴，反而制造卡顿。
     const uint32_t minAnchorGenerations =
         expectedGenerations > 0U ? expectedGenerations - 1U : 0U;
-    if (preferPtsSlots && !catchupBypass &&
+    if (preferPtsSlots && !catchupImmediate &&
         ctx.pacingGapCount >= ContextResources::kPacingWarmupSamples &&
         generations >= minAnchorGenerations &&
         generations <= expectedGenerations + 1U) {
@@ -10115,10 +10152,10 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         const int64_t contentTs = realContentTimestampNs > 0
             ? realContentTimestampNs
             : (effectiveTimestampNs > 0 ? effectiveTimestampNs : 0);
-        const bool schedulePhase = adaptivePacing || preferPtsSlots || catchupBypass;
+        const bool schedulePhase = adaptivePacing || preferPtsSlots || catchupImmediate;
         const auto dueAt = schedulePhase
             ? assignOutputPhaseDueForContent(contentTs, preferPtsSlots, &desiredPresentNs,
-                                             catchupBypass)
+                                             catchupImmediate)
             : std::chrono::steady_clock::time_point{};
         enqueueAhbToPresenterLocked(
             ctx.realOutput.get(), tag, ctx.dispatchCount, order,
@@ -10146,10 +10183,10 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             const int64_t contentTs = resolveInterpContentTimestampNs(
                 i, multiplier, effectiveTimestampNs, frameIntervalNs,
                 adaptivePacing, adaptivePlan.phases, adaptivePlan.interpContentNs);
-            const bool schedulePhase = adaptivePacing || preferPtsSlots || catchupBypass;
+            const bool schedulePhase = adaptivePacing || preferPtsSlots || catchupImmediate;
             const auto dueAt = schedulePhase
                 ? assignOutputPhaseDueForContent(
-                      contentTs, preferPtsSlots, &desiredPresentNs, catchupBypass)
+                      contentTs, preferPtsSlots, &desiredPresentNs, catchupImmediate)
                 : std::chrono::steady_clock::time_point{};
             const bool enqueued = enqueueAhbToPresenterLocked(
                 interpOutputAhbFor(

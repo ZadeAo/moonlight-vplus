@@ -353,6 +353,37 @@
   - `host_content_gaps`（源内容 50/75ms 缺帧）：自适应 resync 16→5（只保留双帧 75ms 缺口的 resync），d0/d1/d2/动态均保持稳定；
   - 全量 `fg_sim_ghost.py` 96 行（含全部弱网场景）`newGhost=0`、`newDrop=0` 无回归。
 
+### 1.26 120fps 源流 + 自适应 120fps 鬼影（源帧率切换后锚点前瞻过大、高输入旁路未触发）
+- 真机日志（173506，adaptive=PTS 120，async=1）：
+  - 会话开始先以 40fps 输入运行（worker `observedFps=40`），17:41:33 后宿主切到 120fps（`observedFps=120.7`）；早期 40fps 阶段创建 PTS 锚点时 `burstLead=46.00ms`、`offset=64.75ms`（输入间隔估计 33.3ms），并累计 `late timeline shift totalShift=50.03ms`；
+  - 源切到 120fps 后锚点仍保留 ~65ms 内容前瞻，而 realOutput 6 槽 × 8.33ms 只有 50ms 轮转周期 → 16 次 `all realOutput slots busy`、12 次 `AHB reuse wait timeout`、累计 dropped 600~960；同步 `Frayxel async dispatch dropped; rolled back` 触发后下一帧内容 gap 变成 16.7~25ms，网格又为缺口生成 1~2 个插帧（采样到 `mult=2/3`），造成 120fps 源流不该出现的插帧拖影；
+  - 同时出现 45 次 `adaptive resync`（40 次 output-backlog，backlog 22~35ms > 16.7ms 预算）、2 次 presenter queue clear，正是因为旧锚点偏移 65ms 远大于 120fps 下 `burstLeadForBudget≈2ms`，`outputPtsBacklogExcessNs` 被恒定高估；
+  - 高输入旁路始终 `high=0`：`shouldBypassFramegenLocked` 原先优先用 `timestampFps`（由 `lastTimestampNs` 差值计算），而异步丢帧回滚把 `lastTimestampNs` 恢复到上一帧，下一帧 timestampFps 只有 60fps，把 `inputFpsEma` 拖在 83~87 无法达到 `0.96×120=115.2`，形成“丢帧→EMA 低→不旁路→继续丢帧”的死循环；且 target>=100 且 tuning highBypass=0 时还会强制禁用旁路。
+- 修复（`framegen_pipeline.cpp`）：
+  1. `sampleFps` 优先采用采集侧按内容时间戳统计的 `observedInputFps`（不受异步丢帧回滚影响），EMA 上升沿用 0.25 加快跟踪；target>=100 始终启用 0.96/0.82 严格阈值高输入旁路，不再被 tuning 开关强制关闭。120fps→120fps 输入会在约 6 帧内进入 bypass，主路径只输出真实帧（`mult=1/mask=0`），不触发网格/插帧/resync。
+  2. 高输入旁路与追赶模式共用 `immediateBypass` 排期：跳过 PTS 锚点/节奏延迟/迟到平移，真实帧直接排到最近可呈现 vsync（同槽保留最新），避免旧 65ms 锚点把 120fps 真实帧挤爆 realOutput 池；`assignOutputPtsSlotDue(catchupImmediate=true)` 也用于高输入旁路。（注：1.28 起仅追赶模式保留立即旁路，高输入旁路改为仍走 PTS 网格/锚点/节奏延迟平滑真实帧。）
+  3. 1.24/1.25 的锚点钳制、丢帧回滚、延迟租约释放与自适应预算优化继续保留，低帧率源仍按网格插帧。
+- 预期真机验证：120fps 源 + 自适应120 下日志应出现 `adaptive enter high-input bypass target=120 inputEma≈120`，随后不再出现 `adaptive resync`、`all realOutput slots busy`、`mult>1`；源切回 40fps 后 EMA 降到 98.4 以下经 3 帧退出旁路，恢复 3× 网格插帧。
+
+### 1.27 源帧率变化时的锚点前瞻自适应（120→80 补帧能力与基偏移钳制）
+- `120fps 源中途掉到 80fps` 时能否补回 120fps：
+  - 高输入旁路有滞回（enter 0.96 / exit 0.82，低帧连续 3 帧），源从 120 掉到 80 后 EMA/滞回约 0.1~0.2s 才退出旁路；退出后统一 PTS 网格按 target 120Hz 继续排布：80fps 输入间隔 12.5ms 对应 1.5 个 8.33ms 网格，`buildAdaptivePtsPlan` 会在跨 2 格的真实帧间隙生成 1 个插帧、跨 1 格帧不生成，平均正好 1.5 输出/输入 = 120Hz 输出，Frayxel 相位按网格比例对齐。
+  - 若 80fps 持续但低于滞回退出延迟（短暂 dip），旁路不会退出，期间只呈现真实帧（约 80fps）；持续 80fps 才会恢复插帧补到 120。
+- 配套修复：源帧率切换后旧锚点（例如 40fps 阶段建立的 `baseOffset≈65ms`，或含迟到平移累计）可能超过当前输入帧率下池可承受的内容前瞻（120fps 下 real 6 槽只有 50ms 周期）。新增 `capOutputPtsBaseOffsetNs()` 每帧按 `maxContentLead - pacingDelay` 钳制锚点总偏移并同步收缩 `lateShift` 记账；real 内容前瞻上限改为 `realCycle - 2×inputInterval - outPeriod`（40fps≈91.7ms、80fps≈41.7ms、120fps≈25ms），`g_outputPtsLastBoundaryNs` 单调约束保证降基偏移时不会给 SF 发时间倒退的槽位，只会在旧槽位保留最新帧并快速过渡到新前瞻。
+
+### 1.28 高输入旁路真实帧接入 PTS 网格平滑 + 删除旧“弱网补帧”选项
+- 问题：串流 120fps + 自适应目标 120fps 时 `shouldBypassFramegenLocked` 进入高输入旁路（`suppressInterp=true`，本身不生成插帧是正确的），但 1.26 把高输入旁路与追赶模式一起设为 `immediateBypass`：跳过 PTS 锚点/节奏延迟/迟到平移，按到达时刻 `now + lead` 直接排最近 vsync。网络到达抖动直接进入上屏时刻，±3ms 抖动即出现大量 16.7ms 间隔与同槽覆盖（实测拟真稳态 253 次、±8ms 抖动 550 次、±15ms 抖动 594 次）。
+- 修复（`framegen_pipeline.cpp`）：
+  - 仅断流追赶（`catchupBypass`）保留立即上屏；高输入旁路只抑制插帧生成，真实帧仍使用 `buildAdaptivePtsPlan` 的 `realContentNs` 网格时间戳 + `anchorOutputPtsClock` 锚点 + 固定/动态节奏延迟 + `assignOutputPtsSlotDue` 迟到时间轴平移。`preferPtsSlots` 在自适应 PTS 模式下恒为真（即使呈现真实优先且当前帧被抑制）。
+  - 高输入旁路退出后沿用同一条内容时间轴与锚点；跨源帧率切换的前瞻仍由 1.27 的 `maxContentLead` 与 `capOutputPtsBaseOffsetNs` 钳制，避免 6 个 real 槽被占满。
+- 拟真（`fg_sim_highin.py`，120Hz 输入/目标 120，固定 d0/d1/d2/动态 × 立即旁路 vs 网格平滑，含 AHB 延迟租约鬼影模型）：
+  - 稳态 ±3ms：旧同槽覆盖 258 次、occupancy 0.89、maxGap 16.7ms → 新同槽 0、occupancy 1.00、全程 8.33ms；平均延迟约 +8ms（锚点对齐 vsync 的固有显示前瞻）。
+  - ±8ms：旧 occupancy 0.77 / 550 次 16.7ms 间隔 → 新 occupancy 1.00 / 0 次 gap>12ms；
+  - ±15ms：旧 maxGap 25ms / 594 次 gap>12ms → 新 maxGap 16.7ms / 314 次；30/60ms 断档 maxGap 41.7/75ms → 33.3/66.7ms，p99 均为 8.3ms；
+  - 40→120fps 切换：旧切换后 occupancy 0.89、198 次 16.7ms 间隔 → 新 occupancy 1.00、0 次；所有场景 `ghost=0`、`drop=0`、real 池峰值 ≤6；既有 `fg_sim_matrix.py` / `fg_sim_ghost.py` / `fg_sim_catchup.py` / `fg_sim_anchor.py` 全矩阵无回归（AHB 鬼影 96 行全部 newGhost=0/newDrop=0）。
+- 同步删除 `checkbox_framegen_adaptive_enabled`（“弱网补帧”）选项、`FramegenAdaptiveController` 及其在 `Game.kt`/`FramegenRuntimePlanner.kt`/`StreamSettings.kt`/资源中的引用；该开关是旧的粗粒度整机性能模式切换，会覆盖自适应目标帧率的输出帧率/presentMode/内部分辨率，与新自适应 PTS 功能重叠且冲突。现在只有“插帧增强 + 帧生成模式（固定倍率/自适应目标帧率）”两条明确路径。
+- 真机验收：120fps 源 + 自适应 120 时日志应出现 `pts slot anchor`（即使处于 `high-input bypass`），`adaptive resync` 0、`same-slot` 极少、`pacing summary(surface)` 稳态 `postInt/contentInt` 约 8.33ms、无 `all realOutput slots busy`/鬼影。
+
 ## 2. 约束与不变量
 
 - 输出槽位映射必须严格单调：同一 vsync 槽位只保留最新帧；连续输出内容周期应等于 `1e9 / presentationFps`。
@@ -368,6 +399,7 @@
 - 开启插帧后串流帧间隔保持强制最低延迟；Balanced 量化释放会增加延迟/丢帧且不解决输入断档，不要切换。
 - host PTS 映射下，输出排期目标落后到最小呈现边界时必须平移输出 PTS 时间轴（按 vsync 整数倍），禁止把同一帧的多个输出分别钳到同一 vsync 造成同槽覆盖跳变。
 - 自适应模式 resync 只能由映射内容时间间隔超预算或输出积压超预算触发；到达迟到必须先走迟到时间轴平移，禁止再按到达间隔清队列/重置网格。
+- 高输入旁路只抑制插帧生成，真实帧仍必须走 PTS 网格/锚点/节奏延迟与迟到平移；只有断流追赶模式才允许跳过排期立即上屏。
 
 ## 3. 设备日志必看指标
 

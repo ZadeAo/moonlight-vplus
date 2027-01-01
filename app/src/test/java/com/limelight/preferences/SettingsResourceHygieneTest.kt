@@ -472,7 +472,7 @@ class SettingsResourceHygieneTest {
             "checkbox_control_only", "checkbox_lock_screen_after_disconnect", "checkbox_swap_quit_and_disconnect",
             "checkbox_resume_stream", "checkbox_extreme_resume", "checkbox_background_audio",
             "checkbox_clipboard_sync_text", "checkbox_clipboard_sync_image", "checkbox_enable_stun",
-            "pref_framegen_pick_lossless_dll", "checkbox_framegen_enabled", "checkbox_framegen_adaptive_enabled",
+            "pref_framegen_pick_lossless_dll", "checkbox_framegen_enabled",
             "list_framegen_quality_preset", "pref_framegen_selftest", "checkbox_enable_hdr",
             "seekbar_output_buffer_queue_limit", "checkbox_force_mtk_max_operating_rate", "list_hevc_low_latency_mode",
             "background_source", "background_image_url", "local_image_picker", "reset_background_image",

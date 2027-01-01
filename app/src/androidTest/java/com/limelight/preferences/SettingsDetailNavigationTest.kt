@@ -471,7 +471,7 @@ class SettingsDetailNavigationTest {
             "list_quit_behavior", "list_background_stream_behavior",
             "checkbox_control_only", "checkbox_lock_screen_after_disconnect", "checkbox_clipboard_sync_text",
             "checkbox_clipboard_sync_image", "checkbox_enable_stun",
-            "pref_framegen_pick_lossless_dll", "checkbox_framegen_enabled", "checkbox_framegen_adaptive_enabled",
+            "pref_framegen_pick_lossless_dll", "checkbox_framegen_enabled",
             "list_framegen_quality_preset", "pref_framegen_selftest", "checkbox_enable_hdr",
         )
     }

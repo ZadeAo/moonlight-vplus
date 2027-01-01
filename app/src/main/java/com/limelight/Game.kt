@@ -41,7 +41,6 @@ import com.limelight.binding.input.virtual_controller.VirtualController
 import com.limelight.binding.video.DolbyVisionCapabilityProbe
 import com.limelight.binding.video.MediaCodecDecoderRenderer
 import com.limelight.framegen.FramegenCapture
-import com.limelight.framegen.FramegenAdaptiveController
 import com.limelight.framegen.FramegenInterceptor
 import com.limelight.framegen.FramegenPerformanceEnricher
 import com.limelight.framegen.FramegenRuntimeConfig
@@ -446,7 +445,6 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
 
     private var decoderRenderer: MediaCodecDecoderRenderer? = null
     private var framegenCapture: FramegenCapture? = null
-    private val framegenAdaptiveController = FramegenAdaptiveController()
     private val framegenSurfaceGeneration = AtomicInteger(0)
     private var framegenInputHdrEnabled = false
     /** Final HDR decision after display and decoder capability negotiation. */
@@ -3593,7 +3591,6 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             shouldUseFullRangeHdr(prefConfig.hdrMode),
             framegenDisplayRefreshHz()
         ) ?: return
-        configureFramegenAdaptiveController(config)
         decoderRenderer?.setFramegenCaptureSwitchReady(false)
 
         val capture = FramegenCapture.create(
@@ -3628,22 +3625,6 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
                 Toast.makeText(this, R.string.toast_framegen_stream_enabled, Toast.LENGTH_LONG).show()
             }
         }
-    }
-
-    private fun configureFramegenAdaptiveController(config: FramegenRuntimeConfig) {
-        framegenAdaptiveController.configure(
-            FramegenAdaptiveController.Config(
-                inputFps = config.inputFps,
-                presentationFps = config.presentationFps,
-                adaptiveEnabled = config.adaptiveEnabled,
-                allowAdaptiveWithoutDoubling = config.allowAdaptiveWithoutDoubling,
-                internalWidth = config.internalWidth,
-                presentMode = config.presentMode,
-                slowFrameThresholdMs = config.slowFrameThresholdMs,
-                presentQueueMax = config.presentQueueMax,
-                cadenceBreakMs = config.cadenceBreakMs
-            )
-        )
     }
 
     private fun applyFramegenNativeConfig(config: FramegenRuntimeConfig) {
@@ -3725,7 +3706,6 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         framegenSurfaceGeneration.incrementAndGet()
         val capture = framegenCapture
         framegenCapture = null
-        framegenAdaptiveController.reset()
         decoderRenderer?.setFramegenCaptureSwitchReady(false)
         decoderRenderer?.framegenSurface = null
         enqueueFramegenSurfaceTask {
@@ -4043,9 +4023,6 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
     }
 
     override fun onPerfUpdateV(performanceInfo: PerformanceInfo) {
-        if (framegenCapture != null) {
-            framegenAdaptiveController.onPerformanceInfo(performanceInfo)
-        }
         enrichFramegenPerformanceInfo(performanceInfo)
         performanceOverlayManager?.updatePerformanceInfo(performanceInfo)
     }
@@ -4097,9 +4074,6 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
     }
 
     override fun onVideoFrameLoss(framesLost: Int, frameNumber: Int) {
-        if (framegenCapture != null) {
-            framegenAdaptiveController.onFrameLossEvent(framesLost, frameNumber)
-        }
     }
 
     private fun enrichFramegenPerformanceInfo(performanceInfo: PerformanceInfo) =
@@ -4107,9 +4081,7 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             performanceInfo,
             framegenActive = framegenCapture != null,
             baseFps = prefConfig.fps,
-            outputFps = framegenAdaptiveController.activePresentationFps
-                .takeIf { it > 0 }
-                ?: framegenPresentationFps()
+            outputFps = framegenPresentationFps()
         )
 
     fun removePerformanceInfoDisplay(display: PerformanceInfoDisplay) {

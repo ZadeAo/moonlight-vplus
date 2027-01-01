@@ -3949,7 +3949,6 @@ class StreamSettings : ThemedAppCompatActivity() {
             setupFramegenEnginePreference()
             setupFramegenLosslessDllPreference()
             setupFramegenEnabledPreference()
-            setupFramegenAdaptivePreference()
             setupFramegenRateModePreference()
             setupFramegenPacingModePreference()
             setupFramegenQualityPreference()
@@ -4098,27 +4097,6 @@ class StreamSettings : ThemedAppCompatActivity() {
                 }
         }
 
-        private fun setupFramegenAdaptivePreference() {
-            findPreference<CheckBoxPreference>(FramegenSettings.PREF_ADAPTIVE_ENABLED)?.onPreferenceChangeListener =
-                Preference.OnPreferenceChangeListener { _, newValue ->
-                    if (newValue == true) {
-                        val ctx = requireContext()
-                        val prefs = PreferenceManager.getDefaultSharedPreferences(ctx)
-                        if (!FramegenSettings.isReadyForUser(prefs)) {
-                            Toast.makeText(ctx, R.string.toast_framegen_need_lossless_dll, Toast.LENGTH_LONG).show()
-                            updateFramegenDllPreferenceSummary()
-                            return@OnPreferenceChangeListener false
-                        }
-                        if (!com.limelight.framegen.FramegenInterceptor.isAvailable()) {
-                            Toast.makeText(ctx, R.string.toast_framegen_unavailable, Toast.LENGTH_LONG).show()
-                            return@OnPreferenceChangeListener false
-                        }
-                    }
-                    view?.post { updateFramePacingLockPreference() }
-                    true
-                }
-        }
-
         private fun setupFramegenPacingModePreference() {
             val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
             val pacingModePref = findPreference<ListPreference>(FramegenSettings.PREF_PACING_MODE)
@@ -4197,7 +4175,6 @@ class StreamSettings : ThemedAppCompatActivity() {
         private fun isFramegenPacingLocked(): Boolean {
             val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
             return FramegenSettings.isUserEnabled(prefs) ||
-                FramegenSettings.isAdaptiveEnabled(prefs) ||
                 (FramegenSettings.isFrayxelEngine(prefs) && FramegenSettings.isAdaptivePtsEnabled(prefs))
         }
 
@@ -4882,19 +4859,7 @@ class StreamSettings : ThemedAppCompatActivity() {
                 )
             }
 
-            updateFramegenAdaptivePreferenceState(prefs, engineReady)
             updateFramePacingLockPreference()
-        }
-
-        private fun updateFramegenAdaptivePreferenceState(
-            prefs: SharedPreferences = PreferenceManager.getDefaultSharedPreferences(requireContext()),
-            engineReady: Boolean = FramegenSettings.isReadyForUser(prefs)
-        ) {
-            val showAdaptive = engineReady
-            findPreference<CheckBoxPreference>(FramegenSettings.PREF_ADAPTIVE_ENABLED)?.let { pref ->
-                updateRuntimeVisibility(pref, showAdaptive)
-                pref.isEnabled = showAdaptive
-            }
         }
 
         private fun updateFramegenQualityVisibility(selectedPreset: String?) {

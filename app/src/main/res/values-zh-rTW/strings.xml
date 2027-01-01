@@ -522,8 +522,6 @@
     <string name="summary_framegen_enabled">在手機端生成額外幀，讓串流更順滑。Frayxel 支援 2×～6× 且無需匯入 Lossless.dll；請選擇與螢幕刷新率匹配的倍率。\n開啟插幀後串流影格節奏會自動鎖定為「低延遲（優先回應速度）」。</string>
     <string name="summary_framegen_enabled_locked">請先解鎖開發者功能，再啟用插幀增強。</string>
     <string name="summary_framegen_enabled_needs_dll">請先匯入插幀引擎檔案，然後在下一次串流中啟用。</string>
-    <string name="title_framegen_adaptive_enabled">弱網補幀</string>
-    <string name="summary_framegen_adaptive_enabled">網路丟幀或實際幀率不穩時，啟用插幀補償到接近目前目標幀率；不要求串流幀率設為 60 FPS。</string>
     <string name="title_framegen_rate_mode">影格生成模式</string>
     <string name="summary_framegen_rate_mode">在固定倍率與自適應目標影格率之間二選一。固定倍率沿用 2×～6× 倍率；自適應依真實輸入時間戳與目標影格率生成插幀。下次串流生效。</string>
     <string name="framegen_rate_mode_fixed">固定倍率</string>

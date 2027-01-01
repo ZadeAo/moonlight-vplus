@@ -19,7 +19,6 @@ data class FramegenRuntimeConfig(
     val inputHdrEnabled: Boolean,
     val inputHdrMode: Int,
     val inputHdrFullRange: Boolean,
-    val adaptiveEnabled: Boolean,
     val adaptivePtsEnabled: Boolean,
     val pacingMode: String,
     val inputJitterBufferFrames: Int,
@@ -49,7 +48,6 @@ object FramegenRuntimePlanner {
         }
 
         return (regularRequested(prefs, inputFps) ||
-            FramegenSettings.isAdaptiveEnabled(prefs) ||
             (FramegenSettings.isFrayxelEngine(prefs) && FramegenSettings.isAdaptivePtsEnabled(prefs))) &&
             FramegenSettings.isCaptureResolutionSupported(width, height)
     }
@@ -101,10 +99,9 @@ object FramegenRuntimePlanner {
         }
 
         val regularEnabled = regularRequested(prefs, inputFps)
-        val adaptiveEnabled = FramegenSettings.isAdaptiveEnabled(prefs)
         val isFrayxelEngine = FramegenSettings.isFrayxelEngine(prefs)
         val adaptivePtsEnabled = isFrayxelEngine && FramegenSettings.isAdaptivePtsEnabled(prefs)
-        if (!regularEnabled && !adaptiveEnabled && !adaptivePtsEnabled) {
+        if (!regularEnabled && !adaptivePtsEnabled) {
             return null
         }
 
@@ -172,7 +169,6 @@ object FramegenRuntimePlanner {
             // the same PQ mode as HDR10 while dynamic metadata remains on the direct path.
             inputHdrMode = protocolHdrMode,
             inputHdrFullRange = inputHdrEnabled && inputHdrFullRange,
-            adaptiveEnabled = adaptiveEnabled,
             adaptivePtsEnabled = adaptivePtsEnabled,
             pacingMode = if (isFrayxel) {
                 FramegenSettings.pacingMode(prefs)
@@ -199,7 +195,7 @@ object FramegenRuntimePlanner {
             } else {
                 FramegenSettings.DEFAULT_DYNAMIC_MAX_DELAY_MS
             },
-            allowAdaptiveWithoutDoubling = (adaptiveEnabled || adaptivePtsEnabled) && !regularEnabled,
+            allowAdaptiveWithoutDoubling = adaptivePtsEnabled && !regularEnabled,
             internalWidth = FramegenSettings.resolveInternalWidth(prefs, width),
             outputScalePercent = FramegenSettings.outputScalePercent(prefs),
             presentMode = if (prefs.getBoolean(FramegenSettings.PREF_PRESENT_REAL_FIRST, false)) 1 else 0,

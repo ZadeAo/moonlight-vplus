@@ -6,7 +6,6 @@ import kotlin.math.roundToInt
 
 object FramegenSettings {
     const val PREF_ENABLED = "checkbox_framegen_enabled"
-    const val PREF_ADAPTIVE_ENABLED = "checkbox_framegen_adaptive_enabled"
     const val PREF_RATE_MODE = "list_framegen_rate_mode"
     const val PREF_ADAPTIVE_PTS_ENABLED = "checkbox_framegen_adaptive_pts_enabled"
     const val PREF_ADAPTIVE_TARGET_FPS = "seekbar_framegen_adaptive_target_fps"
@@ -86,9 +85,6 @@ object FramegenSettings {
 
     fun isUserEnabled(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(PREF_ENABLED, false)
-
-    fun isAdaptiveEnabled(prefs: SharedPreferences): Boolean =
-        prefs.getBoolean(PREF_ADAPTIVE_ENABLED, false)
 
     /** 帧生成模式：固定倍率或自适应目标帧率（二选一）。兼容旧版自适应开关。 */
     fun rateMode(prefs: SharedPreferences): String {

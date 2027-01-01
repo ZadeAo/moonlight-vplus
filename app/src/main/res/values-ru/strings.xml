@@ -1248,8 +1248,6 @@
     <string name="summary_framegen_enabled">Дополнительные кадры на телефоне для плавности. Frayxel поддерживает 2×–6× без Lossless.dll; выберите множитель под частоту экрана.\nСовет: при включённой генерации кадров установите «Вывод кадров» в режим «Низкая задержка», чтобы декодированные кадры сразу попадали в генерацию; итоговый ритм показа задаёт фазовый планировщик вывода.</string>
     <string name="summary_framegen_enabled_locked">Сначала откройте функции разработчика.</string>
     <string name="summary_framegen_enabled_needs_dll">Сначала импортируйте движок, затем включите для следующей трансляции.</string>
-    <string name="title_framegen_adaptive_enabled">Компенсация пропущенных кадров</string>
-    <string name="summary_framegen_adaptive_enabled">Генерация кадров при потерях пакетов и нестабильной доставке для удержания целевого FPS. Не требует установки 60 FPS.</string>
     <string name="title_framegen_quality_preset">Качество генерации</string>
     <string name="summary_framegen_quality_preset">Разрешение генерации относительно размера трансляции.</string>
     <string name="title_framegen_output_scale">Улучшение качества</string>
