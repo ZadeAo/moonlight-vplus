@@ -47,8 +47,10 @@ object FramegenRuntimePlanner {
             return false
         }
 
-        return (regularRequested(prefs, inputFps) ||
-            (FramegenSettings.isFrayxelEngine(prefs) && FramegenSettings.isAdaptivePtsEnabled(prefs))) &&
+        val adaptivePtsEnabled = FramegenSettings.isUserEnabled(prefs) &&
+            FramegenSettings.isFrayxelEngine(prefs) &&
+            FramegenSettings.isAdaptivePtsEnabled(prefs)
+        return (regularRequested(prefs, inputFps) || adaptivePtsEnabled) &&
             FramegenSettings.isCaptureResolutionSupported(width, height)
     }
 
@@ -57,7 +59,9 @@ object FramegenRuntimePlanner {
         inputFps: Int,
         displayRefreshHz: Float = 0f
     ): Int {
-        if (FramegenSettings.isFrayxelEngine(prefs) && FramegenSettings.isAdaptivePtsEnabled(prefs)) {
+        if (FramegenSettings.isUserEnabled(prefs) &&
+            FramegenSettings.isFrayxelEngine(prefs) &&
+            FramegenSettings.isAdaptivePtsEnabled(prefs)) {
             // 自适应非均匀插帧直接使用用户设置的目标帧率，仍以屏幕刷新率封顶。
             val target = FramegenSettings.adaptiveTargetFps(prefs)
             return if (displayRefreshHz > 1f) {
@@ -98,9 +102,11 @@ object FramegenRuntimePlanner {
             return null
         }
 
+        val userEnabled = FramegenSettings.isUserEnabled(prefs)
         val regularEnabled = regularRequested(prefs, inputFps)
         val isFrayxelEngine = FramegenSettings.isFrayxelEngine(prefs)
-        val adaptivePtsEnabled = isFrayxelEngine && FramegenSettings.isAdaptivePtsEnabled(prefs)
+        val adaptivePtsEnabled = userEnabled && isFrayxelEngine &&
+            FramegenSettings.isAdaptivePtsEnabled(prefs)
         if (!regularEnabled && !adaptivePtsEnabled) {
             return null
         }

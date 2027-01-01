@@ -4174,8 +4174,7 @@ class StreamSettings : ThemedAppCompatActivity() {
 
         private fun isFramegenPacingLocked(): Boolean {
             val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
-            return FramegenSettings.isUserEnabled(prefs) ||
-                (FramegenSettings.isFrayxelEngine(prefs) && FramegenSettings.isAdaptivePtsEnabled(prefs))
+            return FramegenSettings.isUserEnabled(prefs)
         }
 
         private fun updateFramePacingLockPreference() {
