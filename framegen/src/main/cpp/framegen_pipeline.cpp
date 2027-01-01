@@ -73,9 +73,10 @@ constexpr int32_t kUpscalerSgsr = 1;
 // Frayxel 异步双槽：采集线程只提交 GPU 录制任务，独立消费线程等待 fence、retire 并上采样/上屏。
 // 开关关闭时使用原有同步单槽路径；开启时输出帧副本固定为 2 套，不随运行时间增长。
 constexpr int kFrayxelAsyncSlots = 3;
-// 异步超分真实帧输出池：2 个 slot 在 OnComplete 延迟时会频繁撞租约，扩到 4 槽
-// 将同一 AHB 的复用间隔从 2 个输入帧(≈66ms)提高到 4 个(≈132ms)。
-constexpr uint32_t kRealOutputSlots = 4;
+// 异步真实帧输出池：租约必须持有到 SurfaceFlinger OnComplete（buffer 真正释放）之后，
+// 1 帧抖动缓冲下真实帧的展示提前量约 73ms，加释放回调延迟后需要 6 槽（≈150ms 回收周期）
+// 才能给 AHB 复用留出安全余量，避免下一帧写入正在显示的缓冲区造成鬼影。
+constexpr uint32_t kRealOutputSlots = 6;
 
 struct FrayxelAsyncJob {
     uint32_t slot{0};
@@ -259,7 +260,7 @@ bool waitQueueIdleWithTimeout(VkDevice device,
     return idle;
 }
 
-constexpr uint32_t kMaxInterpOutputBuffers = 8;
+constexpr uint32_t kMaxInterpOutputBuffers = 12;
 constexpr uint32_t kInterpOutputAcquireTimeoutMs = 6;
 
 struct InterpOutputBuffer {
@@ -277,6 +278,8 @@ struct ContextResources {
     AhbPtr realOutput1;
     AhbPtr realOutput2;
     AhbPtr realOutput3;
+    AhbPtr realOutput4;
+    AhbPtr realOutput5;
     uint32_t realOutputSlotCount{2};
     uint32_t fxRealOutputNext{0};
     std::array<InterpOutputBuffer, kMaxInterpOutputBuffers> interpOutputs{};
@@ -326,6 +329,12 @@ struct ContextResources {
     VkImage realOutput3Image{VK_NULL_HANDLE};
     VkDeviceMemory realOutput3Memory{VK_NULL_HANDLE};
     VkImageView realOutput3View{VK_NULL_HANDLE};
+    VkImage realOutput4Image{VK_NULL_HANDLE};
+    VkDeviceMemory realOutput4Memory{VK_NULL_HANDLE};
+    VkImageView realOutput4View{VK_NULL_HANDLE};
+    VkImage realOutput5Image{VK_NULL_HANDLE};
+    VkDeviceMemory realOutput5Memory{VK_NULL_HANDLE};
+    VkImageView realOutput5View{VK_NULL_HANDLE};
     std::atomic<uint32_t> interpOutputNext{0};
     std::atomic<uint32_t> lastInterpOutputIndex{0};
     VkImage lsfgOutputImage{VK_NULL_HANDLE};
@@ -374,10 +383,11 @@ struct ContextResources {
     // 阶段 3.3a-iii.b.2：descriptor pool + 2 个 ping-pong descriptor sets。
     // binding 1 (storage image dst) 在 pipeline 创建时一次性 pre-write 到 input0/input1View；
     // binding 0 (combined sampler src) 每次 dispatch 用本帧 decoder image view 覆盖。
+    // 异步 Frayxel 需要 3 个 input set + 6 个 realOutput set 共 9 个。
     VkDescriptorPool dsPool{VK_NULL_HANDLE};
-    VkDescriptorSet dsSets[7]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+    VkDescriptorSet dsSets[9]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
                               VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                              VK_NULL_HANDLE};
+                              VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkSampler rgbaSampler{VK_NULL_HANDLE};
     VkDescriptorSetLayout upscaleDsLayout{VK_NULL_HANDLE};
     VkPipelineLayout upscalePipelineLayout{VK_NULL_HANDLE};
@@ -528,6 +538,8 @@ struct ContextResources {
                 realOutput1.release();
                 realOutput2.release();
                 realOutput3.release();
+                realOutput4.release();
+                realOutput5.release();
                 for (auto& buffer : interpOutputs) {
                     buffer.ahb.release();
                 }
@@ -718,6 +730,12 @@ struct ContextResources {
         if (realOutput3View != VK_NULL_HANDLE) {
             vkDestroyImageView(ownerDevice, realOutput3View, nullptr);
         }
+        if (realOutput4View != VK_NULL_HANDLE) {
+            vkDestroyImageView(ownerDevice, realOutput4View, nullptr);
+        }
+        if (realOutput5View != VK_NULL_HANDLE) {
+            vkDestroyImageView(ownerDevice, realOutput5View, nullptr);
+        }
         for (auto& buffer : interpOutputs) {
             if (buffer.view != VK_NULL_HANDLE) {
                 vkDestroyImageView(ownerDevice, buffer.view, nullptr);
@@ -755,6 +773,12 @@ struct ContextResources {
         if (realOutput3Image != VK_NULL_HANDLE) {
             vkDestroyImage(ownerDevice, realOutput3Image, nullptr);
         }
+        if (realOutput4Image != VK_NULL_HANDLE) {
+            vkDestroyImage(ownerDevice, realOutput4Image, nullptr);
+        }
+        if (realOutput5Image != VK_NULL_HANDLE) {
+            vkDestroyImage(ownerDevice, realOutput5Image, nullptr);
+        }
         for (auto& buffer : interpOutputs) {
             if (buffer.image != VK_NULL_HANDLE) {
                 vkDestroyImage(ownerDevice, buffer.image, nullptr);
@@ -791,6 +815,12 @@ struct ContextResources {
         }
         if (realOutput3Memory != VK_NULL_HANDLE) {
             vkFreeMemory(ownerDevice, realOutput3Memory, nullptr);
+        }
+        if (realOutput4Memory != VK_NULL_HANDLE) {
+            vkFreeMemory(ownerDevice, realOutput4Memory, nullptr);
+        }
+        if (realOutput5Memory != VK_NULL_HANDLE) {
+            vkFreeMemory(ownerDevice, realOutput5Memory, nullptr);
         }
         for (auto& buffer : interpOutputs) {
             if (buffer.memory != VK_NULL_HANDLE) {
@@ -1009,6 +1039,8 @@ AHardwareBuffer* realOutputAhbFor(ContextResources& ctx, uint32_t index) {
         case 1: return ctx.realOutput1.get();
         case 2: return ctx.realOutput2.get();
         case 3: return ctx.realOutput3.get();
+        case 4: return ctx.realOutput4.get();
+        case 5: return ctx.realOutput5.get();
         default: return nullptr;
     }
 }
@@ -1019,6 +1051,8 @@ VkImage realOutputImageFor(ContextResources& ctx, uint32_t index) {
         case 1: return ctx.realOutput1Image;
         case 2: return ctx.realOutput2Image;
         case 3: return ctx.realOutput3Image;
+        case 4: return ctx.realOutput4Image;
+        case 5: return ctx.realOutput5Image;
         default: return VK_NULL_HANDLE;
     }
 }
@@ -1029,6 +1063,8 @@ VkImageView realOutputViewFor(ContextResources& ctx, uint32_t index) {
         case 1: return ctx.realOutput1View;
         case 2: return ctx.realOutput2View;
         case 3: return ctx.realOutput3View;
+        case 4: return ctx.realOutput4View;
+        case 5: return ctx.realOutput5View;
         default: return VK_NULL_HANDLE;
     }
 }
@@ -1074,7 +1110,9 @@ VkImage fxSlotRealImage(const ContextResources& ctx, uint32_t slot) {
     if (slot == 0) return ctx.realOutputImage;
     if (slot == 1) return ctx.realOutput1Image;
     if (slot == 2) return ctx.realOutput2Image;
-    return ctx.realOutput3Image;
+    if (slot == 3) return ctx.realOutput3Image;
+    if (slot == 4) return ctx.realOutput4Image;
+    return ctx.realOutput5Image;
 }
 
 VkDescriptorSet fxSlotInputDs(const ContextResources& ctx, uint32_t slot) {
@@ -1087,7 +1125,9 @@ VkDescriptorSet fxSlotRealDs(const ContextResources& ctx, uint32_t slot) {
     if (slot == 0) return ctx.dsSets[2];
     if (slot == 1) return ctx.dsSets[3];
     if (slot == 2) return ctx.dsSets[5];
-    return ctx.dsSets[6];
+    if (slot == 3) return ctx.dsSets[6];
+    if (slot == 4) return ctx.dsSets[7];
+    return ctx.dsSets[8];
 }
 
 VkImage fxSlotOutImage(const ContextResources& ctx, uint32_t slot, int32_t index) {
@@ -1199,6 +1239,8 @@ struct PresentFrame {
     AhbPtr ahb;
     int32_t stride{0};
     std::shared_ptr<PresentReadLease> lease;
+    // 异步 Frayxel 输出必须持有租约到 SF OnComplete；旧同步/回退路径沿用 OnCommit 释放。
+    bool holdLeaseUntilComplete{false};
     int32_t width{0};
     int32_t height{0};
     int32_t displayWidth{0};
@@ -1231,6 +1273,10 @@ struct PresentPacingStats {
     int64_t contentMaxNs{0};
     uint64_t lateSamples{0};
     int64_t lateMaxNs{0};
+    // SF OnComplete 回调相对该帧目标上屏时刻（desiredPresentNs）的延迟最大值：
+    // AHB 租约必须持有到 OnComplete 之后才可复用，该值用于核对池容量余量。
+    uint64_t releaseSamples{0};
+    int64_t releaseLagMaxNs{0};
 
     void resetWindow() {
         postSamples = 0;
@@ -1243,6 +1289,8 @@ struct PresentPacingStats {
         contentMaxNs = 0;
         lateSamples = 0;
         lateMaxNs = 0;
+        releaseSamples = 0;
+        releaseLagMaxNs = 0;
     }
 };
 
@@ -1356,6 +1404,7 @@ struct SurfacePendingFrame {
     PresentFrame frame;
     uint64_t epoch{0};
     int64_t desiredPresentNs{0};
+    int64_t commitNs{0};
 };
 
 std::mutex g_surfacePendingMutex;
@@ -2575,20 +2624,30 @@ bool copyAhbToWindowBuffer(const PresentFrame& frame, ANativeWindow_Buffer& dst)
     return true;
 }
 
-// OnCommit 在事务 apply 完成、准备上屏时就会回调（早于 OnComplete），在这里提前释放
-// PresentReadLease，避免生产者在 OnComplete 回调延迟时等 realOutput 复用等 5~20ms。
+// OnCommit 仅表示事务已经 apply、准备上屏，并不代表 SurfaceFlinger/显示已经读完 buffer
+//（NDK 文档：This callback does not mean buffers have been released）。
+// 异步 Frayxel 帧（holdLeaseUntilComplete=true）必须持有 PresentReadLease 到
+// onSurfaceTransactionComplete（buffer 真正可复用）才允许生产者重写，否则 1 帧抖动缓冲下
+// 真实帧 AHB 会在 latch 后 <1 vsync 被下一帧覆盖，产生严重鬼影。
+// 旧同步/回退路径维持 OnCommit 释放，避免改动未验证路径的等待行为。
 void onSurfaceTransactionCommit(void* context, ASurfaceTransactionStats*) {
     if (context == nullptr) {
         return;
     }
     const uint64_t seq =
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(context));
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
     std::shared_ptr<PresentReadLease> lease;
     AHardwareBuffer* ahb = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_surfacePendingMutex);
         auto it = g_surfacePendingFrames.find(seq);
         if (it == g_surfacePendingFrames.end()) {
+            return;
+        }
+        it->second.commitNs = nowNs;
+        if (it->second.frame.holdLeaseUntilComplete) {
             return;
         }
         lease = it->second.frame.lease;
@@ -2661,6 +2720,14 @@ void onSurfaceTransactionComplete(void* context, ASurfaceTransactionStats* stats
                     s.lateMaxNs = lateNs;
                 }
             }
+            const int64_t completeNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+            const int64_t releaseLagNs = completeNs - entry.desiredPresentNs;
+            s.releaseSamples += 1;
+            if (releaseLagNs > s.releaseLagMaxNs) {
+                s.releaseLagMaxNs = releaseLagNs;
+            }
         }
         if (g_surfaceLatchFrames % 120u == 0u && s.postSamples > 0u) {
             const double postAvgMs =
@@ -2674,7 +2741,7 @@ void onSurfaceTransactionComplete(void* context, ASurfaceTransactionStats* stats
                 g_vsyncPeriodNs.load(std::memory_order_acquire);
             LOGI("stage3.3c: pacing summary(surface) frames=%llu postInt "
                  "avg=%.2fmin=%.2fmax=%.2fms contentInt avg=%.2fmin=%.2fmax=%.2fms "
-                 "late>1ms=%llu lateMax=%.2fms vsync=%d period=%.3fms",
+                 "late>1ms=%llu lateMax=%.2fms releaseLag=%.2fms vsync=%d period=%.3fms",
                  static_cast<unsigned long long>(g_surfaceLatchFrames),
                  postAvgMs,
                  static_cast<double>(s.postMinNs) / 1e6,
@@ -2684,6 +2751,7 @@ void onSurfaceTransactionComplete(void* context, ASurfaceTransactionStats* stats
                  static_cast<double>(s.contentMaxNs) / 1e6,
                  static_cast<unsigned long long>(s.lateSamples),
                  static_cast<double>(s.lateMaxNs) / 1e6,
+                 static_cast<double>(s.releaseLagMaxNs) / 1e6,
                  vsyncPeriodNs > 0 ? 1 : 0,
                  static_cast<double>(vsyncPeriodNs) / 1e6);
             s.resetWindow();
@@ -3994,6 +4062,12 @@ void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
         resources.realOutput3View = VK_NULL_HANDLE;
         resources.realOutput3Image = VK_NULL_HANDLE;
         resources.realOutput3Memory = VK_NULL_HANDLE;
+        resources.realOutput4View = VK_NULL_HANDLE;
+        resources.realOutput4Image = VK_NULL_HANDLE;
+        resources.realOutput4Memory = VK_NULL_HANDLE;
+        resources.realOutput5View = VK_NULL_HANDLE;
+        resources.realOutput5Image = VK_NULL_HANDLE;
+        resources.realOutput5Memory = VK_NULL_HANDLE;
         resources.input1View = VK_NULL_HANDLE;
         resources.input1Image = VK_NULL_HANDLE;
         resources.input1Memory = VK_NULL_HANDLE;
@@ -4016,11 +4090,15 @@ void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
         resources.dsSets[4] = VK_NULL_HANDLE;
         resources.dsSets[5] = VK_NULL_HANDLE;
         resources.dsSets[6] = VK_NULL_HANDLE;
+        resources.dsSets[7] = VK_NULL_HANDLE;
+        resources.dsSets[8] = VK_NULL_HANDLE;
         resources.input1.release();
         resources.input2.release();
         resources.realOutput1.release();
         resources.realOutput2.release();
         resources.realOutput3.release();
+        resources.realOutput4.release();
+        resources.realOutput5.release();
         resources.realOutputSlotCount = 2;
         resources.fxAsyncEnabled = false;
         return;
@@ -4061,6 +4139,30 @@ void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
         if (resources.realOutput3Memory != VK_NULL_HANDLE) {
             vkFreeMemory(device, resources.realOutput3Memory, nullptr);
             resources.realOutput3Memory = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput4View != VK_NULL_HANDLE) {
+            vkDestroyImageView(device, resources.realOutput4View, nullptr);
+            resources.realOutput4View = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput4Image != VK_NULL_HANDLE) {
+            vkDestroyImage(device, resources.realOutput4Image, nullptr);
+            resources.realOutput4Image = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput4Memory != VK_NULL_HANDLE) {
+            vkFreeMemory(device, resources.realOutput4Memory, nullptr);
+            resources.realOutput4Memory = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput5View != VK_NULL_HANDLE) {
+            vkDestroyImageView(device, resources.realOutput5View, nullptr);
+            resources.realOutput5View = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput5Image != VK_NULL_HANDLE) {
+            vkDestroyImage(device, resources.realOutput5Image, nullptr);
+            resources.realOutput5Image = VK_NULL_HANDLE;
+        }
+        if (resources.realOutput5Memory != VK_NULL_HANDLE) {
+            vkFreeMemory(device, resources.realOutput5Memory, nullptr);
+            resources.realOutput5Memory = VK_NULL_HANDLE;
         }
         if (resources.input1View != VK_NULL_HANDLE) {
             vkDestroyImageView(device, resources.input1View, nullptr);
@@ -4127,11 +4229,15 @@ void releaseFrayxelAsyncExtrasLocked(ContextResources& resources) {
     resources.dsSets[4] = VK_NULL_HANDLE;
     resources.dsSets[5] = VK_NULL_HANDLE;
     resources.dsSets[6] = VK_NULL_HANDLE;
+    resources.dsSets[7] = VK_NULL_HANDLE;
+    resources.dsSets[8] = VK_NULL_HANDLE;
     resources.input1.reset();
     resources.input2.reset();
     resources.realOutput1.reset();
     resources.realOutput2.reset();
     resources.realOutput3.reset();
+    resources.realOutput4.reset();
+    resources.realOutput5.reset();
     resources.realOutputSlotCount = 2;
     resources.fxAsyncEnabled = false;
 }
@@ -4676,6 +4782,26 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
                     LOGW("Frayxel async: realOutput pool limited to 3 slots (%s)", e.what());
                     resources->realOutput3.reset();
                 }
+                if (resources->realOutput3 != nullptr) {
+                    try {
+                        resources->realOutput4 = allocateOwnedColorAhb(
+                            resources->presentWidth, resources->presentHeight,
+                            resources->presentAhbFormat);
+                    } catch (const std::exception& e) {
+                        LOGW("Frayxel async: realOutput pool limited to 4 slots (%s)", e.what());
+                        resources->realOutput4.reset();
+                    }
+                }
+                if (resources->realOutput4 != nullptr) {
+                    try {
+                        resources->realOutput5 = allocateOwnedColorAhb(
+                            resources->presentWidth, resources->presentHeight,
+                            resources->presentAhbFormat);
+                    } catch (const std::exception& e) {
+                        LOGW("Frayxel async: realOutput pool limited to 5 slots (%s)", e.what());
+                        resources->realOutput5.reset();
+                    }
+                }
             }
         }
         resources->realOutput = allocateOwnedColorAhb(
@@ -4686,7 +4812,10 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
         const bool useLargeInterpPool =
             static_cast<uint64_t>(resources->presentWidth) * resources->presentHeight <=
             1920ULL * 1080ULL;
-        const uint32_t desiredInterpBuffers = useLargeInterpPool ? 8u : 4u;
+        // 1080p 及以下 12 槽：普通释放点移到 ASurfaceTransaction OnComplete 后，
+        // 1 帧抖动缓冲下插帧租约持有时间约 65~80ms，且 PTS 抖动会出现连续 4 格跨度
+        //（单输入产出 3 张插帧），12 槽可保证 AHB 不会在 SF/显示读完前被覆盖。
+        const uint32_t desiredInterpBuffers = useLargeInterpPool ? 12u : 4u;
         resources->interpOutputCount = 0;
         for (uint32_t i = 0; i < desiredInterpBuffers; ++i) {
             try {
@@ -4847,7 +4976,7 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
                     resources->realOutput3Image = real3.image;
                     resources->realOutput3Memory = real3.memory;
                     resources->realOutput3View = real3.view;
-                    resources->realOutputSlotCount = kRealOutputSlots;
+                    resources->realOutputSlotCount = 4;
                 } catch (const std::exception& e) {
                     LOGW("Frayxel async: realOutput import limited to 3 slots (%s)", e.what());
                     if (resources->realOutput3View != VK_NULL_HANDLE) {
@@ -4865,6 +4994,64 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
                     resources->realOutput3.reset();
                     resources->realOutputSlotCount =
                         resources->realOutput2View != VK_NULL_HANDLE ? 3 : 2;
+                }
+            }
+            if (resources->fxAsyncEnabled && resources->realOutputSlotCount >= 4 &&
+                resources->realOutput4 != nullptr) {
+                try {
+                    auto real4 = importOwnedColorAhb(g_vk->device, g_vk->memProps,
+                                                     resources->realOutput4.get(),
+                                                     resources->presentWidth,
+                                                     resources->presentHeight,
+                                                     resources->presentVkFormat);
+                    resources->realOutput4Image = real4.image;
+                    resources->realOutput4Memory = real4.memory;
+                    resources->realOutput4View = real4.view;
+                    resources->realOutputSlotCount = 5;
+                } catch (const std::exception& e) {
+                    LOGW("Frayxel async: realOutput import limited to 4 slots (%s)", e.what());
+                    if (resources->realOutput4View != VK_NULL_HANDLE) {
+                        vkDestroyImageView(g_vk->device, resources->realOutput4View, nullptr);
+                    }
+                    if (resources->realOutput4Image != VK_NULL_HANDLE) {
+                        vkDestroyImage(g_vk->device, resources->realOutput4Image, nullptr);
+                    }
+                    if (resources->realOutput4Memory != VK_NULL_HANDLE) {
+                        vkFreeMemory(g_vk->device, resources->realOutput4Memory, nullptr);
+                    }
+                    resources->realOutput4View = VK_NULL_HANDLE;
+                    resources->realOutput4Image = VK_NULL_HANDLE;
+                    resources->realOutput4Memory = VK_NULL_HANDLE;
+                    resources->realOutput4.reset();
+                }
+            }
+            if (resources->fxAsyncEnabled && resources->realOutputSlotCount >= 5 &&
+                resources->realOutput5 != nullptr) {
+                try {
+                    auto real5 = importOwnedColorAhb(g_vk->device, g_vk->memProps,
+                                                     resources->realOutput5.get(),
+                                                     resources->presentWidth,
+                                                     resources->presentHeight,
+                                                     resources->presentVkFormat);
+                    resources->realOutput5Image = real5.image;
+                    resources->realOutput5Memory = real5.memory;
+                    resources->realOutput5View = real5.view;
+                    resources->realOutputSlotCount = kRealOutputSlots;
+                } catch (const std::exception& e) {
+                    LOGW("Frayxel async: realOutput import limited to 5 slots (%s)", e.what());
+                    if (resources->realOutput5View != VK_NULL_HANDLE) {
+                        vkDestroyImageView(g_vk->device, resources->realOutput5View, nullptr);
+                    }
+                    if (resources->realOutput5Image != VK_NULL_HANDLE) {
+                        vkDestroyImage(g_vk->device, resources->realOutput5Image, nullptr);
+                    }
+                    if (resources->realOutput5Memory != VK_NULL_HANDLE) {
+                        vkFreeMemory(g_vk->device, resources->realOutput5Memory, nullptr);
+                    }
+                    resources->realOutput5View = VK_NULL_HANDLE;
+                    resources->realOutput5Image = VK_NULL_HANDLE;
+                    resources->realOutput5Memory = VK_NULL_HANDLE;
+                    resources->realOutput5.reset();
                 }
             }
             for (uint32_t i = 0; i < resources->interpOutputCount; ++i) {
@@ -5698,8 +5885,13 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         g_context->input2View != VK_NULL_HANDLE;
     const bool asyncFxHasReal3 =
         asyncFx && g_context->realOutput3View != VK_NULL_HANDLE;
-    const uint32_t dsCount = asyncFx ? (asyncFxHasReal3 ? 7U : 6U)
-                                     : (needInput1 ? 3U : 2U);
+    const bool asyncFxHasReal4 =
+        asyncFxHasReal3 && g_context->realOutput4View != VK_NULL_HANDLE;
+    const bool asyncFxHasReal5 =
+        asyncFxHasReal4 && g_context->realOutput5View != VK_NULL_HANDLE;
+    const uint32_t dsCount = asyncFx
+        ? (asyncFxHasReal5 ? 9U : (asyncFxHasReal4 ? 8U : (asyncFxHasReal3 ? 7U : 6U)))
+        : (needInput1 ? 3U : 2U);
     VkDescriptorPoolSize poolSizes[2]{
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, dsCount },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dsCount },
@@ -5717,12 +5909,12 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         return rollbackPipelineCreationLocked();
     }
 
-    VkDescriptorSetLayout setLayouts[7]{
+    VkDescriptorSetLayout setLayouts[9]{
         g_context->dsLayout, g_context->dsLayout, g_context->dsLayout,
         g_context->dsLayout, g_context->dsLayout, g_context->dsLayout,
-        g_context->dsLayout,
+        g_context->dsLayout, g_context->dsLayout, g_context->dsLayout,
     };
-    VkDescriptorSet allocatedSets[7]{};
+    VkDescriptorSet allocatedSets[9]{};
     VkDescriptorSetAllocateInfo dsAi{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .pNext = nullptr,
@@ -5747,6 +5939,12 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         if (asyncFxHasReal3) {
             g_context->dsSets[6] = allocatedSets[6];
         }
+        if (asyncFxHasReal4) {
+            g_context->dsSets[7] = allocatedSets[7];
+        }
+        if (asyncFxHasReal5) {
+            g_context->dsSets[8] = allocatedSets[8];
+        }
     } else if (needInput1) {
         g_context->dsSets[0] = allocatedSets[0];
         g_context->dsSets[1] = allocatedSets[1];
@@ -5765,7 +5963,7 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
     const VkImageView realYuvDstView2 = g_context->realUpscaleEnabled
         ? g_context->realSourceViews[2]
         : g_context->realOutput2View;
-    VkDescriptorImageInfo dstInfos[7]{
+    VkDescriptorImageInfo dstInfos[9]{
         { VK_NULL_HANDLE, g_context->input0View, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, g_context->input1View, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, realYuvDstView0, VK_IMAGE_LAYOUT_GENERAL },
@@ -5773,10 +5971,12 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         { VK_NULL_HANDLE, g_context->input2View, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, realYuvDstView2, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, g_context->realOutput3View, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, g_context->realOutput4View, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, g_context->realOutput5View, VK_IMAGE_LAYOUT_GENERAL },
     };
-    VkWriteDescriptorSet preWrites[7]{};
+    VkWriteDescriptorSet preWrites[9]{};
     uint32_t preWriteCount = 0;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 9; ++i) {
         if (g_context->dsSets[i] == VK_NULL_HANDLE || dstInfos[i].imageView == VK_NULL_HANDLE) continue;
         preWrites[preWriteCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         preWrites[preWriteCount].dstSet = g_context->dsSets[i];
@@ -6168,7 +6368,8 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
                                  uint32_t sourceOrder,
                                  std::chrono::steady_clock::time_point dueAt = {},
                                  int64_t contentTimestampNs = 0,
-                                 int64_t desiredPresentNs = 0) {
+                                 int64_t desiredPresentNs = 0,
+                                 bool holdLeaseUntilComplete = false) {
     std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
     if (g_outputWindow == nullptr || srcAhb == nullptr) {
         return false;
@@ -6228,6 +6429,7 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
     frame.dataspace = windowDataspace;
     frame.desiredPresentNs = desiredPresentNs;
     frame.surfaceControl = g_surfaceControlHolder;
+    frame.holdLeaseUntilComplete = holdLeaseUntilComplete;
     try {
         frame.tag = tag != nullptr ? tag : "";
         AHardwareBuffer_acquire(srcAhb);
@@ -7257,7 +7459,7 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
                 enqueueAhbToPresenterLocked(
                     realAhb, tag, job.sourceFrame,
                     enqueuedInterp > 0 ? job.multiplier : 0U, dueAt,
-                    contentTs, desiredPresentNs);
+                    contentTs, desiredPresentNs, true);
             }
         }
         if (!ctx->realUpscaleEnabled) {
@@ -7412,7 +7614,7 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                         interpOutputAhbFor(
                             *ctx, ctx->lastInterpOutputIndex.load(std::memory_order_acquire)),
                         "interp-up", job.sourceFrame, i + 1U, dueAt, contentTs,
-                        desiredPresentNs)) {
+                        desiredPresentNs, true)) {
                     enqueuedInterp += 1;
                 }
             }
@@ -7453,7 +7655,7 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                 enqueueAhbToPresenterLocked(
                     realAhb, tag, job.sourceFrame,
                     enqueuedInterp > 0 ? job.multiplier : 0U, dueAt,
-                    contentTs, desiredPresentNs);
+                    contentTs, desiredPresentNs, true);
             }
         }
         if (!ctx->realUpscaleEnabled) {
@@ -8076,9 +8278,19 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
         ctx.realOutput2Image == VK_NULL_HANDLE) {
         return false;
     }
-    if (!ctx.realUpscaleEnabled && ctx.realOutputSlotCount >= kRealOutputSlots &&
-        (ctx.realOutput3Image == VK_NULL_HANDLE || ctx.dsSets[6] == VK_NULL_HANDLE)) {
-        return false;
+    if (!ctx.realUpscaleEnabled) {
+        if (ctx.realOutputSlotCount >= 4 &&
+            (ctx.realOutput3Image == VK_NULL_HANDLE || ctx.dsSets[6] == VK_NULL_HANDLE)) {
+            return false;
+        }
+        if (ctx.realOutputSlotCount >= 5 &&
+            (ctx.realOutput4Image == VK_NULL_HANDLE || ctx.dsSets[7] == VK_NULL_HANDLE)) {
+            return false;
+        }
+        if (ctx.realOutputSlotCount >= 6 &&
+            (ctx.realOutput5Image == VK_NULL_HANDLE || ctx.dsSets[8] == VK_NULL_HANDLE)) {
+            return false;
+        }
     }
     VkDevice device = g_vk->device;
     const auto frameStart = std::chrono::steady_clock::now();
@@ -8106,10 +8318,14 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
     uint32_t realOutputIndex = jobSlot;
     bool realSlotReserved = false;
     if (!ctx.realUpscaleEnabled) {
-        uint32_t chosen = acquireFrayxelRealSlot(ctx, jobSlot);
+        // 真实帧输出槽按 cursor 轮转（不再固定优先 jobSlot 0..2），让全部槽位均匀复用，
+        // 避免 1 帧抖动缓冲下同一 AHB 每 3 个输入帧就被重写一次。
+        const uint32_t realSlotCount = std::clamp<uint32_t>(ctx.realOutputSlotCount, 1U, kRealOutputSlots);
+        const uint32_t preferredSlot = ctx.fxRealOutputNext % realSlotCount;
+        uint32_t chosen = acquireFrayxelRealSlot(ctx, preferredSlot);
         if (chosen == UINT32_MAX) {
-            waitAhbReuseInternal(realOutputAhbFor(ctx, jobSlot), "realOutput", 2);
-            chosen = acquireFrayxelRealSlot(ctx, jobSlot);
+            waitAhbReuseInternal(realOutputAhbFor(ctx, preferredSlot), "realOutput", 2);
+            chosen = acquireFrayxelRealSlot(ctx, preferredSlot);
         }
         if (chosen == UINT32_MAX) {
             static std::atomic<uint64_t> s_reuseDrops{0};
@@ -8129,6 +8345,7 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
             return false;
         }
         realOutputIndex = chosen;
+        ctx.fxRealOutputNext = (chosen + 1U) % realSlotCount;
         realSlotReserved = true;
     }
     auto releaseJobSlot = [&ctx, jobSlot, &realOutputIndex, &realSlotReserved]() {
@@ -8609,11 +8826,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         ctx.fxNeedReset = true;
         ctx.fxOutputCredit = 0.0;
         ctx.fxSmoothedIntervalMs = 0.0;
-        // 固定倍率也复用统一输出网格状态；输入节奏断裂后重新锚定网格。
-        ctx.adaptivePtsLastNs = 0;
-        ctx.adaptivePtsAnchorNs = 0;
-        ctx.adaptivePtsLastTick = 0;
-        ctx.adaptivePtsTargetFps = 0;
+        // 输入节奏断裂时保留统一输出网格的锚点与刻度状态，仅本帧抑制插帧；
+        // 被抑制帧仍按网格时间戳上屏，下一帧沿用同一网格继续，避免重锚造成相位跳变。
         if (g_adaptive.cadenceBreakFrames == 1 ||
             (g_adaptive.cadenceBreakFrames % 60) == 0 ||
             logThisFrame) {
@@ -8836,19 +9050,23 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     // 固定倍率与自适应都走统一输出网格（仅在非 real-first 旧呈现模式下保留原比例插帧）：
     // 输入 PTS 抖动（实测 40fps 为 22/28ms 交替）会被真实帧吸附到最近的 120Hz 刻度，
     // 插帧也落在同一网格刻度上，输出槽位严格递增，不会产生同槽丢弃或跳槽。
-    const bool fixedGridMode = !adaptivePtsCapable && !suppressInterp &&
+    const bool fixedGridMode = !adaptivePtsCapable &&
         targetFpsNow >= 30 && !presentRealFirstMode && haveIntervalEstimate;
     const bool gridPacingMode = adaptivePtsCapable || fixedGridMode;
     bool adaptivePacing = false;
+    bool gridPlanActive = false;
     AdaptivePtsPlan adaptivePlan{};
-    if (gridPacingMode && !suppressInterp && targetFpsNow >= 30) {
+    if (gridPacingMode && targetFpsNow >= 30 && effectiveTimestampNs > 0) {
         const uint32_t maxInterps = static_cast<uint32_t>(
             std::clamp(ctx.fxInterpCapacity, 1, static_cast<int32_t>(FX_MAX_OUTPUTS)));
         adaptivePlan = buildAdaptivePtsPlan(
             ctx.adaptivePtsLastNs, ctx.adaptivePtsAnchorNs,
             ctx.adaptivePtsLastTick, ctx.adaptivePtsTargetFps,
             effectiveTimestampNs, targetFpsNow, maxInterps);
-        adaptivePacing = true;
+        gridPlanActive = true;
+        // 被抑制帧（cadence 恢复/高输入旁路）仍推进网格刻度并取网格时间戳，
+        // 只是不生成插帧；这样重置前后输出内容时间轴不会跳到原始 PTS 上。
+        adaptivePacing = !suppressInterp;
         ctx.fxOutputCredit = 0.0;
     } else if (gridPacingMode) {
         ctx.adaptivePtsLastNs = 0;
@@ -8857,8 +9075,8 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         ctx.adaptivePtsTargetFps = 0;
     }
     uint32_t generations = 0U;
-    if (adaptivePacing) {
-        generations = adaptivePlan.interpCount;
+    if (gridPlanActive) {
+        generations = suppressInterp ? 0U : adaptivePlan.interpCount;
     } else if (!suppressInterp && configuredMultiplier >= 2U &&
         targetFpsNow > 0 &&
         (ctx.pacingIntervalNs > 0 || ctx.fxSmoothedIntervalMs > 0.0)) {
@@ -8899,7 +9117,9 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             : 0;
     // 输出排期前瞻量必须小于 AHB 池的租约回收周期（Pool 满后采集线程会被复用等待阻塞）：
     // 1) 锚点/结束时延使用稳定输入间隔估算的突发长度 + 生产耗时；
-    // 2) 固定/动态节奏延迟按 interp/real 两组池的剩余余量限幅，避免把整条流水线推入阻塞。
+    // 2) 固定/动态节奏延迟按 interp/real 两组池的剩余余量限幅，避免把整条流水线推入阻塞；
+    //    余量必须额外扣掉 2 个输出周期：租约要保留到 SF 上屏后的 OnComplete 回调，
+    //    只按一个周期预留会在 1 帧缓冲下让 AHB 在显示读完前被下一帧覆盖。
     const int64_t outPeriodNs = targetPeriodNs > 0 ? targetPeriodNs : 8'333'333LL;
     const uint32_t maxGenerationCapacity = std::clamp<uint32_t>(
         configuredMultiplier - 1U, 1U, static_cast<uint32_t>(FX_MAX_OUTPUTS));
@@ -8929,7 +9149,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         (expectedGenerations > 0U
              ? static_cast<int64_t>(expectedGenerations - 1U) * outPeriodNs
              : 0);
-    const int64_t leadMarginNs = outPeriodNs;
+    const int64_t leadMarginNs = 2 * outPeriodNs;
     const int64_t realHeadroomNs =
         std::max<int64_t>(0, realCycleNs - baseRealLeadNs - leadMarginNs);
     const int64_t interpHeadroomNs =
@@ -8961,9 +9181,10 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     }
     const bool preferPtsSlots =
         haveIntervalEstimate && !(!adaptivePacing && presentRealFirstMode);
-    // 网格调度启用时真实帧也使用吸附后的内容时间戳，与插帧落在同一 120Hz 网格。
+    // 网格调度启用时真实帧也使用吸附后的内容时间戳，与插帧落在同一 120Hz 网格；
+    // 被抑制插帧的帧同样使用网格时间戳，避免内容时间轴出现 7~14ms 的非网格间隔。
     const int64_t realContentTimestampNs =
-        (adaptivePacing && adaptivePlan.realContentNs > 0)
+        (gridPlanActive && adaptivePlan.realContentNs > 0)
             ? adaptivePlan.realContentNs
             : effectiveTimestampNs;
     // 输入间隔估计稳定后只建立一次 PTS 槽位锚点，不再随间隔的小幅抖动重建；
