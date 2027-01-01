@@ -229,9 +229,15 @@ class MediaCodecDecoderRenderer(
     var framegenSurface: Surface? = null
     @Volatile
     private var framegenOutputSwitchPending = false
+    // 解码器输出 Surface 是否已经切到插帧 ImageReader（framegenSurface）。
+    // 只有此时 Image.timestamp 才进入插帧内容时间轴，才用 host PTS 映射替代到达时间。
+    @Volatile
+    private var framegenCaptureOutputActive = false
     private val framegenOutputSwitchReady = AtomicBoolean(false)
     private val framegenOutputSwitchRequested = AtomicBoolean(false)
     private val framegenOutputSwitchRetryCount = AtomicInteger(0)
+    @Volatile
+    private var framegenHostPtsLogCount = 0L
     @Volatile
     private var stopping = false
     private var reportedCrash = false
@@ -296,11 +302,16 @@ class MediaCodecDecoderRenderer(
     // itself is supported only by the async output path.
     private val needsHostPtsMapping: Boolean
         get() = framePacingController.burstBufferEnabled ||
-            (asyncModeEnabled && (useHostCadencePacing || framePacingController.isHostCadencePreciseSyncActive()))
+            (asyncModeEnabled && (useHostCadencePacing ||
+                framePacingController.isHostCadencePreciseSyncActive() ||
+                framegenCaptureOutputActive))
     // 直渲染档(MAX_SMOOTHNESS/CAP_FPS)无 vsync snap 兜底：一帧迟到即可见 hitch，故用较大 cushion
     // (3×MAD, floor 1ms)覆盖抖动分布。PRECISE_SYNC 路径(有 snap)将另建低 cushion 实例。
     private val hostCadenceClock =
         HostCadenceClock(cushionMul = 3.0, cushionFloorNs = 1_000_000L, enableDebugStats = BuildConfig.DEBUG)
+    // 插帧采集专用映射：滑动窗口最小 (now - hostPts) 偏移，避免 PI 积分在启动积压/网络迟到后
+    // 产生几十 ms 的慢漂移（0 帧缓冲排期余量小，慢漂移会反复触发迟到平移造成连续卡顿）。
+    private val framegenPtsClock = FramegenPtsClock()
 
     // Frame pacing and performance management (extracted)
     @Volatile private var framePacingController: FramePacingController
@@ -615,6 +626,10 @@ class MediaCodecDecoderRenderer(
                 decoder.setOutputSurface(targetSurface)
                 framegenOutputSwitchPending = false
                 framegenOutputSwitchRetryCount.set(0)
+                framegenCaptureOutputActive = true
+                framegenHostPtsLogCount = 0L
+                hostCadenceClock.reset()
+                framegenPtsClock.reset()
                 LimeLog.info(
                     "Framegen delayed capture switch to ImageReader after $reason " +
                         "elapsed=${SystemClock.uptimeMillis() - startMs}ms"
@@ -639,6 +654,7 @@ class MediaCodecDecoderRenderer(
                 }
                 framegenOutputSwitchPending = false
                 framegenOutputSwitchRetryCount.set(0)
+                framegenCaptureOutputActive = false
                 LimeLog.warning(
                     "Framegen delayed capture switch failed after $reason: " +
                         "${t.javaClass.simpleName}: ${t.message}; staying on direct SurfaceView"
@@ -1141,6 +1157,10 @@ class MediaCodecDecoderRenderer(
         framegenOutputSwitchRetryCount.set(0)
         framegenOutputSwitchPending =
             pendingFramegenSurface != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+        framegenCaptureOutputActive = !framegenOutputSwitchPending && pendingFramegenSurface != null
+        framegenHostPtsLogCount = 0L
+        hostCadenceClock.reset()
+        framegenPtsClock.reset()
         // The render target is released concurrently with codec recovery (activity relaunch,
         // stream stop). Fail with the exception type every configureAndStartDecoder caller
         // already treats as an invalid surface instead of crashing on a null dereference.
@@ -2119,6 +2139,11 @@ class MediaCodecDecoderRenderer(
         pacing: FramePacingController, codec: MediaCodec, recovery: CodecGeneration,
         bufferIndex: Int, senderPtsUs: Long, pacingPtsUs: Long,
     ) {
+        // 插帧采集激活时，解码输出 Surface 是 ImageReader，Image.timestamp 即插帧侧的内容时间轴；
+        // 不能用解码到达时刻（System.nanoTime()）：网络/调度抖动会直接进入插帧网格，
+        // 实测 35~50ms 到达间隔会跨 5 个 120Hz 刻度（单帧最多 3 个插帧）形成 16.67ms 空洞，
+        // 60ms+ 还会误触发 cadence break 清队列/重置 Frayxel。改用 host PTS 经时钟恢复后的
+        // 本地单调时间，保留主机出帧节奏并滤除到达抖动。
         if (prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED ||
             prefs.framePacing == PreferenceConfiguration.FRAME_PACING_EXPERIMENTAL_LOW_LATENCY ||
             prefs.framePacing == PreferenceConfiguration.FRAME_PACING_PRECISE_SYNC
@@ -2140,6 +2165,18 @@ class MediaCodecDecoderRenderer(
                     } else {
                         codec.releaseOutputBuffer(bufferIndex, 0)
                     }
+                } else if (framegenCaptureOutputActive && senderPtsUs >= 0) {
+                    val nowNs = System.nanoTime()
+                    val mappedNs = framegenPtsClock.mappedTimeNs(senderPtsUs, nowNs)
+                    val mappedCount = framegenHostPtsLogCount + 1L
+                    framegenHostPtsLogCount = mappedCount
+                    if (mappedCount == 1L || (mappedCount % 600L) == 0L) {
+                        LimeLog.info(
+                            "Framegen host PTS timestamp mapped n=$mappedCount " +
+                                "hostPts=${senderPtsUs}us lead=${(mappedNs - nowNs) / 1_000_000}ms"
+                        )
+                    }
+                    codec.releaseOutputBuffer(bufferIndex, mappedNs)
                 } else {
                     codec.releaseOutputBuffer(bufferIndex, System.nanoTime())
                 }
@@ -2649,6 +2686,56 @@ class MediaCodecDecoderRenderer(
         return needsRestart
     }
 
+    /**
+     * 链路诊断（每秒一行）：在同一 logcat 时间线上对比 RTT 与客户端各环节耗时，
+     * 用于区分外部网络慢与客户端控制线程调度/插帧消费链路卡顿。
+     * getEnetDiagStats() = [connected, rttMs, rttVarMs, maxAckProcUs, maxAckSchedUs, lastAckProcUs, lastAckSchedUs]
+     */
+    private fun logFramegenLinkDiagnostics(rttInfo: Long) {
+        val enet = try {
+            MoonBridge.getEnetDiagStats()
+        } catch (t: Throwable) {
+            null
+        }
+        val fg = FramegenInterceptor.getLinkDiagSnapshot()
+        if (enet == null && fg == null) return
+
+        val rttMs = (rttInfo ushr 32) and 0xFFFFFFFFL
+        val rttVarMs = rttInfo and 0xFFFFFFFFL
+        var connected = false
+        var procMaxUs = 0L
+        var procLastUs = 0L
+        var schedMaxUs = 0L
+        var schedLastUs = 0L
+        if (enet != null && enet.size >= 7) {
+            connected = enet[0] != 0L
+            procMaxUs = enet[3]
+            schedMaxUs = enet[4]
+            procLastUs = enet[5]
+            schedLastUs = enet[6]
+        }
+
+        val sb = StringBuilder(224)
+        sb.append("FramegenLinkDiag fg=").append(if (fg != null) 1 else 0)
+        sb.append(" enetConnected=").append(if (connected) 1 else 0)
+        sb.append(" rtt=").append(rttMs).append("ms(var=").append(rttVarMs).append("ms)")
+        sb.append(" enetAckProcMax=").append(procMaxUs / 1000.0).append("ms(last=")
+            .append(procLastUs / 1000.0).append("ms)")
+        sb.append(" enetSchedMax=").append(schedMaxUs / 1000.0).append("ms(last=")
+            .append(schedLastUs / 1000.0).append("ms)")
+        if (fg != null) {
+            sb.append(" workerQMax=").append(fg.workerQueueMaxMs).append("ms(avg=")
+                .append(fg.workerQueueAvgMs).append("ms,n=").append(fg.workerQueueSamples).append(")")
+            sb.append(" gpuFenceMax=").append(fg.gpuFenceMaxMs).append("ms(last=")
+                .append(fg.gpuFenceLastMs).append("ms)")
+            sb.append(" upscaleMax=").append(fg.upscaleWaitMaxMs).append("ms(last=")
+                .append(fg.upscaleWaitLastMs).append("ms)")
+        } else {
+            sb.append(" workerQMax=0(avg=0,n=0) gpuFenceMax=0ms(last=0ms) upscaleMax=0ms(last=0ms)")
+        }
+        LimeLog.info(sb.toString())
+    }
+
     private fun publishPyrowavePerformanceIfDue(nowMs: Long) {
         if (activeWindowVideoStats.measurementStartTimestamp == 0L ||
             nowMs < activeWindowVideoStats.measurementStartTimestamp + 1000
@@ -2700,6 +2787,7 @@ class MediaCodecDecoderRenderer(
         performanceInfo.renderedFps = fps.renderedFps
         performanceInfo.lostFrameRate = lostFrameRate
         performanceInfo.rttInfo = MoonBridge.getEstimatedRttInfo()
+        logFramegenLinkDiagnostics(performanceInfo.rttInfo)
         performanceInfo.framesWithHostProcessingLatency = lastTwo.framesWithHostProcessingLatency
         val hdr10PlusRuntime = hdr10PlusOutputObserver.snapshot()
         performanceInfo.hdrFormat = PyrowaveHdrFormatPolicy.resolve(
@@ -3066,6 +3154,7 @@ class MediaCodecDecoderRenderer(
             }
             val decodeTimeMs = lastTwo.decoderTimeMs.toFloat() / lastTwo.totalFramesReceived
             val rttInfo = MoonBridge.getEstimatedRttInfo()
+            logFramegenLinkDiagnostics(rttInfo)
             val lostFrameRate = lastTwo.framesLost.toFloat() / lastTwo.totalFrames * 100
             val minHostProcessingLatency = lastTwo.minHostProcessingLatency.code.toFloat() / 10
             val maxHostProcessingLatency = lastTwo.minHostProcessingLatency.code.toFloat() / 10

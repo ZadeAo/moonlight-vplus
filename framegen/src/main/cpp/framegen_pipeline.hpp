@@ -22,6 +22,13 @@ struct StatsSnapshot {
     int32_t lastBlitMs{0};
 };
 
+struct LinkDiagSnapshot {
+    uint32_t gpuFenceMaxMs{0};
+    uint32_t gpuFenceLastMs{0};
+    uint32_t upscaleWaitMaxMs{0};
+    uint32_t upscaleWaitLastMs{0};
+};
+
 bool ensureVulkanAhbReady(AHardwareBuffer* ahb, int width, int height, int format);
 bool ensureContextBootstrapped(AHardwareBuffer* decoderAhb,
                                int width,
@@ -34,6 +41,8 @@ bool probeImportDecoderAhb(AHardwareBuffer* decoderAhb,
                            int64_t sessionId = -1);
 bool prewarmContext(int width, int height);
 StatsSnapshot getStatsSnapshot();
+// 读取并清零自上次调用以来的 GPU 等待窗口峰值（ms）。
+LinkDiagSnapshot takeLinkDiagSnapshot();
 
 void reset(int64_t sessionId = 0);
 void setEngineConfig(int32_t engine,

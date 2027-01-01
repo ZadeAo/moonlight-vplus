@@ -172,6 +172,26 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeGetStats(
     return result;
 }
 
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_limelight_framegen_FramegenInterceptor_nativeGetDiagStats(
+        JNIEnv *env, jclass /* clazz */) {
+    const FramegenPipeline::LinkDiagSnapshot stats =
+        FramegenPipeline::takeLinkDiagSnapshot();
+    jlong values[] = {
+        static_cast<jlong>(stats.gpuFenceMaxMs),
+        static_cast<jlong>(stats.gpuFenceLastMs),
+        static_cast<jlong>(stats.upscaleWaitMaxMs),
+        static_cast<jlong>(stats.upscaleWaitLastMs),
+    };
+    constexpr jsize valueCount = static_cast<jsize>(sizeof(values) / sizeof(values[0]));
+    jlongArray result = env->NewLongArray(valueCount);
+    if (result == nullptr) {
+        return nullptr;
+    }
+    env->SetLongArrayRegion(result, 0, valueCount, values);
+    return result;
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativePrewarmContext(
         JNIEnv * /* env */, jclass /* clazz */, jint width, jint height) {

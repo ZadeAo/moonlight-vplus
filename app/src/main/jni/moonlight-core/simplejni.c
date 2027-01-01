@@ -358,6 +358,26 @@ Java_com_limelight_nvstream_jni_MoonBridge_getEstimatedRttInfo(JNIEnv *env, jcla
     return ((uint64_t)rtt << 32U) | variance;
 }
 
+JNIEXPORT jlongArray JNICALL
+Java_com_limelight_nvstream_jni_MoonBridge_getEnetDiagStats(JNIEnv *env, jclass clazz) {
+    uint32_t rtt = 0, variance = 0, maxProc = 0, maxSched = 0, lastProc = 0, lastSched = 0;
+    bool connected = LiGetEnetDiagInfo(&rtt, &variance, &maxProc, &maxSched, &lastProc, &lastSched);
+    jlong values[7] = {
+        connected ? 1LL : 0LL,
+        (jlong)rtt,
+        (jlong)variance,
+        (jlong)maxProc,
+        (jlong)maxSched,
+        (jlong)lastProc,
+        (jlong)lastSched,
+    };
+    jlongArray arr = (*env)->NewLongArray(env, 7);
+    if (arr != NULL) {
+        (*env)->SetLongArrayRegion(env, arr, 0, 7, values);
+    }
+    return arr;
+}
+
 JNIEXPORT jlong JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_getRtpVideoBytesReceived(JNIEnv *env, jclass clazz) {
     return (jlong)LiGetRTPVideoBytesReceived();

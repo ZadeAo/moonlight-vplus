@@ -176,3 +176,68 @@ class HostCadenceClock(
         }
     }
 }
+
+/**
+ * 插帧采集专用 host PTS -> 本地单调时间映射。
+ *
+ * 与 [HostCadenceClock] 的 PI（Kp/Ki）滤波不同：用最近 [windowFrames] 帧内
+ * `min(now - hostPts)` 作为传播偏移基准。启动积压/网络迟到只会让当前帧映射值
+ * 相对到达时间落后（交给插帧侧迟到重排处理），不会像积分项那样把基准偏移带偏
+ * 并在恢复期持续回漂几十 ms；0 帧缓冲排期余量很小，映射时间持续漂移会反复触发
+ * 迟到平移，表现为连续卡顿。
+ *
+ * 线程约束：非线程安全，只在解码输出回调线程使用。
+ */
+internal class FramegenPtsClock(
+    private val windowFrames: Int = 96,
+    private val cushionNs: Long = 2_000_000L,
+) {
+    private val offsetsNs = LongArray(windowFrames)
+    private var sampleCount = 0
+    private var nextIndex = 0
+    private var lastHostPtsUs = 0L
+    private var lastHostNs = 0L
+    private var lastMappedNs = 0L
+    private var initialized = false
+
+    fun reset() {
+        initialized = false
+        sampleCount = 0
+        nextIndex = 0
+        lastHostPtsUs = 0L
+        lastHostNs = 0L
+        lastMappedNs = 0L
+    }
+
+    fun mappedTimeNs(hostPtsUs: Long, nowNs: Long): Long {
+        val hostNs = hostPtsUs * 1000L
+        val discontinuity = initialized && (
+            hostPtsUs < lastHostPtsUs || (hostPtsUs - lastHostPtsUs) > 2_000_000L)
+        if (!initialized || discontinuity) {
+            sampleCount = 0
+            nextIndex = 0
+        }
+        offsetsNs[nextIndex] = nowNs - hostNs
+        nextIndex = (nextIndex + 1) % windowFrames
+        if (sampleCount < windowFrames) sampleCount++
+        val continuous = initialized && !discontinuity
+        lastHostPtsUs = hostPtsUs
+        initialized = true
+        var minOffset = Long.MAX_VALUE
+        for (i in 0 until sampleCount) {
+            if (offsetsNs[i] < minOffset) minOffset = offsetsNs[i]
+        }
+        val natural = hostNs + minOffset + cushionNs
+        // 路径延迟突然改善时窗口最小偏移会下跳，可能让映射时间戳回退；
+        // 插帧侧要求内容时间轴单调，这里按主机 PTS 增量推进保持单调。
+        val mapped = if (continuous && natural <= lastMappedNs) {
+            val hostDelta = (hostNs - lastHostNs).coerceAtLeast(1_000_000L)
+            lastMappedNs + hostDelta
+        } else {
+            natural
+        }
+        lastHostNs = hostNs
+        lastMappedNs = mapped
+        return mapped
+    }
+}

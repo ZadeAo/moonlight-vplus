@@ -138,7 +138,9 @@ class FramegenCapture private constructor(
                     val current = frame
                     val image = current.image
                     val workerStartNs = SystemClock.elapsedRealtimeNanos()
-                    val queueDelayMs = (workerStartNs - current.enqueueNs) / 1_000_000L
+                    val queueDelayNs = (workerStartNs - current.enqueueNs).coerceAtLeast(0L)
+                    val queueDelayMs = queueDelayNs / 1_000_000L
+                    FramegenInterceptor.recordWorkerQueueDelayNs(queueDelayNs)
 
                     try {
                         if (!released.get()) {

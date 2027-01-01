@@ -96,6 +96,7 @@ struct FrayxelAsyncJob {
     // 自适应非均匀插帧：按真实输入 PTS 计算的每个生成帧相位（0,1），与 validMask 位一一对应。
     bool adaptivePacing{false};
     bool ptsSlotScheduling{false};
+    bool catchupBypass{false};
     std::array<float, FX_MAX_OUTPUTS> interpPhases{};
     std::array<int64_t, FX_MAX_OUTPUTS> interpContentNs{};
 };
@@ -116,6 +117,7 @@ struct FrayxelPresentJob {
     uint32_t realOutputIndex{0};
     bool adaptivePacing{false};
     bool ptsSlotScheduling{false};
+    bool catchupBypass{false};
     std::array<float, FX_MAX_OUTPUTS> interpPhases{};
     std::array<int64_t, FX_MAX_OUTPUTS> interpContentNs{};
 };
@@ -260,7 +262,7 @@ bool waitQueueIdleWithTimeout(VkDevice device,
     return idle;
 }
 
-constexpr uint32_t kMaxInterpOutputBuffers = 12;
+constexpr uint32_t kMaxInterpOutputBuffers = 16;
 constexpr uint32_t kInterpOutputAcquireTimeoutMs = 6;
 
 struct InterpOutputBuffer {
@@ -283,7 +285,13 @@ struct ContextResources {
     uint32_t realOutputSlotCount{2};
     uint32_t fxRealOutputNext{0};
     std::array<InterpOutputBuffer, kMaxInterpOutputBuffers> interpOutputs{};
-    uint32_t interpOutputCount{2};
+    std::atomic<uint32_t> interpOutputCount{2};
+    // 动态池控制：bootstrap 只分配基础槽位（4 个），运行期按节奏延迟需求与租约压力
+    // 在 [基础, 内置上限] 内逐步扩容；上限按输出分辨率控制，避免 4K 下池膨胀。
+    uint32_t interpPoolMax{4};
+    uint32_t realOutputSlotMax{4};
+    std::mutex interpPoolMutex;
+    std::atomic<uint32_t> requestedInterpSlots{0};
     std::vector<AhbPtr> outputs;
     int32_t contextId{-1};
     uint32_t width{0};
@@ -447,11 +455,13 @@ struct ContextResources {
     int64_t adaptivePtsAnchorNs{0};
     int64_t adaptivePtsLastTick{0};
     int32_t adaptivePtsTargetFps{0};
-    // 输入到达抖动监测（steady_clock 单调到达时钟，不依赖解码 PTS 是否体现网络晚到）。
-    int64_t adaptiveArrivalLastNs{0};
-    double adaptiveArrivalGapEmaNs{0.0};
+    // 自适应重同步监测：映射内容时间间隔（不是到达间隔；到达迟到先走输出时间轴平移）。
+    double adaptiveContentGapEmaNs{0.0};
     int64_t adaptiveResyncCooldownUntilNs{0};
-    bool adaptiveArrivalSkipNextGap{false};
+    // 断流后瞬时突发大量堆积帧的追赶模式：映射内容时间落后到达时间过多时，
+    // 暂停插帧并按最早可呈现 vsync 快速消费真实帧，追平延迟后恢复插帧。
+    bool inputCatchupActive{false};
+    uint64_t inputCatchupFrames{0};
 
     // 动态延迟：最近窗口内的输入抖动样本，用于计算分位延迟并驱动 PTS 输出槽位。
     struct ArrivalJitterSample {
@@ -869,6 +879,24 @@ std::atomic<uint32_t> g_bootDecoderHeight{0};
 std::atomic<bool> g_hdrEnabled{false};
 std::atomic<int32_t> g_hdrMode{kHdrModeSdr};
 std::atomic<bool> g_hdrFullRange{false};
+// 链路诊断：GPU 等待窗口峰值（ms），由 takeLinkDiagSnapshot 读取并清零峰值。
+std::atomic<uint32_t> g_diagGpuFenceMaxMs{0};
+std::atomic<uint32_t> g_diagGpuFenceLastMs{0};
+std::atomic<uint32_t> g_diagUpscaleWaitMaxMs{0};
+std::atomic<uint32_t> g_diagUpscaleWaitLastMs{0};
+static void recordDiagMs(std::atomic<uint32_t>& maxSlot,
+                         std::atomic<uint32_t>& lastSlot,
+                         int64_t ms) {
+    if (ms < 0) {
+        return;
+    }
+    const uint32_t v = static_cast<uint32_t>(std::min<int64_t>(ms, UINT32_MAX));
+    lastSlot.store(v, std::memory_order_relaxed);
+    uint32_t cur = maxSlot.load(std::memory_order_relaxed);
+    while (v > cur &&
+           !maxSlot.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+    }
+}
 std::mutex g_contextMutex;
 std::unique_ptr<VulkanContext> g_vk;
 std::unique_ptr<ContextResources> g_context;
@@ -1017,21 +1045,24 @@ void waitAhbReuse(AHardwareBuffer* ahb, const char* tag) {
 }
 
 AHardwareBuffer* interpOutputAhbFor(ContextResources& ctx, uint32_t index) {
-    if (index >= kMaxInterpOutputBuffers || index >= ctx.interpOutputCount) {
+    if (index >= kMaxInterpOutputBuffers ||
+        index >= ctx.interpOutputCount.load(std::memory_order_acquire)) {
         return nullptr;
     }
     return ctx.interpOutputs[index].ahb.get();
 }
 
 VkImage interpOutputImageFor(ContextResources& ctx, uint32_t index) {
-    if (index >= kMaxInterpOutputBuffers || index >= ctx.interpOutputCount) {
+    if (index >= kMaxInterpOutputBuffers ||
+        index >= ctx.interpOutputCount.load(std::memory_order_acquire)) {
         return VK_NULL_HANDLE;
     }
     return ctx.interpOutputs[index].image;
 }
 
 VkImageView interpOutputViewFor(ContextResources& ctx, uint32_t index) {
-    if (index >= kMaxInterpOutputBuffers || index >= ctx.interpOutputCount) {
+    if (index >= kMaxInterpOutputBuffers ||
+        index >= ctx.interpOutputCount.load(std::memory_order_acquire)) {
         return VK_NULL_HANDLE;
     }
     return ctx.interpOutputs[index].view;
@@ -1173,11 +1204,17 @@ struct InterpOutputReservationGuard {
     InterpOutputReservationGuard& operator=(const InterpOutputReservationGuard&) = delete;
 };
 
+// 前向声明：动态扩容实现在 importOwnedColorAhb 之后。
+bool ensureInterpOutputBufferCount(ContextResources& ctx, uint32_t targetCount);
+bool growFrayxelRealOutputSlotsLocked(ContextResources& ctx, uint32_t targetCount);
+
 uint32_t acquireInterpOutputBuffer(ContextResources& ctx) {
-    const uint32_t count = std::clamp(ctx.interpOutputCount, 1u, kMaxInterpOutputBuffers);
+    const uint32_t poolCap = std::clamp(ctx.interpPoolMax, 1u, kMaxInterpOutputBuffers);
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = start + std::chrono::milliseconds(kInterpOutputAcquireTimeoutMs);
     auto hasFreeSlot = [&]() {
+        const uint32_t count = std::clamp(
+            ctx.interpOutputCount.load(std::memory_order_acquire), 1u, poolCap);
         for (uint32_t i = 0; i < count; ++i) {
             AHardwareBuffer* ahb = interpOutputAhbFor(ctx, i);
             if (ahb == nullptr) {
@@ -1194,6 +1231,8 @@ uint32_t acquireInterpOutputBuffer(ContextResources& ctx) {
 
     std::unique_lock<std::mutex> lock(g_presentLeaseMutex);
     for (;;) {
+        const uint32_t count = std::clamp(
+            ctx.interpOutputCount.load(std::memory_order_acquire), 1u, poolCap);
         const uint32_t next = ctx.interpOutputNext.load(std::memory_order_relaxed);
         uint32_t chosen = UINT32_MAX;
         for (uint32_t n = 0; n < count; ++n) {
@@ -1220,6 +1259,16 @@ uint32_t acquireInterpOutputBuffer(ContextResources& ctx) {
                      chosen, count, static_cast<long long>(waitMs));
             }
             return chosen;
+        }
+        // 按实际性能压力动态扩容：没有空闲槽时先尝试向上扩容一槽（上限内置），
+        // 成功则立即重试，失败才进入等待/超时降级。
+        if (count < poolCap) {
+            lock.unlock();
+            const bool grew = ensureInterpOutputBufferCount(ctx, count + 1u);
+            lock.lock();
+            if (grew) {
+                continue;
+            }
         }
         if (!g_interpPoolCv.wait_until(lock, deadline, hasFreeSlot)) {
             lock.unlock();
@@ -1500,6 +1549,7 @@ enum FramegenRuntimeMode : int32_t {
     kModeHighInputBypass = 1,
     kModeSlowCooldown = 2,
     kModeCadenceRecover = 3,
+    kModeCatchup = 4,
 };
 
 std::atomic<uint64_t> g_statsRealFrames{0};
@@ -1717,7 +1767,18 @@ uint64_t g_outputPhaseAppliedGeneration{0};
 // PTS → 刷新率槽位调度状态（由内容时间戳 + 节奏延迟映射到真实 vsync 网格）。
 bool g_outputPtsAnchored{false};
 int64_t g_outputPtsBaseOffsetNs{0};
+// 迟到重排累计平移量（仅用于输出积压判定时扣除，避免把主动平移当成积压触发重同步）。
+int64_t g_outputPtsLateShiftNs{0};
+// 迟到平移的池安全预算：由 dispatch 每帧按最大池容量计算后发布给输出排期使用。
+std::atomic<int64_t> g_outputPoolBaseInterpLeadNs{0};
+std::atomic<int64_t> g_outputPoolOutPeriodNs{8'333'333};
+std::atomic<int64_t> g_outputMaxExtraDelayNs{0};
 int64_t g_outputPtsLastBoundaryNs{0};
+
+int64_t currentOutputPtsLateShiftNs() {
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    return g_outputPtsLateShiftNs;
+}
 int64_t g_outputPtsLastContentNs{0};
 
 void resetOutputPhaseClockInternal(bool preservePtsAnchor) {
@@ -1728,6 +1789,7 @@ void resetOutputPhaseClockInternal(bool preservePtsAnchor) {
     if (!preservePtsAnchor) {
         g_outputPtsAnchored = false;
         g_outputPtsBaseOffsetNs = 0;
+        g_outputPtsLateShiftNs = 0;
     }
     g_outputPtsLastBoundaryNs = 0;
     g_outputPtsLastContentNs = 0;
@@ -1745,6 +1807,7 @@ void invalidateOutputPtsAnchor() {
     std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
     g_outputPtsAnchored = false;
     g_outputPtsBaseOffsetNs = 0;
+    g_outputPtsLateShiftNs = 0;
     g_outputPtsLastBoundaryNs = 0;
     g_outputPtsLastContentNs = 0;
 }
@@ -1901,6 +1964,7 @@ void anchorOutputPtsClock(int64_t inputPtsNs,
         g_outputPhaseNextAt = {};
         g_outputPtsAnchored = false;
         g_outputPtsBaseOffsetNs = 0;
+        g_outputPtsLateShiftNs = 0;
         g_outputPtsLastBoundaryNs = 0;
         g_outputPtsLastContentNs = 0;
     }
@@ -1939,6 +2003,7 @@ void anchorOutputPtsClock(int64_t inputPtsNs,
             ((rel + vsyncPeriod - 1) / vsyncPeriod) * vsyncPeriod;
     }
     g_outputPtsBaseOffsetNs = boundaryNs - inputPtsNs;
+    g_outputPtsLateShiftNs = 0;
     g_outputPtsAnchored = true;
     g_outputPtsLastBoundaryNs = 0;
     g_outputPtsLastContentNs = inputPtsNs;
@@ -1955,7 +2020,8 @@ void anchorOutputPtsClock(int64_t inputPtsNs,
 
 bool assignOutputPtsSlotDue(int64_t contentTimestampNs,
                             std::chrono::steady_clock::time_point* outDueAt,
-                            int64_t* outDesiredPresentNs) {
+                            int64_t* outDesiredPresentNs,
+                            bool catchupImmediate = false) {
     if (outDueAt != nullptr) {
         *outDueAt = {};
     }
@@ -1971,11 +2037,9 @@ bool assignOutputPtsSlotDue(int64_t contentTimestampNs,
     if (phaseGeneration != g_outputPhaseAppliedGeneration) {
         g_outputPtsAnchored = false;
         g_outputPtsBaseOffsetNs = 0;
+        g_outputPtsLateShiftNs = 0;
         g_outputPtsLastBoundaryNs = 0;
         g_outputPtsLastContentNs = 0;
-        return false;
-    }
-    if (!g_outputPtsAnchored) {
         return false;
     }
     const int64_t lastVsync = g_vsyncLastNs.load(std::memory_order_acquire);
@@ -2003,6 +2067,36 @@ bool assignOutputPtsSlotDue(int64_t contentTimestampNs,
     const int64_t leadNs =
         surfaceDirect ? surfaceControlApplyLeadNs() : (intervalNs / 4);
     const int64_t postOffsetNs = surfaceDirect ? 0 : kPostAfterVsyncNs;
+    if (catchupImmediate) {
+        // 追赶模式：断流后瞬间堆积的大量帧不插帧、不加节奏延迟、不做迟到平移，
+        // 真实帧直接排到最近可呈现 vsync；同槽由入队去重保留最新帧，快速丢弃过期积压，
+        // 追平到正常延迟后由 dispatch 退出追赶并恢复正常插帧/锚点排期。
+        int64_t boundaryNs = lastVsync + vsyncPeriod;
+        const int64_t catchupMinBoundaryNs = nowNs + leadNs - postOffsetNs;
+        if (catchupMinBoundaryNs > lastVsync) {
+            const int64_t minRel = catchupMinBoundaryNs - lastVsync;
+            boundaryNs = lastVsync +
+                ((minRel + vsyncPeriod - 1) / vsyncPeriod) * vsyncPeriod;
+        }
+        if (g_outputPtsLastBoundaryNs > 0 && boundaryNs < g_outputPtsLastBoundaryNs) {
+            boundaryNs = g_outputPtsLastBoundaryNs;
+        }
+        g_outputPtsLastBoundaryNs = std::max(g_outputPtsLastBoundaryNs, boundaryNs);
+        g_outputPtsLastContentNs = contentTimestampNs;
+        const int64_t chosenPostNs = boundaryNs + postOffsetNs;
+        if (outDueAt != nullptr) {
+            *outDueAt = std::chrono::steady_clock::time_point(
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::nanoseconds(chosenPostNs)));
+        }
+        if (outDesiredPresentNs != nullptr && surfaceDirect) {
+            *outDesiredPresentNs = boundaryNs;
+        }
+        return true;
+    }
+    if (!g_outputPtsAnchored) {
+        return false;
+    }
     const int64_t delayNs =
         std::max<int64_t>(0, g_outputPacingDelayNs.load(std::memory_order_acquire));
     const int64_t targetNs =
@@ -2014,6 +2108,91 @@ bool assignOutputPtsSlotDue(int64_t contentTimestampNs,
     int64_t boundaryNs = lastVsync + k * vsyncPeriod;
     const int64_t minBoundaryNs = nowNs + leadNs - postOffsetNs;
     if (boundaryNs < minBoundaryNs) {
+        // 迟到重排：映射时间相对到达时间的滞后已超过当前排期预算（排期目标落到最小呈现
+        // 提前量之后）。旧逻辑把每个输出单独钳到同一 vsync，会让同一帧的插帧/真实帧或
+        // 网络突发多帧的输出互相同槽覆盖，画面一次跳过 40~100ms。这里改为把整条 PTS
+        // 输出时间轴按 vsync 整数倍向前平移，使当前输出落到下一个可呈现槽位，后续输出
+        // 保持原有 8.33ms 相对间距，不再同槽覆盖。
+        int64_t targetBoundaryNs = lastVsync + vsyncPeriod;
+        if (minBoundaryNs > lastVsync) {
+            const int64_t minRel = minBoundaryNs - lastVsync;
+            targetBoundaryNs = lastVsync +
+                ((minRel + vsyncPeriod - 1) / vsyncPeriod) * vsyncPeriod;
+        }
+        if (g_outputPtsLastBoundaryNs > 0 &&
+            targetBoundaryNs <= g_outputPtsLastBoundaryNs) {
+            // 与上一帧已排出的槽位冲突时顺延一个 vsync，保留上一帧内容而不是同槽替换。
+            targetBoundaryNs = g_outputPtsLastBoundaryNs + vsyncPeriod;
+        }
+        const int64_t shiftNs = targetBoundaryNs - boundaryNs;
+        if (shiftNs > 0) {
+            // 迟到平移必须受最大 AHB 池安全延迟预算限制：总有效延迟（节奏延迟 + 累计平移）
+            // 超过池安全余量后，buffer 会在显示扫描期间被复用产生重影。
+            const int64_t maxExtraDelayNs =
+                g_outputMaxExtraDelayNs.load(std::memory_order_acquire);
+            const int64_t remainingShiftNs =
+                maxExtraDelayNs - delayNs - g_outputPtsLateShiftNs;
+            int64_t appliedShiftNs = 0;
+            if (remainingShiftNs >= vsyncPeriod) {
+                const int64_t maxAlignedShiftNs =
+                    (remainingShiftNs / vsyncPeriod) * vsyncPeriod;
+                appliedShiftNs = std::min(shiftNs, maxAlignedShiftNs);
+            }
+            if (appliedShiftNs > 0) {
+                g_outputPtsBaseOffsetNs += appliedShiftNs;
+                g_outputPtsLateShiftNs += appliedShiftNs;
+                if (g_context != nullptr && g_vk != nullptr &&
+                    g_vk->device != VK_NULL_HANDLE) {
+                    ContextResources& shiftCtx = *g_context;
+                    const int64_t baseLeadMargin =
+                        g_outputPoolBaseInterpLeadNs.load(std::memory_order_acquire);
+                    const int64_t outPeriod =
+                        g_outputPoolOutPeriodNs.load(std::memory_order_acquire);
+                    if (outPeriod > 0) {
+                        const int64_t needInterpNs =
+                            delayNs + g_outputPtsLateShiftNs + baseLeadMargin;
+                        const uint32_t wantInterp = std::clamp<uint32_t>(
+                            static_cast<uint32_t>(
+                                (needInterpNs + outPeriod - 1) / outPeriod),
+                            4U,
+                            std::clamp(shiftCtx.interpPoolMax, 1U, kMaxInterpOutputBuffers));
+                        if (shiftCtx.interpOutputCount.load(std::memory_order_acquire) <
+                            wantInterp) {
+                            ensureInterpOutputBufferCount(shiftCtx, wantInterp);
+                        }
+                    }
+                }
+                if (appliedShiftNs == shiftNs) {
+                    boundaryNs = targetBoundaryNs;
+                } else {
+                    boundaryNs += appliedShiftNs;
+                }
+                static std::atomic<uint64_t> sLateShifts{0};
+                const uint64_t shifts =
+                    sLateShifts.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (shifts <= 8 || (shifts % 60) == 0) {
+                    if (appliedShiftNs == shiftNs) {
+                        LOGW("stage3.3d: late timeline shift +%.2fms lag=%.2fms "
+                             "totalShift=%.2fms lastBoundary=%lld",
+                             static_cast<double>(appliedShiftNs) / 1e6,
+                             static_cast<double>(minBoundaryNs - targetNs) / 1e6,
+                             static_cast<double>(g_outputPtsLateShiftNs) / 1e6,
+                             static_cast<long long>(g_outputPtsLastBoundaryNs));
+                    } else {
+                        LOGW("stage3.3d: late timeline shift capped %.2f->%.2fms "
+                             "lag=%.2fms totalShift=%.2fms maxExtra=%.2fms",
+                             static_cast<double>(shiftNs) / 1e6,
+                             static_cast<double>(appliedShiftNs) / 1e6,
+                             static_cast<double>(minBoundaryNs - targetNs) / 1e6,
+                             static_cast<double>(g_outputPtsLateShiftNs) / 1e6,
+                             static_cast<double>(maxExtraDelayNs) / 1e6);
+                    }
+                }
+            }
+        }
+    }
+    if (boundaryNs < minBoundaryNs) {
+        // 迟到平移被池安全预算截断（或预算已用尽）时，沿用最小呈现边界兜底。
         if (minBoundaryNs <= lastVsync) {
             boundaryNs = lastVsync + vsyncPeriod;
         } else {
@@ -2044,13 +2223,15 @@ bool assignOutputPtsSlotDue(int64_t contentTimestampNs,
 std::chrono::steady_clock::time_point assignOutputPhaseDueForContent(
     int64_t contentTimestampNs,
     bool preferPtsSlots,
-    int64_t* outDesiredPresentNs) {
+    int64_t* outDesiredPresentNs,
+    bool catchupImmediate = false) {
     if (outDesiredPresentNs != nullptr) {
         *outDesiredPresentNs = 0;
     }
-    if (preferPtsSlots && contentTimestampNs > 0) {
+    if ((preferPtsSlots || catchupImmediate) && contentTimestampNs > 0) {
         std::chrono::steady_clock::time_point dueAt{};
-        if (assignOutputPtsSlotDue(contentTimestampNs, &dueAt, outDesiredPresentNs)) {
+        if (assignOutputPtsSlotDue(contentTimestampNs, &dueAt, outDesiredPresentNs,
+                                   catchupImmediate)) {
             return dueAt;
         }
     }
@@ -2074,6 +2255,17 @@ int64_t outputPhaseBacklogExcessNs(int64_t nowNs,
     const int64_t steadySlackNs = extraLeadNs + leadNs + intervalNs;
     return std::max<int64_t>(
         0, g_outputPhaseLastBoundaryNs - nowNs - steadySlackNs);
+}
+
+// PTS 槽位模式下的输出积压：最后排期边界超出“正常前瞻（延迟 + 突发前瞻）+ 迟到平移量”的部分。
+// 迟到平移是主动吸收到达迟到，必须从积压里扣除，避免平移后被误判成输出积压而清队列重同步。
+int64_t outputPtsBacklogExcessNs(int64_t nowNs, int64_t baseLeadNs) {
+    std::lock_guard<std::mutex> lock(g_outputPhaseMutex);
+    if (g_outputPtsLastBoundaryNs <= 0) {
+        return 0;
+    }
+    const int64_t slackNs = baseLeadNs + g_outputPtsLateShiftNs;
+    return std::max<int64_t>(0, g_outputPtsLastBoundaryNs - nowNs - slackNs);
 }
 
 using VsPost64Fn = void (*)(void*, void (*)(int64_t, void*), void*);
@@ -3640,6 +3832,123 @@ ImportedImage createDeviceColorImage(VkDevice device,
     return out;
 }
 
+// 动态扩容插帧输出 AHB 池：按需追加槽位到目标数量，受内置上限 ctx.interpPoolMax 限制。
+// 只在 consumer（异步）或 sync dispatch 线程调用；内部用 interpPoolMutex 串行化。
+bool ensureInterpOutputBufferCount(ContextResources& ctx, uint32_t targetCount) {
+    if (g_vk == nullptr || g_vk->device == VK_NULL_HANDLE ||
+        g_context == nullptr || g_context.get() != &ctx) {
+        return false;
+    }
+    const uint32_t cap = std::clamp(ctx.interpPoolMax, 1U, kMaxInterpOutputBuffers);
+    targetCount = std::min(targetCount, cap);
+    std::lock_guard<std::mutex> lock(ctx.interpPoolMutex);
+    const uint32_t before = ctx.interpOutputCount.load(std::memory_order_acquire);
+    if (targetCount <= before) {
+        return false;
+    }
+    uint32_t count = before;
+    while (count < targetCount && count < kMaxInterpOutputBuffers) {
+        try {
+            AhbPtr ahb = allocateOwnedColorAhb(
+                ctx.presentWidth, ctx.presentHeight, ctx.presentAhbFormat);
+            ImportedImage import = importOwnedColorAhb(
+                g_vk->device, g_vk->memProps, ahb.get(),
+                ctx.presentWidth, ctx.presentHeight, ctx.presentVkFormat);
+            InterpOutputBuffer& slot = ctx.interpOutputs[count];
+            slot.ahb = std::move(ahb);
+            slot.image = import.image;
+            slot.memory = import.memory;
+            slot.view = import.view;
+            count += 1U;
+            ctx.interpOutputCount.store(count, std::memory_order_release);
+            LOGI("interpOutput AHB pool grown -> %u/%u slots present=%ux%u",
+                 count, cap, ctx.presentWidth, ctx.presentHeight);
+        } catch (const std::exception& e) {
+            LOGW("interpOutput AHB pool grow failed at %u/%u slots: %s",
+                 count, cap, e.what());
+            break;
+        }
+    }
+    return ctx.interpOutputCount.load(std::memory_order_acquire) > before;
+}
+
+// 动态扩容异步 Frayxel 真实帧输出槽（仅 !realUpscaleEnabled 路径；realUpscaleEnabled 保持
+// bootstrap 静态分配）。调用方需持有 g_contextMutex（dispatch 线程），上限内置为 ctx.realOutputSlotMax。
+bool growFrayxelRealOutputSlotsLocked(ContextResources& ctx, uint32_t targetCount) {
+    if (g_vk == nullptr || g_vk->device == VK_NULL_HANDLE || ctx.realUpscaleEnabled ||
+        g_context == nullptr || g_context.get() != &ctx) {
+        return false;
+    }
+    const uint32_t cap = std::clamp(ctx.realOutputSlotMax, 1U, kRealOutputSlots);
+    targetCount = std::min(targetCount, cap);
+    const uint32_t before = ctx.realOutputSlotCount;
+    if (targetCount <= before || before < 3U) {
+        return false;
+    }
+    VkDevice device = g_vk->device;
+    for (uint32_t idx = before; idx < targetCount && idx < kRealOutputSlots; ++idx) {
+        VkDescriptorSet ds = fxSlotRealDs(ctx, idx);
+        if (ds == VK_NULL_HANDLE) {
+            LOGW("Frayxel realOutput grow stopped at slot=%u: descriptor set unavailable", idx);
+            break;
+        }
+        try {
+            AhbPtr ahb = allocateOwnedColorAhb(
+                ctx.presentWidth, ctx.presentHeight, ctx.presentAhbFormat);
+            ImportedImage import = importOwnedColorAhb(
+                device, g_vk->memProps, ahb.get(),
+                ctx.presentWidth, ctx.presentHeight, ctx.presentVkFormat);
+            // binding0（decoder 源）每次 dispatch 会覆盖；这里补上 binding1 的真实帧输出目标。
+            VkDescriptorImageInfo dstInfo{
+                VK_NULL_HANDLE, import.view, VK_IMAGE_LAYOUT_GENERAL,
+            };
+            VkWriteDescriptorSet write{
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .pNext = nullptr,
+                .dstSet = ds,
+                .dstBinding = 1,
+                .dstArrayElement = 0,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                .pImageInfo = &dstInfo,
+                .pBufferInfo = nullptr,
+                .pTexelBufferView = nullptr,
+            };
+            vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+            switch (idx) {
+                case 3:
+                    ctx.realOutput3 = std::move(ahb);
+                    ctx.realOutput3Image = import.image;
+                    ctx.realOutput3Memory = import.memory;
+                    ctx.realOutput3View = import.view;
+                    break;
+                case 4:
+                    ctx.realOutput4 = std::move(ahb);
+                    ctx.realOutput4Image = import.image;
+                    ctx.realOutput4Memory = import.memory;
+                    ctx.realOutput4View = import.view;
+                    break;
+                case 5:
+                    ctx.realOutput5 = std::move(ahb);
+                    ctx.realOutput5Image = import.image;
+                    ctx.realOutput5Memory = import.memory;
+                    ctx.realOutput5View = import.view;
+                    break;
+                default:
+                    break;
+            }
+            ctx.realOutputSlotCount = idx + 1U;
+            LOGI("Frayxel realOutput pool grown -> %u/%u slots present=%ux%u",
+                 ctx.realOutputSlotCount, cap, ctx.presentWidth, ctx.presentHeight);
+        } catch (const std::exception& e) {
+            LOGW("Frayxel realOutput pool grow failed at slot=%u/%u: %s",
+                 idx, cap, e.what());
+            break;
+        }
+    }
+    return ctx.realOutputSlotCount > before;
+}
+
 std::vector<uint8_t> loadTranslatedShader(const std::string& name) {
     return Extract::translateShader(Extract::getShader(name));
 }
@@ -4430,12 +4739,14 @@ void ensureFrayxelStreamLocked(ContextResources& resources) {
     }
 
     LOGI("Frayxel stream ready mode=%d requestedMode=%d mult=%d requestedMult=%d interpCap=%d "
-         "async=%d format=%d size=%ux%u caps=%#x",
+         "interpPool=%u/%u realPool=%u/%u async=%d format=%d size=%ux%u caps=%#x",
          resources.fxMode,
          g_frayxelMode.load(std::memory_order_acquire),
          resources.fxMultiplier,
          std::clamp(g_frayxelMultiplier.load(std::memory_order_acquire), 2, 6),
          resources.fxInterpCapacity,
+         resources.interpOutputCount.load(std::memory_order_acquire), resources.interpPoolMax,
+         resources.realOutputSlotCount, resources.realOutputSlotMax,
          static_cast<int>(resources.fxAsyncEnabled),
          static_cast<int>(resources.fxFormat),
          resources.width, resources.height,
@@ -4753,6 +5064,16 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
         resources->realUpscaleEnabled =
             resources->presentWidth != resources->streamWidth ||
             resources->presentHeight != resources->streamHeight;
+        // 动态池内置上限：1080p 及以下 interp 最多 12 槽、real 最多 6 槽；
+        // 更高分辨率仍封顶 4 槽，避免 4K 下按最大槽位膨胀显存。
+        // realUpscaleEnabled 路径暂时保持 bootstrap 静态分配，上限沿用 6 槽。
+        const bool largeOutputPool =
+            static_cast<uint64_t>(resources->presentWidth) * resources->presentHeight <=
+            1920ULL * 1080ULL;
+        resources->interpPoolMax = largeOutputPool ? kMaxInterpOutputBuffers : 4U;
+        resources->realOutputSlotMax = resources->realUpscaleEnabled
+            ? kRealOutputSlots
+            : (largeOutputPool ? kRealOutputSlots : 4U);
         const auto allocateStart = std::chrono::steady_clock::now();
         resources->input0 = allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat);
         // Frayxel 同步路径只读 input0；LSFG 与 Frayxel 异步双槽才需要 input1（整帧乒乓）。
@@ -4786,7 +5107,7 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
                     LOGW("Frayxel async: realOutput pool limited to 3 slots (%s)", e.what());
                     resources->realOutput3.reset();
                 }
-                if (resources->realOutput3 != nullptr) {
+                if (resources->realUpscaleEnabled && resources->realOutput3 != nullptr) {
                     try {
                         resources->realOutput4 = allocateOwnedColorAhb(
                             resources->presentWidth, resources->presentHeight,
@@ -4796,7 +5117,7 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
                         resources->realOutput4.reset();
                     }
                 }
-                if (resources->realOutput4 != nullptr) {
+                if (resources->realUpscaleEnabled && resources->realOutput4 != nullptr) {
                     try {
                         resources->realOutput5 = allocateOwnedColorAhb(
                             resources->presentWidth, resources->presentHeight,
@@ -4810,16 +5131,10 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
         }
         resources->realOutput = allocateOwnedColorAhb(
             resources->presentWidth, resources->presentHeight, resources->presentAhbFormat);
-        // 插帧输出 AHB 池：<=1080p 使用 8 槽，为 40fps×3 → 120Hz 这种一次产出多帧的
-        // 突发链路留出足够的租约回收余量（以及有限的节奏延迟缓冲）；
-        // 更高分辨率控制显存/内存占用使用 4 槽；额外槽分配失败时降级为已成功数量。
-        const bool useLargeInterpPool =
-            static_cast<uint64_t>(resources->presentWidth) * resources->presentHeight <=
-            1920ULL * 1080ULL;
-        // 1080p 及以下 12 槽：普通释放点移到 ASurfaceTransaction OnComplete 后，
-        // 1 帧抖动缓冲下插帧租约持有时间约 65~80ms，且 PTS 抖动会出现连续 4 格跨度
-        //（单输入产出 3 张插帧），12 槽可保证 AHB 不会在 SF/显示读完前被覆盖。
-        const uint32_t desiredInterpBuffers = useLargeInterpPool ? 12u : 4u;
+        // 插帧输出 AHB 动态池：bootstrap 只分配基础 4 槽，避免一开始就预占最大池。
+        // 动态池基础槽位：运行期按节奏延迟需求/租约压力在 [4, interpPoolMax] 内按需扩容
+        //（1080p 上限 12，高分辨率上限 4），避免 0 帧/良好性能场景一开始就占满 12 槽。
+        const uint32_t desiredInterpBuffers = 4u;
         resources->interpOutputCount = 0;
         for (uint32_t i = 0; i < desiredInterpBuffers; ++i) {
             try {
@@ -4832,12 +5147,13 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
                     throw;
                 }
                 LOGW("interpOutput pool limited to %u buffers: extra AHB allocation failed (%s)",
-                     resources->interpOutputCount, e.what());
+                     resources->interpOutputCount.load(std::memory_order_acquire), e.what());
                 break;
             }
         }
-        LOGI("interpOutput AHB pool slots=%u present=%ux%u",
-             resources->interpOutputCount, resources->presentWidth, resources->presentHeight);
+        LOGI("interpOutput AHB pool slots=%u max=%u present=%ux%u",
+             resources->interpOutputCount.load(std::memory_order_acquire),
+             resources->interpPoolMax, resources->presentWidth, resources->presentHeight);
         if (engine == kEngineLsfg) {
             resources->outputs.emplace_back(
                 allocateOwnedColorAhb(ctxWidth, ctxHeight, resources->ahbFormat));
@@ -5058,7 +5374,7 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
                     resources->realOutput5.reset();
                 }
             }
-            for (uint32_t i = 0; i < resources->interpOutputCount; ++i) {
+            for (uint32_t i = 0; i < resources->interpOutputCount.load(std::memory_order_acquire); ++i) {
                 try {
                     auto interp = importOwnedColorAhb(g_vk->device, g_vk->memProps,
                                                       resources->interpOutputs[i].ahb.get(),
@@ -5074,7 +5390,7 @@ bool ensureContextBootstrappedImpl(AHardwareBuffer* decoderAhb,
                     }
                     LOGW("interpOutput pool limited to %u buffers: extra AHB import failed (%s)",
                          i, e.what());
-                    resources->interpOutputCount = i;
+                    resources->interpOutputCount.store(i, std::memory_order_release);
                     for (uint32_t j = i; j < kMaxInterpOutputBuffers; ++j) {
                         resources->interpOutputs[j].ahb.reset();
                     }
@@ -5338,6 +5654,19 @@ bool prewarmContext(int width, int height) {
         AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
         -1,
         true);
+}
+
+LinkDiagSnapshot takeLinkDiagSnapshot() {
+    LinkDiagSnapshot snapshot;
+    snapshot.gpuFenceMaxMs =
+        g_diagGpuFenceMaxMs.exchange(0, std::memory_order_relaxed);
+    snapshot.gpuFenceLastMs =
+        g_diagGpuFenceLastMs.load(std::memory_order_relaxed);
+    snapshot.upscaleWaitMaxMs =
+        g_diagUpscaleWaitMaxMs.exchange(0, std::memory_order_relaxed);
+    snapshot.upscaleWaitLastMs =
+        g_diagUpscaleWaitLastMs.load(std::memory_order_relaxed);
+    return snapshot;
 }
 
 StatsSnapshot getStatsSnapshot() {
@@ -5903,15 +6232,9 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         g_context->realOutput1View != VK_NULL_HANDLE &&
         g_context->realOutput2View != VK_NULL_HANDLE &&
         g_context->input2View != VK_NULL_HANDLE;
-    const bool asyncFxHasReal3 =
-        asyncFx && g_context->realOutput3View != VK_NULL_HANDLE;
-    const bool asyncFxHasReal4 =
-        asyncFxHasReal3 && g_context->realOutput4View != VK_NULL_HANDLE;
-    const bool asyncFxHasReal5 =
-        asyncFxHasReal4 && g_context->realOutput5View != VK_NULL_HANDLE;
-    const uint32_t dsCount = asyncFx
-        ? (asyncFxHasReal5 ? 9U : (asyncFxHasReal4 ? 8U : (asyncFxHasReal3 ? 7U : 6U)))
-        : (needInput1 ? 3U : 2U);
+    // 异步 Frayxel 固定一次分配 9 个 set（3 个 input + 6 个 realOutput）。
+    // 运行期真实帧池动态扩容到 slot 3/4/5 时直接复用对应 set 并更新 binding1，无需重建管线。
+    const uint32_t dsCount = asyncFx ? 9U : (needInput1 ? 3U : 2U);
     VkDescriptorPoolSize poolSizes[2]{
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, dsCount },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dsCount },
@@ -5950,20 +6273,8 @@ bool ensureYcbcrPipelineLocked(const VkAndroidHardwareBufferFormatPropertiesANDR
         set = VK_NULL_HANDLE;
     }
     if (asyncFx) {
-        g_context->dsSets[0] = allocatedSets[0];
-        g_context->dsSets[1] = allocatedSets[1];
-        g_context->dsSets[2] = allocatedSets[2];
-        g_context->dsSets[3] = allocatedSets[3];
-        g_context->dsSets[4] = allocatedSets[4];
-        g_context->dsSets[5] = allocatedSets[5];
-        if (asyncFxHasReal3) {
-            g_context->dsSets[6] = allocatedSets[6];
-        }
-        if (asyncFxHasReal4) {
-            g_context->dsSets[7] = allocatedSets[7];
-        }
-        if (asyncFxHasReal5) {
-            g_context->dsSets[8] = allocatedSets[8];
+        for (int i = 0; i < 9; ++i) {
+            g_context->dsSets[i] = allocatedSets[i];
         }
     } else if (needInput1) {
         g_context->dsSets[0] = allocatedSets[0];
@@ -7013,6 +7324,7 @@ bool upscaleImageFromLocked(VkImage srcImage,
     }
     const auto t1 = std::chrono::steady_clock::now();
     const int64_t waitMs = elapsedMs(t0, t1);
+    recordDiagMs(g_diagUpscaleWaitMaxMs, g_diagUpscaleWaitLastMs, waitMs);
     if (outWaitMs != nullptr) {
         *outWaitMs = waitMs;
     }
@@ -7241,7 +7553,8 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
                     interpIndex, multiplier, job.frameTimestampNs, job.frameIntervalNs,
                     job.adaptivePacing, job.interpPhases, job.interpContentNs);
                 const auto dueAt = assignOutputPhaseDueForContent(
-                    contentTs, job.ptsSlotScheduling, &desiredPresentNs);
+                    contentTs, job.ptsSlotScheduling, &desiredPresentNs,
+                    job.catchupBypass);
                 if (enqueueAhbToPresenterLocked(
                         interpOutputAhbFor(*ctx, interpBuf), "interp-up",
                         job.sourceFrame, interpIndex + 1U, dueAt, contentTs,
@@ -7475,10 +7788,11 @@ void frayxelAsyncPresentLoop(ContextResources* ctx) {
                     ? job.realContentTimestampNs
                     : (job.frameTimestampNs > 0 ? job.frameTimestampNs : 0);
                 const bool schedulePhase = enqueuedInterp > 0 ||
-                    job.adaptivePacing || job.ptsSlotScheduling;
+                    job.adaptivePacing || job.ptsSlotScheduling || job.catchupBypass;
                 const auto dueAt = schedulePhase
                     ? assignOutputPhaseDueForContent(
-                          contentTs, job.ptsSlotScheduling, &desiredPresentNs)
+                          contentTs, job.ptsSlotScheduling, &desiredPresentNs,
+                          job.catchupBypass)
                     : std::chrono::steady_clock::time_point{};
                 enqueueAhbToPresenterLocked(
                     realAhb, tag, job.sourceFrame,
@@ -7535,6 +7849,14 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
             ctx->fxJobs.pop_front();
         }
         const uint32_t slot = job.slot % static_cast<uint32_t>(kFrayxelAsyncSlots);
+        // 消费线程按 dispatch 的最新延迟需求把插帧池扩到目标槽数（内置上限）。
+        {
+            const uint32_t requested =
+                ctx->requestedInterpSlots.load(std::memory_order_acquire);
+            if (requested > ctx->interpOutputCount.load(std::memory_order_acquire)) {
+                ensureInterpOutputBufferCount(*ctx, requested);
+            }
+        }
         auto releaseSlotOnFailure = [ctx, slot, &job]() {
             if (!ctx->realUpscaleEnabled) {
                 releaseFrayxelRealSlot(*ctx, job.realOutputIndex);
@@ -7576,6 +7898,7 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
         }
         const auto fenceDone = std::chrono::steady_clock::now();
         const int64_t fenceWaitMs = elapsedMs(jobStart, fenceDone);
+        recordDiagMs(g_diagGpuFenceMaxMs, g_diagGpuFenceLastMs, fenceWaitMs);
         if (fenceOk && job.staged && job.submittedOk && ctx->fxStream != nullptr) {
             int32_t retireRc = FXRT_OK;
             {
@@ -7629,10 +7952,12 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                 const int64_t contentTs = resolveInterpContentTimestampNs(
                     i, multiplier, job.frameTimestampNs, job.frameIntervalNs,
                     job.adaptivePacing, job.interpPhases, job.interpContentNs);
-                const bool schedulePhase = job.adaptivePacing || job.ptsSlotScheduling;
+                const bool schedulePhase = job.adaptivePacing || job.ptsSlotScheduling ||
+                    job.catchupBypass;
                 const auto dueAt = schedulePhase
                     ? assignOutputPhaseDueForContent(
-                          contentTs, job.ptsSlotScheduling, &desiredPresentNs)
+                          contentTs, job.ptsSlotScheduling, &desiredPresentNs,
+                          job.catchupBypass)
                     : std::chrono::steady_clock::time_point{};
                 if (enqueueAhbToPresenterLocked(
                         interpOutputAhbFor(
@@ -7650,6 +7975,7 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
             int64_t realUpscaleWaitMs = -1;
             realFrameReady = upscaleRealFrameAsyncLocked(
                 *ctx, slot, job.realOutputIndex, &realUpscaleWaitMs, &ctx->fxAsyncStop);
+            recordDiagMs(g_diagUpscaleWaitMaxMs, g_diagUpscaleWaitLastMs, realUpscaleWaitMs);
             if (!realFrameReady) {
                 if (ctx->fxAsyncStop.load(std::memory_order_acquire)) {
                     stopping = true;
@@ -7671,10 +7997,12 @@ void frayxelAsyncConsumerLoop(ContextResources* ctx) {
                 const int64_t contentTs = job.realContentTimestampNs > 0
                     ? job.realContentTimestampNs
                     : (job.frameTimestampNs > 0 ? job.frameTimestampNs : 0);
-                const bool schedulePhase = job.adaptivePacing || job.ptsSlotScheduling;
+                const bool schedulePhase = job.adaptivePacing || job.ptsSlotScheduling ||
+                    job.catchupBypass;
                 const auto dueAt = schedulePhase
                     ? assignOutputPhaseDueForContent(
-                          contentTs, job.ptsSlotScheduling, &desiredPresentNs)
+                          contentTs, job.ptsSlotScheduling, &desiredPresentNs,
+                          job.catchupBypass)
                     : std::chrono::steady_clock::time_point{};
                 enqueueAhbToPresenterLocked(
                     realAhb, tag, job.sourceFrame,
@@ -8285,6 +8613,7 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
                                 int64_t realContentTimestampNs,
                                 bool adaptivePacing,
                                 bool ptsSlotScheduling,
+                                bool catchupBypass,
                                 uint32_t interpCount,
                                 const std::array<float, FX_MAX_OUTPUTS>& interpPhases,
                                 const std::array<int64_t, FX_MAX_OUTPUTS>& interpContentNs) {
@@ -8342,14 +8671,29 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
     uint32_t realOutputIndex = jobSlot;
     bool realSlotReserved = false;
     if (!ctx.realUpscaleEnabled) {
-        // 真实帧输出槽按 cursor 轮转（不再固定优先 jobSlot 0..2），让全部槽位均匀复用，
-        // 避免 1 帧抖动缓冲下同一 AHB 每 3 个输入帧就被重写一次。
-        const uint32_t realSlotCount = std::clamp<uint32_t>(ctx.realOutputSlotCount, 1U, kRealOutputSlots);
-        const uint32_t preferredSlot = ctx.fxRealOutputNext % realSlotCount;
-        uint32_t chosen = acquireFrayxelRealSlot(ctx, preferredSlot);
+        // 真实帧输出槽按 cursor 轮转；槽位不够时按需动态扩容（上限 ctx.realOutputSlotMax），
+        // 仍不足（或扩容失败）才等待回收并最终丢弃本帧。
+        const uint32_t realSlotCap = std::clamp(ctx.realOutputSlotMax, 1U, kRealOutputSlots);
+        auto tryAcquireReal = [&]() -> uint32_t {
+            const uint32_t cnt = std::clamp(ctx.realOutputSlotCount, 1U, kRealOutputSlots);
+            return acquireFrayxelRealSlot(ctx, ctx.fxRealOutputNext % cnt);
+        };
+        uint32_t chosen = tryAcquireReal();
+        if (chosen == UINT32_MAX && ctx.realOutputSlotCount < realSlotCap) {
+            if (growFrayxelRealOutputSlotsLocked(ctx, ctx.realOutputSlotCount + 1U)) {
+                chosen = tryAcquireReal();
+            }
+        }
         if (chosen == UINT32_MAX) {
+            const uint32_t cnt = std::clamp(ctx.realOutputSlotCount, 1U, kRealOutputSlots);
+            const uint32_t preferredSlot = ctx.fxRealOutputNext % cnt;
             waitAhbReuseInternal(realOutputAhbFor(ctx, preferredSlot), "realOutput", 2);
-            chosen = acquireFrayxelRealSlot(ctx, preferredSlot);
+            chosen = tryAcquireReal();
+        }
+        if (chosen == UINT32_MAX && ctx.realOutputSlotCount < realSlotCap) {
+            if (growFrayxelRealOutputSlotsLocked(ctx, ctx.realOutputSlotCount + 1U)) {
+                chosen = tryAcquireReal();
+            }
         }
         if (chosen == UINT32_MAX) {
             static std::atomic<uint64_t> s_reuseDrops{0};
@@ -8369,7 +8713,8 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
             return false;
         }
         realOutputIndex = chosen;
-        ctx.fxRealOutputNext = (chosen + 1U) % realSlotCount;
+        ctx.fxRealOutputNext =
+            (chosen + 1U) % std::clamp(ctx.realOutputSlotCount, 1U, kRealOutputSlots);
         realSlotReserved = true;
     }
     auto releaseJobSlot = [&ctx, jobSlot, &realOutputIndex, &realSlotReserved]() {
@@ -8685,6 +9030,7 @@ bool dispatchFrayxelAsyncLocked(ContextResources& ctx,
             .logThisFrame = logThisFrame,
             .adaptivePacing = adaptivePacing,
             .ptsSlotScheduling = ptsSlotScheduling,
+            .catchupBypass = catchupBypass,
             .interpPhases = interpPhases,
             .interpContentNs = interpContentNs,
         });
@@ -8863,7 +9209,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         g_adaptive.cadenceBreakFrames = 0;
     }
 
-    const bool suppressInterp =
+    bool suppressInterp =
         bypassFramegen || g_adaptive.interpSuppressFrames > 0;
     const uint32_t configuredMultiplier =
         static_cast<uint32_t>(std::clamp(ctx.fxMultiplier, 2, 6));
@@ -9001,39 +9347,95 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     // 注意：pacingDelayNs 会在算出本帧 generations 后按 AHB 池回收周期再限幅，
     // 最终生效值稍后统一写入 g_outputPacingDelayNs / g_inputJitterBuffer*。
 
+    // 断流后瞬间到达大量堆积帧（例如 1s 收不到数据、随后瞬间收到 1s 的数据帧）：
+    // 映射内容时间落后当前到达时间超过阈值后进入追赶模式，暂停插帧并按最早可呈现
+    // vsync 直接消费真实帧（同槽保留最新），直到积压回落到正常延迟再恢复插帧。
+    const int64_t catchupLagNs = arrivalNowNs - effectiveTimestampNs;
+    const int64_t catchupEnterLagNs =
+        std::max<int64_t>(120'000'000LL, inputIntervalNs * 3);
+    const int64_t catchupExitLagNs = std::max<int64_t>(
+        12'000'000LL, std::min<int64_t>(25'000'000LL, inputIntervalNs / 2));
+    if (!ctx.inputCatchupActive) {
+        if (effectiveTimestampNs > 0 && catchupLagNs > catchupEnterLagNs) {
+            ctx.inputCatchupActive = true;
+            ctx.inputCatchupFrames = 0;
+            LOGW("Frayxel catchup enter lag=%.2fms threshold=%.2fms "
+                 "contentTs=%lld arrival=%lld buffer=%d",
+                 static_cast<double>(catchupLagNs) / 1e6,
+                 static_cast<double>(catchupEnterLagNs) / 1e6,
+                 static_cast<long long>(effectiveTimestampNs),
+                 static_cast<long long>(arrivalNowNs),
+                 bufferFrames);
+        }
+    } else if (catchupLagNs <= catchupExitLagNs) {
+        LOGW("Frayxel catchup exit lag=%.2fms frames=%llu threshold=%.2fms "
+             "contentTs=%lld arrival=%lld",
+             static_cast<double>(catchupLagNs) / 1e6,
+             static_cast<unsigned long long>(ctx.inputCatchupFrames),
+             static_cast<double>(catchupExitLagNs) / 1e6,
+             static_cast<long long>(effectiveTimestampNs),
+             static_cast<long long>(arrivalNowNs));
+        ctx.inputCatchupActive = false;
+    }
+    const bool catchupBypass = ctx.inputCatchupActive;
+    if (catchupBypass) {
+        ctx.inputCatchupFrames += 1;
+        suppressInterp = true;
+        g_statsMode.store(kModeCatchup, std::memory_order_release);
+    }
+
     bool adaptiveResync = false;
     const char* resyncReason = "";
     if (adaptivePtsCapable && !suppressInterp && targetFpsNow >= 30) {
-        const int64_t arrivalGapNs =
-            (ctx.adaptiveArrivalLastNs > 0 && arrivalNowNs > ctx.adaptiveArrivalLastNs)
-                ? (arrivalNowNs - ctx.adaptiveArrivalLastNs)
+        // 自适应重同步只看映射内容时间间隔或输出积压；网络/调度导致的到达迟到
+        // 由 assignOutputPtsSlotDue 的迟到时间轴平移吸收，不再按到达间隔清队列重锚。
+        const int64_t contentGapNs =
+            (prevTimestampNs > 0 && effectiveTimestampNs > prevTimestampNs)
+                ? (effectiveTimestampNs - prevTimestampNs)
                 : 0;
-        if (ctx.adaptiveArrivalGapEmaNs <= 0.0) {
-            ctx.adaptiveArrivalGapEmaNs = static_cast<double>(inputIntervalNs);
+        if (ctx.adaptiveContentGapEmaNs <= 0.0) {
+            ctx.adaptiveContentGapEmaNs = static_cast<double>(inputIntervalNs);
         }
         const int64_t emaGapNs = std::max<int64_t>(
             4'000'000LL,
-            static_cast<int64_t>(std::llround(ctx.adaptiveArrivalGapEmaNs)));
-        const int64_t excessGapNs = std::max<int64_t>(0, arrivalGapNs - emaGapNs);
+            static_cast<int64_t>(std::llround(ctx.adaptiveContentGapEmaNs)));
+        const int64_t excessGapNs = std::max<int64_t>(0, contentGapNs - emaGapNs);
         const int64_t gapBudgetNs = pacingDelayNs +
             std::max<int64_t>(2 * targetPeriodNs, emaGapNs * 3 / 4);
         const int64_t hardGapNs = std::max<int64_t>(250'000'000LL, emaGapNs * 4);
-        const int64_t backlogExcessNs = outputPhaseBacklogExcessNs(
+        const int64_t outPeriodForBudgetNs =
+            targetPeriodNs > 0 ? targetPeriodNs : 8'333'333LL;
+        const uint32_t maxGenerationCapacityForBudget = std::clamp<uint32_t>(
+            configuredMultiplier - 1U, 1U, static_cast<uint32_t>(FX_MAX_OUTPUTS));
+        const uint32_t expectedGenerationsForBudget = static_cast<uint32_t>(
+            std::clamp<int64_t>(
+                std::llround(static_cast<double>(inputIntervalNs) /
+                             static_cast<double>(outPeriodForBudgetNs)) - 1,
+                0, static_cast<int64_t>(maxGenerationCapacityForBudget)));
+        const int64_t productionLeadForBudgetNs = expectedGenerationsForBudget > 0U
+            ? 12'000'000LL + 3'000'000LL * static_cast<int64_t>(expectedGenerationsForBudget)
+            : 2'000'000LL;
+        const int64_t burstLeadForBudgetNs =
+            static_cast<int64_t>(expectedGenerationsForBudget) * outPeriodForBudgetNs +
+            productionLeadForBudgetNs;
+        const int64_t phaseBacklogExcessNs = outputPhaseBacklogExcessNs(
             arrivalNowNs, pacingDelayNs, targetFpsNow, targetPeriodNs);
+        const int64_t ptsBacklogExcessNs = outputPtsBacklogExcessNs(
+            arrivalNowNs, pacingDelayNs + burstLeadForBudgetNs);
+        const int64_t backlogExcessNs = std::max(phaseBacklogExcessNs, ptsBacklogExcessNs);
         const int64_t backlogBudgetNs = 2 * targetPeriodNs;
         const bool cooldownOk = arrivalNowNs >= ctx.adaptiveResyncCooldownUntilNs;
         if (excessGapNs > gapBudgetNs && cooldownOk) {
             adaptiveResync = true;
-            resyncReason = "arrival-gap";
+            resyncReason = "content-gap";
         } else if (backlogExcessNs > backlogBudgetNs && cooldownOk) {
             adaptiveResync = true;
             resyncReason = "output-backlog";
-        } else if (arrivalGapNs > hardGapNs) {
+        } else if (contentGapNs > hardGapNs) {
             adaptiveResync = true;
-            resyncReason = "hard-gap";
+            resyncReason = "hard-content-gap";
         }
         if (adaptiveResync) {
-            ctx.adaptiveArrivalSkipNextGap = true;
             ctx.adaptiveResyncCooldownUntilNs = arrivalNowNs + 400'000'000LL;
             clearPresenterQueue("adaptive-resync");
             g_adaptiveResyncDropBeforeFrame.store(
@@ -9043,28 +9445,23 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             ctx.adaptivePtsLastTick = 0;
             ctx.adaptivePtsTargetFps = 0;
             resetOutputPhaseClockForResync();
-            LOGW("Frayxel adaptive resync reason=%s gap=%.2fms ema=%.2fms excess=%.2fms "
-                 "budget=%.2fms backlog=%.2fms buffer=%d pacingDelay=%.2fms",
+            LOGW("Frayxel adaptive resync reason=%s contentGap=%.2fms ema=%.2fms "
+                 "excess=%.2fms budget=%.2fms backlog=%.2fms buffer=%d pacingDelay=%.2fms",
                  resyncReason,
-                 static_cast<double>(arrivalGapNs) / 1'000'000.0,
+                 static_cast<double>(contentGapNs) / 1'000'000.0,
                  static_cast<double>(emaGapNs) / 1'000'000.0,
                  static_cast<double>(excessGapNs) / 1'000'000.0,
                  static_cast<double>(gapBudgetNs) / 1'000'000.0,
                  static_cast<double>(backlogExcessNs) / 1'000'000.0,
                  bufferFrames,
                  static_cast<double>(pacingDelayNs) / 1'000'000.0);
-        } else if (ctx.adaptiveArrivalSkipNextGap) {
-            ctx.adaptiveArrivalSkipNextGap = false;
-        } else if (arrivalGapNs > 1'000'000LL && arrivalGapNs < 250'000'000LL) {
-            ctx.adaptiveArrivalGapEmaNs =
-                ctx.adaptiveArrivalGapEmaNs * 0.8 +
-                static_cast<double>(arrivalGapNs) * 0.2;
+        } else if (contentGapNs > 1'000'000LL && contentGapNs < 250'000'000LL) {
+            ctx.adaptiveContentGapEmaNs =
+                ctx.adaptiveContentGapEmaNs * 0.8 +
+                static_cast<double>(contentGapNs) * 0.2;
         }
-        ctx.adaptiveArrivalLastNs = arrivalNowNs;
     } else {
-        ctx.adaptiveArrivalLastNs = 0;
-        ctx.adaptiveArrivalGapEmaNs = 0.0;
-        ctx.adaptiveArrivalSkipNextGap = false;
+        ctx.adaptiveContentGapEmaNs = 0.0;
     }
 
     const bool haveIntervalEstimate =
@@ -9160,28 +9557,69 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         g_surfaceControlDirectEnabled.load(std::memory_order_acquire);
     const int64_t scheduleLeadNs =
         surfaceDirectNow ? surfaceControlApplyLeadNs() : (outPeriodNs / 4);
-    const uint32_t interpPoolCount =
-        std::clamp(ctx.interpOutputCount, 1U, kMaxInterpOutputBuffers);
-    const uint32_t realPoolCount =
-        std::clamp(ctx.realOutputSlotCount, 1U, kRealOutputSlots);
-    const int64_t interpCycleNs =
-        static_cast<int64_t>(interpPoolCount) * outPeriodNs;
-    const int64_t realCycleNs =
-        static_cast<int64_t>(realPoolCount) * inputIntervalNs;
     const int64_t baseRealLeadNs = scheduleLeadNs + burstLeadForAnchorNs;
     const int64_t baseInterpLeadNs = scheduleLeadNs + productionLeadNs +
         (expectedGenerations > 0U
              ? static_cast<int64_t>(expectedGenerations - 1U) * outPeriodNs
              : 0);
     const int64_t leadMarginNs = 2 * outPeriodNs;
+    const int64_t lateShiftNs = currentOutputPtsLateShiftNs();
+    const uint32_t interpCap = std::clamp(ctx.interpPoolMax, 1U, kMaxInterpOutputBuffers);
+    const uint32_t realCap = std::clamp(ctx.realOutputSlotMax, 1U, kRealOutputSlots);
+    // 动态池按“目标节奏延迟 + 迟到平移所需槽数”预申请扩容（受内置上限限制）：
+    // 迟到平移会增加输出领先量，必须按同一公式扩容并计入安全延迟预算，否则 AHB 池
+    // 安全余量不足会导致 buffer 在显示扫描期间被复用产生重影。
+    const int64_t effectiveDelayNs = pacingDelayNs + lateShiftNs;
+    if (effectiveDelayNs > 0 && ctx.pacingIntervalNs > 0) {
+        const int64_t needInterpNs = effectiveDelayNs + baseInterpLeadNs + leadMarginNs;
+        const uint32_t wantInterp = std::clamp<uint32_t>(
+            static_cast<uint32_t>((needInterpNs + outPeriodNs - 1) / outPeriodNs),
+            4U, interpCap);
+        const int64_t needRealNs = effectiveDelayNs + baseRealLeadNs + leadMarginNs;
+        uint32_t realEst = static_cast<uint32_t>(
+            (needRealNs + inputIntervalNs - 1) / inputIntervalNs);
+        // 真实帧按 +2 槽预留：除 3 帧突发外，还要覆盖 OnComplete 释放延迟尖峰
+        //（实测启动/波动时 releaseLag 可达 20~27ms）与突发叠加；否则 1 帧缓冲下
+        // 5 槽在抖动突发时会 wait/扩容并引发异步 job slot 连锁丢帧。
+        const uint32_t wantReal = std::clamp<uint32_t>(realEst + 2U, 4U, realCap);
+        if (ctx.interpOutputCount.load(std::memory_order_acquire) < wantInterp) {
+            if (ctx.fxAsyncEnabled) {
+                uint32_t prev = ctx.requestedInterpSlots.load(std::memory_order_acquire);
+                while (prev < wantInterp &&
+                       !ctx.requestedInterpSlots.compare_exchange_weak(
+                           prev, wantInterp, std::memory_order_acq_rel)) {
+                }
+            } else {
+                ensureInterpOutputBufferCount(ctx, wantInterp);
+            }
+        }
+        if (!ctx.realUpscaleEnabled && ctx.fxAsyncEnabled &&
+            ctx.realOutputSlotCount < wantReal) {
+            growFrayxelRealOutputSlotsLocked(ctx, wantReal);
+        }
+    }
+    const uint32_t interpPoolCount = std::clamp(
+        ctx.interpOutputCount.load(std::memory_order_acquire), 1U, kMaxInterpOutputBuffers);
+    const uint32_t realPoolCount =
+        std::clamp(ctx.realOutputSlotCount, 1U, kRealOutputSlots);
+    // 池安全延迟预算按最大池容量计算（槽位会按 effectiveDelay 需求扩容），并发布给
+    // 输出排期线程用于限制迟到时间轴平移总量。
+    const int64_t interpCycleNs =
+        static_cast<int64_t>(interpCap) * outPeriodNs;
+    const int64_t realCycleNs =
+        static_cast<int64_t>(realCap) * inputIntervalNs;
     const int64_t realHeadroomNs =
         std::max<int64_t>(0, realCycleNs - baseRealLeadNs - leadMarginNs);
     const int64_t interpHeadroomNs =
         std::max<int64_t>(0, interpCycleNs - baseInterpLeadNs - leadMarginNs);
     const int64_t maxSafeDelayNs = std::min(realHeadroomNs, interpHeadroomNs);
+    g_outputPoolBaseInterpLeadNs.store(
+        baseInterpLeadNs + leadMarginNs, std::memory_order_release);
+    g_outputPoolOutPeriodNs.store(outPeriodNs, std::memory_order_release);
+    g_outputMaxExtraDelayNs.store(maxSafeDelayNs, std::memory_order_release);
     const int64_t rawPacingDelayNs = pacingDelayNs;
-    if (pacingDelayNs > maxSafeDelayNs) {
-        pacingDelayNs = maxSafeDelayNs;
+    if (pacingDelayNs + lateShiftNs > maxSafeDelayNs) {
+        pacingDelayNs = std::max<int64_t>(0, maxSafeDelayNs - lateShiftNs);
     }
     g_dynamicPacingDelayNs.store(
         pacingModeNow == 1 ? pacingDelayNs : 0, std::memory_order_release);
@@ -9215,7 +9653,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     // 每次重建都会清空待上屏队列并移动整条内容时间轴，反而制造卡顿。
     const uint32_t minAnchorGenerations =
         expectedGenerations > 0U ? expectedGenerations - 1U : 0U;
-    if (preferPtsSlots &&
+    if (preferPtsSlots && !catchupBypass &&
         ctx.pacingGapCount >= ContextResources::kPacingWarmupSamples &&
         generations >= minAnchorGenerations &&
         generations <= expectedGenerations + 1U) {
@@ -9225,7 +9663,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         return dispatchFrayxelAsyncLocked(
             ctx, decoderImport, logThisFrame, bypassFramegen, multiplier, outputMask,
             effectiveTimestampNs, frameIntervalNs, realContentTimestampNs,
-            adaptivePacing, preferPtsSlots, generations, adaptivePlan.phases,
+            adaptivePacing, preferPtsSlots, catchupBypass, generations, adaptivePlan.phases,
             adaptivePlan.interpContentNs);
     }
     const VkImage inputImage = ctx.input0Image;
@@ -9554,9 +9992,10 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         const int64_t contentTs = realContentTimestampNs > 0
             ? realContentTimestampNs
             : (effectiveTimestampNs > 0 ? effectiveTimestampNs : 0);
-        const bool schedulePhase = adaptivePacing || preferPtsSlots;
+        const bool schedulePhase = adaptivePacing || preferPtsSlots || catchupBypass;
         const auto dueAt = schedulePhase
-            ? assignOutputPhaseDueForContent(contentTs, preferPtsSlots, &desiredPresentNs)
+            ? assignOutputPhaseDueForContent(contentTs, preferPtsSlots, &desiredPresentNs,
+                                             catchupBypass)
             : std::chrono::steady_clock::time_point{};
         enqueueAhbToPresenterLocked(
             ctx.realOutput.get(), tag, ctx.dispatchCount, order,
@@ -9584,10 +10023,10 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             const int64_t contentTs = resolveInterpContentTimestampNs(
                 i, multiplier, effectiveTimestampNs, frameIntervalNs,
                 adaptivePacing, adaptivePlan.phases, adaptivePlan.interpContentNs);
-            const bool schedulePhase = adaptivePacing || preferPtsSlots;
+            const bool schedulePhase = adaptivePacing || preferPtsSlots || catchupBypass;
             const auto dueAt = schedulePhase
                 ? assignOutputPhaseDueForContent(
-                      contentTs, preferPtsSlots, &desiredPresentNs)
+                      contentTs, preferPtsSlots, &desiredPresentNs, catchupBypass)
                 : std::chrono::steady_clock::time_point{};
             const bool enqueued = enqueueAhbToPresenterLocked(
                 interpOutputAhbFor(

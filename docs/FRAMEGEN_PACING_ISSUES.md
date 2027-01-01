@@ -135,6 +135,184 @@
   - 同一 Surface 重新 layout/旋转/折叠时也更新视图尺寸并重置窗口配置缓存；
   - 异步呈现的 `displayWidth/displayHeight` 改为视图尺寸（0 时回退源尺寸），完整填充 SurfaceView；上下黑边仍由 StreamView 的 16:9 布局自然产生。
 
+### 1.13 输出 AHB 池改为按需动态扩容（内置最大值）
+- 目标：降低开启帧生成时的固定内存占用，同时保留高延迟/突发场景的安全余量。
+- 策略：
+  - bootstrap 只预分配基础池：`interpOutput` 4 槽、`realOutput` 4 槽（async 必需的基础/额外各槽），不再一开始占满最大槽位。
+  - 内置最大值（硬上限）：`kMaxInterpOutputBuffers=12`、`kRealOutputSlots=6`；但按输出分辨率限制有效上限：
+    - ≤1080p：interp 最大 12 槽、real 最大 6 槽；
+    - >1080p：interp/real 最大都 4 槽（延迟上限自动归零，避免 4K 池膨胀）；
+    - `realUpscaleEnabled` 路径保持 bootstrap 静态分配（6 槽），避免输出缩放路径动态扩容未验证。
+  - 两条扩容触发：
+    1. **节奏延迟需求**：输入间隔估计稳定（`pacingIntervalNs>0`）后，当配置的固定/动态延迟需要更多槽位才能不被 `maxSafeDelayNs` 限幅时，按公式计算目标槽数向上扩容（真实帧额外 +1 槽吸收突发）。插帧池由 dispatch 写入 `requestedInterpSlots`，消费线程在下一个 job 前扩容；真实帧池在 dispatch 线程直接扩容。
+    2. **实际性能压力**：`acquireInterpOutputBuffer` 找不到空闲槽时先尝试扩容一槽再看是否还需要等待/超时；`acquireFrayxelRealSlot` 全部被租约占满时也先尝试扩容一槽，再走 2ms 有界等待/丢帧降级。
+  - 扩容按 AHB + VkImage/import 一次性追加，日志 `interpOutput AHB pool grown -> x/y slots`、`Frayxel realOutput pool grown -> x/y slots`；`Frayxel stream ready` 新增 `interpPool=初始/上限 realPool=初始/上限`。
+  - descriptor 池在 async 模式下始终分配 9 个 set（3 input + 6 real），动态新增真实帧槽仅更新对应 set 的 binding1，不重建管线。
+- 预期节省（1080p）：
+  - 0 帧缓冲：初始/稳态仅按压力使用 4~8 interp + 4 real，较固定 12/6 省约 30~47 MiB；
+  - 1 帧缓冲：按需扩到 10 interp + 5 real，较固定 12/6 省约 16~24 MiB；
+  - 2 帧缓冲：按需扩到上限 12/6，与之前一致；
+  - >1080p：real 固定上限 4，较之前 6 槽在 1440p/4K 省约 28~63 MiB。
+
+### 1.14 动态池 1 帧缓冲 `realOutput` 目标偏小导致偶发卡顿
+- 现象：动态池版本选 1 帧输入抖动缓冲后偶尔卡顿。
+- 日志核对：
+  - 1 帧缓冲启动时 `interpPool` 扩到 11/12、`realPool` 只扩到 5/6；
+  - 稳态段 `contentInt max=16.67ms` 偶发（输入到达 35~50ms 抖动导致网格跨度 5 格，而单帧最多 3 插帧，少一个 8.33ms 槽位；该现象静态池版本也存在，属输入抖动本身）；
+  - 11:56:02–06 输入出现 90~113ms 到达间隔（网络抖动），连续触发 cadence break；期间 `realOutput` 5 槽被突发租约占满，dispatch 进入等待/扩容并连锁出现 `Frayxel async: slot N busy; dropped=4~8 frames`，直到 `realOutput pool grown -> 6/6` 后才恢复。
+- 根因：按平均延迟估算的 `realEst+1` 只给了 5 槽，未覆盖 OnComplete 释放延迟尖峰（历史实测 releaseLag 可达 20~27ms）与 3 帧突发叠加；静态池 6 槽原本可以扛住这类突发。
+- 修复：动态池计算真实帧目标时改为 `realEst + 2` 槽（内置上限仍为 6，高分辨率仍 4），1 帧缓冲启动即扩到 6/6，不再在抖动突发中等待或中途扩容。
+- 说明：输入本身 90~113ms 到达中断超过 1 帧缓冲（25ms）吸收能力，cadence break 属预期重同步；动态池要保证的是不再因池不足产生额外 job slot 连锁丢帧。
+
+### 1.15 1 帧偶发卡顿：解码到达时刻直接进入插帧内容时间轴（含 Balanced 串流帧间隔对比）
+- 现象：动态池修复后 1 帧输入抖动缓冲仍偶发卡顿；`fg_dyn2.log` 稳态无池超时/busy 丢帧，但仍频繁出现：
+  - `Frayxel cadence break suppress interp gap=66~120ms`（每 2~10 秒一次）；
+  - `pacing summary contentInt max=16.67ms` 在多数 1 秒窗口出现一次（avg 8.40~8.54ms），对应该窗口少一个 8.33ms 槽位。
+- 根因：
+  - MIN_LATENCY 下 `deliverDecodedFrame` 用 `codec.releaseOutputBuffer(bufferIndex, System.nanoTime())`，插帧采集到的 `Image.timestamp` 是**解码到达/释放时刻**，不是视频内容 PTS；网络/解码回调抖动直接进入插帧时间轴。
+  - 固定 3× 网格（120Hz 刻度，单帧最多 `fxInterpCapacity=3` 个插帧）只能填满跨度 ≤4 格的输入间隔；到达间隔 >37.5ms 会吸附到 5 格，超出单帧插帧能力 → 少一个槽位（16.67ms 空洞）；>60ms 触发 cadence break 清队列 + 重置 Frayxel。
+  - 动态 AHB 池已不再参与该问题（稳态 real 6/6、interp ~10/12，无 timeout/drop）。
+- 串流帧间隔「强制最低延迟 vs 平衡」拟真对比（40fps×3，1800 帧/场景，模型复刻 `buildAdaptivePtsPlan`/`assignOutputPtsSlotDue`/`HostCadenceClock`/Balanced 队列 limit=2 + Choreographer vsync 释放）：
+  - Balanced（Choreographer 每 vsync 最多释放 1 帧，队列 2，满时丢最旧）：不消除网络/到达断档的 cadence break（与 MIN_LATENCY 次数相同），额外增加约 8~10ms 延迟，并在 90~120ms 突发时因队列满丢 28~43 个输入帧；对 16.7/33.3ms 主机节奏做 vsync 量化反而把空洞从 0 放大到 106 次（±4ms 抖动场景 142→171）。
+  - 结论：Balanced 不是正确方向，保持开启插帧时强制最低延迟。
+  - host PTS 映射（`needsHostPtsMapping` 在插帧采集激活时为 true，MIN_LATENCY 释放时间戳改用 `HostCadenceClock.presentTimeNs(hostPtsUs, 1e9/refreshRate)`，alpha-beta/PI、cushion 3×MAD+1ms）：90ms/120ms 网络断档场景 cadence break 14→0 / 11→0；最大卡顿从 116.67/150ms 降到 58.33/83.33ms；+14ms 到达尖峰造成的空洞 43→0；混合场景空洞 142→10；代价是断档后内容时间轴落后于到达时间，突发帧通过同槽合并快进追平，平均延迟 +2~6ms（cushion 3/1 相比原到达时间戳）。
+- 修复：
+  - `MediaCodecDecoderRenderer` 新增 `framegenCaptureOutputActive`（解码器输出 Surface 真正切到插帧 ImageReader 时置 true，重新配置/回退直出时置 false）；
+  - `needsHostPtsMapping` 增加 `framegenCaptureOutputActive` 条件，使插帧采集期间解码输入侧记录 host PTS（RTP 时间戳映射）；
+  - `deliverDecodedFrame` 的 MIN_LATENCY 分支在 `framegenCaptureOutputActive && senderPtsUs >= 0` 时使用 `hostCadenceClock.presentTimeNs(...)` 作为 Image timestamp，否则保持 `System.nanoTime()`；切换采集 Surface 时重置 `hostCadenceClock`，首帧/每 600 帧打印 `Framegen host PTS timestamp mapped` 用于真机核对。
+  - 仅改插帧采集激活后的解码输出时间戳语义；非插帧路径（SurfaceView 直出）仍用 `System.nanoTime()`，不影响普通串流。
+- 拟真后设备验收指标：`Framegen host PTS timestamp mapped` 出现且 lead 在数 ms 量级；稳态 `pacing summary contentInt max` 不应每秒出现 16.67ms；`Frayxel cadence break` 仅在真实源端缺帧时出现。
+
+### 1.16 host PTS 映射下的迟到重排（平移输出时间轴）
+- 1.15 真机验证（12:53 会话，1 帧缓冲、固定 3×）：
+  - host PTS 映射生效：`Framegen host PTS timestamp mapped n=1 ... lead=4ms`、`n=600 ... lead=10ms`；
+  - cadence break 从旧 5 次/23s 降到 1 次/22s，`contentInt max=16.67ms` 窗口 13/28→3/22；
+  - 但 `contentInt max >= 40ms` 窗口从 5/28 升到 14/22（41.7/50/58.3/66.7/75/83.3/108.3ms），content 均值 8.55→9.05ms：**变差**。
+- 根因：host PTS 映射后的内容时间不含网络到达延迟。某帧晚到超过排期余量（正常排期目标提前量约 50~70ms，取决于插帧/真实帧内容时间位置）时，同一帧的 2 个插帧 + 真实帧（或突发多帧）在 `assignOutputPtsSlotDue` 里被逐个钳到同一个 `now+lead` vsync；入队同槽覆盖丢旧帧，多个输出塌成 1 个 → 画面一次跳过 40~100ms。稳态同槽丢弃计数 <120 时日志不打印，所以没有 `same-slot` 日志。
+- 修复（`assignOutputPtsSlotDue`）：
+  - 触发条件：排期目标 `targetNs` 已落到最小呈现边界 `minBoundaryNs = nowNs + leadNs - postOffsetNs` 之后（即映射时间落后到达时间超过当前排期预算）。
+  - 动作：不再独立钳制，而是把 `g_outputPtsBaseOffsetNs` 按 vsync 整数倍整体平移，使当前输出落到 `ceil_vsync(minBoundaryNs)`；若与 `g_outputPtsLastBoundaryNs` 冲突则顺延到 `lastBoundary + vsyncPeriod`（保留上一帧内容，不覆盖）。平移后同一帧的插帧/真实帧及后续帧保持原有 8.33ms 相对间距。
+  - 日志：`stage3.3d: late timeline shift +Xms lag=Yms lastBoundary=Z`（前 8 次及每 60 次打印一次）。
+  - 平移量按 vsync 取整且持续作用于后续排期，等价于把这次迟到后的输出时间轴整体后移；延迟只在超过当前余量时增加，重复相同大小的网络断档不会无限累加（只有更大的断档会继续抬高时间轴）；阶段重置/重锚（配置切换、cadence 重建等）会归零。
+- 拟真（2400 帧/场景，模型复刻 `assignOutputPtsSlotDue` 与 `HostCadenceClock`，1 帧缓冲）：
+  - 40~90ms 随机断档：内容间隔 max 33.3ms/同槽丢 41 → 平移后内容间隔 8.33ms、同槽丢 0（仅启动 22），post 最大间隔仍是一次真实断档（25~50ms 视起点），平均延迟 +20~25ms；
+  - 65ms 周期断档：内容空洞 19→0，总平移 16.7ms；
+  - 90ms 周期断档：内容空洞 15→0，总平移 50ms，最大内容间隔 58.3→8.3ms；
+  - 120ms 周期断档：内容空洞 11→0，总平移 75ms，最大内容间隔 83.3→8.3ms；
+  - 旧到达时间戳方案同场景内容空洞 14~28 次、最大 100~150ms，作为对照。
+- 真机验收指标：稳态 `pacing summary(surface)` 的 `contentInt max` 应基本维持 8.33ms，不再出现 41.7~108.3ms 倍数跳变；`late timeline shift` 次数与真实网络断档对应；`same-slot queue/surface drop` 稳态应极少。
+
+### 1.17 0 帧延迟在迟到重排后连续卡顿（HostCadenceClock 映射慢漂移）
+- 现象：1 帧输入抖动缓冲流畅，切到 **0 帧**后很卡。
+- 真机日志（13:24 会话，1 帧缓冲版本 APK，固定 3×）：
+  - 0 帧会话（13:24:07–28，`pacing delay=0.00ms`）在 13:24:12.395–14.623 连续出现 8 次 `late timeline shift +8.33ms lag=3.75~10.02ms`，累计平移 66.7ms；
+  - 对应窗口 `postInt max=16.6~16.7ms`（每次平移拍一次双倍间隔），之后才恢复 8.33ms；
+  - 1 帧会话（13:24:49–25:26，`delay≈24.7ms`）0 次 late shift，`contentInt/postInt max` 基本 8.33ms；之后 1 帧用户确认流畅。
+- 根因：
+  - `HostCadenceClock` 的 PI 滤波（Kp=1/64、Ki=1/2048）在启动阶段解码/采集积压、迟到后会把 `estimatedOffsetNs/skewNs` 抬高；恢复后 `mapped - arrival` 出现约 +90ms 的瞬态并缓慢回漂（日志锚点 `pts-arrival`：10.638s +92ms → 10.933s +95ms → 14s 后逐渐回落）；
+  - `pts slot anchor` 在瞬态期间建立，`g_outputPtsBaseOffsetNs = boundary - pts` 把 +90ms 映射提前量固化进锚点；之后映射时间相对到达时间缓慢回漂几十 ms，固定排期目标逐渐落到 `now+lead` 之后；
+  - 0 帧缓冲 `delay=0` 的排期余量只有 ~12~17ms（最早插帧输出比真实帧再早 2~3 个 vsync），映射每回漂 8~10ms 就触发一次 ±vsync 迟到平移，连续 8 次；1 帧缓冲 delay≈25ms 余量更大，且反复 cadence break 重锚后锚点建立在映射稳定阶段，所以未触发。
+- 修复：
+  - 新增 `FramegenPtsClock`（`HostCadenceClock.kt`）：插帧采集专用 host PTS → 本地单调时间映射，用最近 96 帧 `min(now - hostPts)` 作为传播偏移基准，加 2ms cushion；启动积压/网络迟到只会让当前帧映射略落后到达时间（由迟到重排按需处理），不再产生 PI 积分项的几十 ms 慢漂移；host PTS 回退或间隔 >2s 时清空窗口重锚；
+  - `MediaCodecDecoderRenderer` 插帧路径改用 `framegenPtsClock.mappedTimeNs(hostPtsUs, nowNs)`，并在解码配置、采集 Surface 切换时重置；
+  - 保留 1.16 的迟到重排机制。
+- 全模式拟真矩阵（2400 帧/场景；`old_pi` vs `min`，含固定倍率×3、自适应帧率、固定延迟 0/1/2、动态延迟 30s/p95/100ms；动态延迟模型使用到达 late 样本分位并受 AHB 池安全延迟上限约束）：
+  - `steady+jit3`：两套映射所有模式均 0 空洞、0 平移、0 同槽，latAvg 44.1/69.1/94.1ms（d0/d1/d2），动态 44~52ms；
+  - `startup_backlog90`：`old_pi` 在 d0/d1/d2 下各触发 1~2 次平移（总 25~75ms），自适应模式多 1 次 resync；`min` 映射同样只按真实 90ms 迟到触发 1~3 次平移，且不产生后续慢漂移；
+  - `stalls_40_90ms`（周期 50~95ms 网络断档）：`min` 固定×3 d0/d1/d2 内容空洞全部为 0（`maxC=8.3ms`），同槽丢帧 22（启动）→稳态 0，平移 2~3 次（总 33~83ms，只对应超出排期余量的真实断档）；d2 最大 post 间隔 25ms、平移 1 次；自适应模式 resync 次数与 `old_pi` 一致（d0/d1 15 次、d2 8 次），无额外退化。
+  - 结论：1.16 的迟到重排 + `FramegenPtsClock` 最小偏移映射在所有倍率/延迟模式下均不再出现“连续小步平移卡顿”。
+
+### 1.18 自适应模式 resync 改为映射内容间隔/输出积压触发
+- 问题：1.17 拟真中 `stalls_40_90ms` 下自适应模式 d0/d1 有 15 次 resync、d2 有 8 次，并产生 15 个内容空洞（最大 66.7ms），固定倍率模式却是 0 空洞。
+- 根因：自适应路径的 `adaptiveResync` 仍按**到达间隔** `arrivalGapNs` 触发（`excessGapNs > pacingDelayNs + max(2*targetPeriodNs, ema*3/4)`）；网络 50~95ms 到达断档超出预算就 `clearPresenterQueue("adaptive-resync")` + 重置网格重锚 + 400ms 冷却，丢掉了已排期输出并造成内容跳变。host PTS 映射后内容时间仍平滑，这些断档本应由迟到时间轴平移吸收。
+- 修复（`dispatchFrayxelLocked` 自适应重同步段）：
+  - 间隔触发改用**映射内容时间间隔** `contentGapNs = effectiveTimestampNs - prevTimestampNs`，EMA `adaptiveContentGapEmaNs` 也改为统计内容间隔；
+  - 触发条件：`contentGap - ema > pacingDelayNs + max(2*targetPeriodNs, ema*3/4)`（reason=`content-gap`）、`contentGap > max(250ms, ema*4)`（reason=`hard-content-gap`）、或输出积压超预算（reason=`output-backlog`）；
+  - 输出积压新增 PTS 槽位统计 `outputPtsBacklogExcessNs(now, pacingDelay + burstLead)`：用 `g_outputPtsLastBoundaryNs` 扣除迟到平移累计量 `g_outputPtsLateShiftNs`，避免主动平移被误判为积压；
+  - 到达迟到不再触发 resync，继续由 `assignOutputPtsSlotDue` 的迟到时间轴平移处理。
+- 全模式拟真矩阵（2400 帧/场景，新映射）：
+  - `stalls_40_90ms`：自适应 × d0/d1/d2/动态全部 resync 0、内容空洞 0（与固定倍率完全一致）；固定/自适应均仅在真实超出排期余量的断档触发 2~3 次迟到平移；
+  - `steady+jit3`、`startup_backlog90`：自适应各延迟模式与固定倍率一致，0 内容空洞、0 resync；
+  - `host_content_gaps`（主机真实丢帧造成 50/75ms 内容间隔）：自适应仍会按内容预算触发 resync（d0 16 次、d1/d2 5 次），固定倍率按内容间隔触发 5 次 cadence break，说明内容时间轴真实断裂时重同步仍生效。
+
+### 1.19 0/1 帧迟到平移超过 AHB 池安全预算导致严重鬼影
+- 现象：安装 `141716`（FramegenPtsClock + 自适应 resync 改动）后 0 帧和 1 帧出现严重鬼影。
+- 日志（14:26/14:27 会话，固定 3×）：
+  - 0 帧：`late timeline shift +66.63ms lag=63.82ms`，随后 interp 池按需扩到 10/12、real 扩到 6/6；pacing summary 仍 8.33ms 完美；
+  - 1 帧：`late timeline shift +49.97ms lag=45.51ms`，interp 池 11/12、real 6/6；
+  - 两场会话都只发生了一次大迟到平移，之后稳态内容/上屏间隔严格 8.33ms，但画面鬼影严重。
+- 根因：
+  - 迟到平移和节奏延迟一样会增加输出领先量；此前 `maxSafeDelayNs` 只对 `pacingDelayNs` 限幅，没有限制 `g_outputPtsLateShiftNs`；
+  - 1.16 平移后总有效延迟 `delay + shift`：0 帧 66.6ms、1 帧 75ms，超过当时 interp 池上限 12 槽对应的安全预算（`12*8.33 - baseInterpLead(34.66) - leadMargin(16.67) ≈ 48.67ms`）；
+  - 池安全余量被击穿后，OnComplete（latch 时）释放的 AHB 槽位会在显示扫描完成前被下一个输出复用，产生持续重影/拖影；日志里 pacing 间隔和 releaseLag 仍然完美，难以从间隔指标看出。
+  - 另：1 帧用 old 1305/132050 版本流畅是因为当时 HostCadenceClock 映射方差更大，没有触发迟到平移；141716 换成 FramegenPtsClock 后映射更稳定但 lead 更贴近到达，网络 45~63ms 抖动直接触发大平移暴露该问题。
+- 修复：
+  - `kMaxInterpOutputBuffers` 12→16（1080p 及以下上限 16；>1080p 仍 4 槽；仅按需增长，稳态 0/1 帧池占用不变）；
+  - dispatch 每帧按**池上限**计算安全延迟预算（1080p：interp `16*8.33-34.66-16.67≈82ms`，real `6*25-43-16.67≈90ms` → 总有效延迟预算约 82ms），发布 `g_outputPoolBaseInterpLeadNs` / `g_outputPoolOutPeriodNs` / `g_outputMaxExtraDelayNs`；
+  - 输出池按 `effectiveDelay = pacingDelayNs + g_outputPtsLateShiftNs` 预申请扩容（0 帧迟到平移后也会预扩 interp/real 池），并把 `pacingDelayNs` 与迟到平移总量一起限制在预算内；
+  - `assignOutputPtsSlotDue` 的迟到平移只允许使用剩余预算（按 vsync 对齐取整）：`appliedShift = min(rawShift, floor((maxExtra - delay - lateShift)/vsync)*vsync)`，平移前立即把 interp 池扩到覆盖新总延迟所需槽数；预算不足时记录 `late timeline shift capped` 并走最小呈现边界兜底，不再突破池安全预算。
+- 拟真矩阵（恢复覆盖固定倍率/自适应 × 固定延迟0/1/2/动态，2400帧/场景）：
+  - 单次大迟到事件（对应真机 45~66ms 平移）：全部落在 82ms 预算内，可完整平移，0 内容空洞、0 稳态同槽、最大有效延迟≤82ms；
+  - 连续多次断档（累计平移耗尽 82ms 预算后）：后续断档会触发 capped 兜底，出现少量 16.7ms 内容空洞（固定×3 d0/d1/d2 各 4 窗，最大 16.7ms），不再超出池预算，避免鬼影；
+  - 稳态/启动积压/主机真实丢帧场景与 1.18 一致，自适应 resync 行为不变。
+- AHB 鬼影拟真（`fg_sim_ghost` 模型，新增到每次拟真清单）：
+  - 模型：按 Framegen 输出顺序模拟消费线程写入时间（job 处理 5ms）、`desiredPresent` latch 上屏、显示扫描窗口 `[latch, latch+vsync]`；`OnComplete` 在 latch 释放 lease；池按 cursor 轮转取空闲槽，取不到且未达上限时扩容，达到上限时等待最早释放槽；**若新输出写入槽时上一帧仍处于扫描窗口内则记 ghost 事件**；旧配置=cap12/平移无池预算/池不按 lateShift 预扩容，新配置=cap16/平移≤82ms/按 delay+lateShift 预扩容。
+  - 结果（2400 帧/场景，覆盖固定倍率×3 与自适应 × 固定延迟 0/1/2/动态）：
+    | 场景 | 模式 | 旧 ghost 事件 | 新 ghost 事件 | 新 interp/real 最大池 |
+    |---|---|---|---|---|
+    | steady+jit3 | 全部 8 种 | 0 | 0 | 4~12 / 4~6 |
+    | startup_backlog90 | d0/dyn（固定+自适应） | 118 | **0** | 15~16 / 6 |
+    | startup_backlog90 | d1/d2 | 0 | 0 | 16 / 6 |
+    | stalls_40_90ms | d0（固定/自适应） | 298 | **0** | 16 / 6 |
+    | stalls_40_90ms | d1（固定/自适应） | 238 | **0** | 16 / 6 |
+    | stalls_40_90ms | d2 | 0 | 0 | 15 / 6 |
+    | stalls_40_90ms | 动态延迟 | 294 | **0** | 16 / 6 |
+  - 与真机现象一致：旧配置 0/1 帧在迟到平移场景有大量扫描期复用（鬼影），2 帧因 delay 48.67ms 预扩容到 12 槽而无鬼影；新配置在所有模式/场景均为 0 ghost 事件，最大池只在大迟到/动态延迟时按需扩到 15~16，稳态仍 4~12。
+
+### 1.20 突发 1~7s 网络卡顿（非节奏回归）与 capped 平移表现
+- 真机（144736，1 帧缓冲，固定 3×）14:51:20~38 突发非常卡；前 19s 稳态 `pacing summary` 全部 `postInt/contentInt avg=8.33 max=8.33ms late=0`，确认鬼影修复正常。
+- 卡顿期间日志证据：
+  - `moonlight-common-c`: 控制包 RTT 从正常升至 `net latency: 1117ms` → `1916ms` → `5128ms`，packet loss `0.013412%` → `0.071259%`；`moonlight-jni: Too much pending audio data: 40~55ms`；
+  - 帧映射时间落后 worker 到达 1.05s→3.30s（anchor `arrival - pts = 3306ms`）；固定路径 cadence break gap 1053ms、7127ms；
+  - Framegen 侧 `late timeline shift capped 1049.61->49.98ms lag=1049.39ms maxExtra=82.00ms`，拒绝把 1s 迟到全部加到输出延迟（否则必然突破 AHB 安全预算产生鬼影）；随后画面短暂冻结/同槽丢旧帧，是 1s/7s 内没有新帧到达导致（0/1 帧缓冲仅 0/25ms 延迟，无法覆盖秒级网络断档）；
+  - 同窗口系统日志：SurfaceFlinger 在 20.959 执行了截屏 layer capture，ActivityManager 在 25s 左右集中启动 `com.tencent.mm`/`Aweme` 等进程与广播，thermal index ~61；可能是手机后台活动/网络拥塞叠加 EasyTier 隧道抖动。
+- 结论与处理：
+  - 不是迟到平移/池修复回归；capped 行为符合 1.19 安全预算；
+  - 2 帧/动态延迟只能吸收几十 ms，秒级网络 RTT 突增只能由网络侧（EasyTier/WiFi/后台下载）解决；
+  - 后续遇到“突然非常卡”先查 `moonlight-common-c net latency`、audio pending、anchor `arrival - pts` 与 cadence break gap，区分网络断档与帧生成节奏问题。
+
+### 1.21 链路诊断指标：ENet ACK 处理/调度、worker 队列、GPU wait 与 RTT 同时间线
+- 背景：1.20 中 RTT 从十几 ms 突然升至 1~5s，但 ENet 的 `roundTripTime` 是 `serviceTime - receivedSentTime`（见 `enet_protocol_handle_acknowledge`）：客户端控制线程被抢占/等锁、ACK 处理变慢，同样会抬高 ENet RTT。所以“RTT 高”不能直接等同于“外部网络慢”，需要把客户端各环节耗时放到同一秒级日志行里对比。
+- 新增诊断（每秒随现有性能统计一起输出一行 `FramegenLinkDiag`，logcat 时间戳即统一时间线）：
+  - `rtt` / `var`：沿用 `LiGetEstimatedRttInfo`（`peer->roundTripTime/Variance`，ms）；
+  - `enetAckProcMax/Last`：控制线程在锁内进入 `serviceEnetHost` 处理收包/ACK 的耗时窗口峰值/最近值（ms）；`sendControlPacket` 路径的 `enet_host_service` 也计入；
+  - `enetSchedMax/Last`：`enet_socket_wait` 返回 socket 可读后，到控制线程真正加锁进入 `serviceEnetHost` 的调度/锁等待耗时窗口峰值/最近值（ms）；
+  - `workerQMax/avg(n)`：`FramegenCapture.drainFramesOnWorker` 从回调入队（`enqueueNs`）到 worker 开始处理的队列延迟窗口峰值/均值/样本数（ms）；
+  - `gpuFenceMax/Last`：native consumer job 从 `jobStart` 到 `vkWaitForFences` 返回（fence 完成）的等待耗时峰值/最近值（ms）；
+  - `upscaleMax/Last`：`upscaleImageFromLocked` 及 real upscale 路径的 GPU 等待耗时峰值/最近值（ms）。
+  - 采样实现：`ControlStream.c`（`LiGetEnetDiagInfo`、`MoonBridge.getEnetDiagStats`，窗口峰值读取后清零）、`framegen_pipeline.cpp`（`takeLinkDiagSnapshot`）、`FramegenInterceptor.getLinkDiagSnapshot()`（窗口读取后清零），由 `MediaCodecDecoderRenderer.logFramegenLinkDiagnostics()` 合并打印。
+- 日志行格式示例：
+  `FramegenLinkDiag fg=1 enetConnected=1 rtt=12ms(var=3ms) enetAckProcMax=1.240ms(last=0.280ms) enetSchedMax=0.900ms(last=0.050ms) workerQMax=3.100001ms(avg=0.420ms,n=120) gpuFenceMax=9ms(last=5ms) upscaleMax=4ms(last=3ms)`
+- 判读方法（看卡顿秒附近的同时间线行）：
+  - `rtt` 高但 `enetAckProc/Sched`、`workerQ`、`gpuFence/upscale` 都低 → 客户端处理不慢，更可能是外部网络/EasyTier/对端或丢包重传（结合 `net latency`、packet loss、audio pending）；
+  - `enetSchedMax` 高（几十~几百 ms）→ 控制线程被 CPU 调度抢占或长时间等 `enetMutex`（后台进程/截屏/热控/其它持锁发送路径）；
+  - `enetAckProcMax` 高 → 本次 `enet_host_service` 内处理慢（大量收包/解密/回调或锁内被阻塞）；
+  - `workerQMax` 高 → 帧回调已到（说明网络/解码已完成）但 framegen worker 来不及消费（CPU 忙或前序 job 超时）；
+  - `gpuFenceMax` / `upscaleMax` 高 → GPU 提交/上采样等待慢（GPU 繁忙、驱动排队或 fence 迟到），属于插帧/渲染链路而非网络；
+  - 与 `pacing summary`、`late timeline shift`、`cadence break` 同一时间窗口交叉核对，确认卡顿帧落在哪一段。
+
+### 1.22 1s 断流后瞬间收到大量帧：追赶模式不插帧、快速追平后恢复
+- 场景（拟真已加入 `fg_sim_matrix.py` 的 `silence_1s_burst` 与独立脚本 `fg_sim_catchup.py`）：40fps 内容，每个断流窗口 1s 内本应到达的约 40 帧全部攒到窗口结束瞬间一起放出，之后恢复正常到达；覆盖固定倍率/自适应 × 固定延迟 0/1/2 × 动态延迟。
+- 期望行为：大量帧堆积时说明内容时间已落后实时，不应再对这些过期帧生成插帧（浪费 GPU 且延迟越拖越大）；应只渲染真实帧、按最早可呈现 vsync 直接上屏（同槽保留最新帧，快速跳过过期积压），等映射内容时间追平到达时间、恢复正常延迟后才恢复插帧。
+- 实现（`framegen_pipeline.cpp`）：
+  - 在 `dispatchFrayxelLocked` 中用 `catchupLagNs = arrivalNowNs - effectiveTimestampNs`（映射内容时间落后到达时间量）判定；进入阈值 `max(120ms, 3 × inputInterval)`，退出阈值 `max(12ms, min(25ms, inputInterval/2))`；状态保存在 `ContextResources::inputCatchupActive/inputCatchupFrames`，`g_statsMode = kModeCatchup(4)`；打日志 `Frayxel catchup enter/exit lag=..ms frames=..`。
+  - 追赶期间强制 `suppressInterp = true`（generations=0，不生成插帧）、跳过自适应 resync、禁止重建输出 PTS 锚点；`assignOutputPtsSlotDue(..., catchupImmediate=true)` 忽略节奏延迟与迟到平移，直接把真实帧排到最近可呈现 vsync，且不改写 `baseOffset/lateShift`，避免把一次性追赶固化成长久延迟；异步 job 通过 `catchupBypass` 字段把该模式传给消费线程排期。
+  - 退出追赶后沿用断流前的 `baseOffset` 与节奏延迟，内容时间已追平，目标槽位自然回到正常基线延迟并恢复插帧。
+- 拟真结果（`fg_sim_catchup.py`，`mapper=min`，5 次 1s 断流，worker 真实帧 3ms/插帧帧 9ms 串行执行）：
+  - 关闭追赶：每次断流后恢复约 508ms；迟到平移会把 baseOffset 永久抬高（延迟从 ~44ms 漂到 ~103ms），且追赶期间仍对积压帧生成插帧（被同槽大量丢弃，sameSlot 587 次）。
+  - 开启追赶：每次断流后追赶 45 帧、最长 135ms，期间 `interpInCatch=0`；源到显示延迟恢复约 142ms 内回到基线+15ms，插帧在 158~208ms 恢复；稳态恢复后插帧/真实帧输出比仍为 80/40（约 2:1），baseOffset 不被固化（d0/d1/d2 基线分别保持 ~43/68/93ms）；全模式（固定/自适应 × d0/d1/d2/动态）一致，全矩阵 `silence_1s_burst` 的 `cInterp=0`、`shifts=0`。
+  - 真机 Android 采集侧 `FramegenCapture` 的 `MAX_PENDING_FRAMES=4` 会在突发时丢弃更旧的积压帧，实际只保留部分尾部帧，追平只会更快；若尾部帧造成 >60ms 映射内容缺口，仍由既有 cadence break/自适应 hard-content-gap 路径兜底。
+
 ## 2. 约束与不变量
 
 - 输出槽位映射必须严格单调：同一 vsync 槽位只保留最新帧；连续输出内容周期应等于 `1e9 / presentationFps`。
@@ -144,8 +322,12 @@
 - 0 帧缓冲的目标是“最低延迟 + 重同步”，但不能因采集侧静默丢突发帧而放大卡顿。
 - AHB 租约只能在 `ASurfaceTransaction` 的 OnComplete（buffer 真正释放）之后释放；禁止在 OnCommit 提前释放后让生产者重写。
 - 0/1/2 帧输入抖动缓冲只允许平移输出 `desiredPresentTime`，不得改变输入给 Frayxel 的帧序列/相位/内容时间戳。
-- 池容量必须覆盖“present lead + OnComplete 回调延迟”：1080p 及以下 interp 12 槽、real 6 槽；`maxSafeDelayNs` 余量扣 2 个输出周期。
+- 池容量必须覆盖“present lead + OnComplete 回调延迟”：1080p 及以下 interp 16 槽（按需增长）、real 6 槽；`maxSafeDelayNs` 余量扣 2 个输出周期，且**节奏延迟 + 迟到平移总量**都必须限制在该安全预算内，禁止只限幅 pacingDelay 而忽略 lateShift。
 - 抓帧/消费耗时：1080p 30~60fps 输入、3~4× 插帧时每 job 应稳定低于输入周期 25ms。
+- 插帧采集激活时（解码输出 Surface = ImageReader），Image timestamp 必须来自内容节奏（host PTS 经 `FramegenPtsClock` 最小偏移映射，禁止使用会慢漂移的 PI 积分偏移）；非插帧直出路径不受此约束。
+- 开启插帧后串流帧间隔保持强制最低延迟；Balanced 量化释放会增加延迟/丢帧且不解决输入断档，不要切换。
+- host PTS 映射下，输出排期目标落后到最小呈现边界时必须平移输出 PTS 时间轴（按 vsync 整数倍），禁止把同一帧的多个输出分别钳到同一 vsync 造成同槽覆盖跳变。
+- 自适应模式 resync 只能由映射内容时间间隔超预算或输出积压超预算触发；到达迟到必须先走迟到时间轴平移，禁止再按到达间隔清队列/重置网格。
 
 ## 3. 设备日志必看指标
 
@@ -153,12 +335,21 @@
 - `AHB reuse wait` / `still leased` / `all realOutput slots busy` / `interpOutput acquire timeout`：应极少或为 0。
 - `interpOutput AHB pool slots=12`、`realOutput` 6 槽生效（异步启动无降级日志）。
 - `same-slot queue/surface drop`：应极少；频繁说明槽位映射或锚点有跳变。
+- `late timeline shift`：只在真实到达断档超过排期余量时出现；0 帧稳态不应每几秒连续出现，否则检查映射时间是否慢漂移。
 - `pacing re-anchor` / `pacing delay capped`：不应隔帧刷屏。
 - `Frayxel cadence break`：次数应与真实源端断流对应，不应每数秒一次。
 - `Frayxel async consumer job`：`fence/retire/interp/real` 总耗时不能逼近输入周期。
 - `Frayxel stream ready`：确认 `mult`、`interpCap`、`async=1` 符合预期，且无 NPU 相关启动。
+- `FramegenLinkDiag`（每秒一行）：同时间线对比 `rtt` 与 `enetAckProc/enetSched`、`workerQ`、`gpuFence`、`upscale`；卡顿秒若只有 `rtt` 飙升而其余指标正常，判为外部网络/对端问题；若 `enetSched/Proc` 高判为控制线程调度/锁竞争；若 `workerQ/gpuFence/upscale` 高判为插帧消费/GPU 链路问题。
+- `Frayxel catchup enter/exit`：1s 级断流/突发积压时应出现 enter，随后短暂只输出真实帧（无 `interp-up`），追平后 exit 并恢复插帧；若长时间停在追赶或始终不退出，检查映射时间与到达时间滞后。
 
 ## 4. 每次拟真必过清单
+
+**强制矩阵：每次修改善用路径后，必须同时覆盖下列全部模式，缺一不可**：
+- 固定倍率（至少 3×）
+- 自适应帧率（自适应 PTS 模式）
+- 固定延迟 0 / 1 / 2 帧
+- 动态延迟（按到达抖动窗口分位）
 
 每次修改节奏 / 槽位 / 延迟 / 相位 / 捕获相关代码后，先跑拟真（至少覆盖下列场景）：
 
@@ -172,19 +363,28 @@
 3. **随机 ±3ms PTS 抖动 200 组**
    - 输出槽位无持续跳槽/同槽；
    - 运动步长平均偏差 `|ratio-1|` 应 ≤0.10（修复前 0.153）。
-4. **1 帧 / 2 帧输入抖动缓冲**
+4. **0 / 1 / 2 帧固定延迟 + 动态延迟（固定倍率与自适应帧率都要跑）**
    - 输入给 Frayxel 的 plan（帧序列、phases、interpContentNs、generations）与 0 帧逐帧一致；
    - 延迟生效但不得超过池安全上限（修复后 1080p cap≈48.67ms，1 帧=25ms）；
    - 不得出现 `realOutput` 租约超时、丢输入帧或 `interpOutput` 跳过；
    - 复用余量（下一次写入相对上一帧 OnComplete 释放）应 >1 个输入周期，至少 >2 个 vsync；
-   - 缓冲 0/1/2 的输出内容时间轴一致，仅整体平移。
+   - 缓冲 0/1/2 的输出内容时间轴一致，仅整体平移；
+   - 动态延迟只在有 late 样本时抬升，最大值受窗口分位与 AHB 池 cap 限制；
+   - 0 帧在任何模式下不得出现连续多次 `late timeline shift`（每次平移最多一次，否则说明映射时间在慢漂移）。
 5. **突发到达（25ms 均匀 PTS，一次到达 3 帧）**
    - 所有帧必须按原顺序保留（有界 FIFO），溢出必须记录 `Framegen input queue full` 日志和 PTS；
    - 不得触发 cadence break 清空 + 重锚。
 6. **慢帧 / 重同步**
    - 单个 60~100ms 缺口不得导致持续重锚或队列雪崩；
    - 恢复后 `postInt/contentInt` 回到 8.33ms。
-7. **编译与打包**
+7. **AHB 鬼影 / 池安全拟真（必跑）**
+   - 模型至少覆盖：`desiredPresent` latch、`[latch, latch+vsync]` 显示扫描窗口、OnComplete 在 latch 释放 lease、cursor 轮转取槽/池上限等待/按 `delay+lateShift` 预扩容；
+   - 在稳态、启动积压、连续 40~90ms 断档/迟到平移场景下，固定倍率/自适应 × 固定延迟 0/1/2 × 动态延迟全部模式 ghost 事件必须为 0；
+   - 同时验证总有效延迟 `pacingDelay + lateShift ≤ maxSafeDelayNs`（1080p 池上限 16/6 时约 82ms），超出时必须 capped 而不是继续平移。
+8. **1s 断流 + 瞬间 1s 突发帧（必跑）**
+   - 模拟 1s 收不到数据、随后瞬间收到 1s 量（约 40 帧）大量帧，覆盖固定/自适应 × 固定延迟 0/1/2 × 动态延迟；
+   - 期望：积压期间进入追赶模式且不生成插帧（`interpInCatch=0`）；真实帧按最早可呈现 vsync 快速消费、同槽保留最新；延迟在 ~150ms 内追平回基线，且不通过迟到平移把基线延迟永久抬高（`shifts=0`）；追平后插帧/真实帧输出比恢复正常（~2:1），无长时间冻结或持续同槽覆盖。
+9. **编译与打包**
    - `:framegen:assembleRelease` 无错误；
    - 确认 APK 不含 QNN/FSR4 NPU 资产与库；
    - 确认日志中 `Frayxel stream ready` 无 NPU/GPU fused 异常。

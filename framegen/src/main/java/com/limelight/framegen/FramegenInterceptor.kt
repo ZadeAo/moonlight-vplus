@@ -2,6 +2,7 @@ package com.limelight.framegen
 
 import android.os.Build
 import android.util.Log
+import java.util.concurrent.atomic.AtomicLong
 
 data class FramegenStats(
     val realFrames: Long,
@@ -28,6 +29,7 @@ data class FramegenStats(
         const val MODE_HIGH_INPUT_BYPASS = 1
         const val MODE_SLOW_COOLDOWN = 2
         const val MODE_CADENCE_RECOVER = 3
+        const val MODE_CATCHUP = 4
     }
 }
 
@@ -39,6 +41,16 @@ data class FramegenStats(
  * back to the original SurfaceView. All public configuration methods are defensive:
  * unsupported devices or native failures fall back to the normal decoder path.
  */
+data class FramegenLinkDiagSnapshot(
+    val workerQueueMaxMs: Float,
+    val workerQueueAvgMs: Float,
+    val workerQueueSamples: Int,
+    val gpuFenceMaxMs: Int,
+    val gpuFenceLastMs: Int,
+    val upscaleWaitMaxMs: Int,
+    val upscaleWaitLastMs: Int,
+)
+
 class FramegenInterceptor {
     /** Verify that the framegen native library is present and callable. */
     fun selfTest(): String {
@@ -78,6 +90,22 @@ class FramegenInterceptor {
 
         @Volatile
         private var libLoaded: Boolean = false
+
+        private val diagWorkerQueueMaxNs = AtomicLong(0)
+        private val diagWorkerQueueSumNs = AtomicLong(0)
+        private val diagWorkerQueueSamples = AtomicLong(0)
+
+        /** 记录回调入队到 worker 开始处理的队列延迟（ns），供每秒链路诊断读取窗口峰值/均值。 */
+        @JvmStatic
+        fun recordWorkerQueueDelayNs(delayNs: Long) {
+            val v = delayNs.coerceAtLeast(0L)
+            diagWorkerQueueSumNs.addAndGet(v)
+            diagWorkerQueueSamples.incrementAndGet()
+            var cur = diagWorkerQueueMaxNs.get()
+            while (v > cur && !diagWorkerQueueMaxNs.compareAndSet(cur, v)) {
+                cur = diagWorkerQueueMaxNs.get()
+            }
+        }
 
         init {
             try {
@@ -377,11 +405,38 @@ class FramegenInterceptor {
             }
         }
 
+        /** 读取并清零自上次调用以来的 worker 队列延迟与 GPU 等待窗口统计。 */
+        @JvmStatic
+        fun getLinkDiagSnapshot(): FramegenLinkDiagSnapshot? {
+            if (!isAvailable()) return null
+            return try {
+                val native = nativeGetDiagStats()
+                val samples = diagWorkerQueueSamples.getAndSet(0L)
+                val sumNs = diagWorkerQueueSumNs.getAndSet(0L)
+                val maxNs = diagWorkerQueueMaxNs.getAndSet(0L)
+                FramegenLinkDiagSnapshot(
+                    workerQueueMaxMs = maxNs / 1_000_000f,
+                    workerQueueAvgMs = if (samples > 0L) sumNs.toFloat() / samples / 1_000_000f else 0f,
+                    workerQueueSamples = samples.toInt(),
+                    gpuFenceMaxMs = if (native.size > 0) native[0].toInt() else 0,
+                    gpuFenceLastMs = if (native.size > 1) native[1].toInt() else 0,
+                    upscaleWaitMaxMs = if (native.size > 2) native[2].toInt() else 0,
+                    upscaleWaitLastMs = if (native.size > 3) native[3].toInt() else 0,
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "failed to read framegen link diag", t)
+                null
+            }
+        }
+
         @JvmStatic
         private external fun nativePrewarmContext(width: Int, height: Int): Boolean
 
         @JvmStatic
         private external fun nativeGetStats(): LongArray
+
+        @JvmStatic
+        private external fun nativeGetDiagStats(): LongArray
 
         @JvmStatic
         private external fun nativeSetLosslessDllPath(dllPath: String)

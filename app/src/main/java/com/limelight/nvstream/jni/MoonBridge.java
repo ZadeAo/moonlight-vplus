@@ -760,6 +760,9 @@ public class MoonBridge {
     // The RTT is in the top 32 bits, and the RTT variance is in the bottom 32 bits
     public static native long getEstimatedRttInfo();
 
+    /** ENet 链路诊断：[connected, rttMs, rttVarMs, maxAckProcUs, maxAckSchedUs, lastAckProcUs, lastAckSchedUs]。 */
+    public static native long[] getEnetDiagStats();
+
     /** Returns wire-level bytes received by the active video RTP stream. */
     public static native long getRtpVideoBytesReceived();
 
