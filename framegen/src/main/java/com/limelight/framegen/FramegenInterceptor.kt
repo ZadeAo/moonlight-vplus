@@ -233,10 +233,15 @@ class FramegenInterceptor {
         }
 
         @JvmStatic
-        fun configureOutputSurface(surface: android.view.Surface?) {
+        @JvmOverloads
+        fun configureOutputSurface(
+            surface: android.view.Surface?,
+            viewWidth: Int = 0,
+            viewHeight: Int = 0
+        ) {
             if (!isAvailable()) return
             try {
-                nativeSetOutputSurface(surface)
+                nativeSetOutputSurface(surface, viewWidth, viewHeight)
             } catch (t: Throwable) {
                 Log.w(TAG, "failed to configure framegen output surface", t)
             }
@@ -426,7 +431,11 @@ class FramegenInterceptor {
         )
 
         @JvmStatic
-        private external fun nativeSetOutputSurface(surface: android.view.Surface?)
+        private external fun nativeSetOutputSurface(
+            surface: android.view.Surface?,
+            viewWidth: Int,
+            viewHeight: Int
+        )
 
         @JvmStatic
         private external fun nativePyrowaveIsAvailableFor(width: Int, height: Int, hdrMode: Int): Boolean

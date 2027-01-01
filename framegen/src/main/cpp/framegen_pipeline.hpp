@@ -56,6 +56,8 @@ void setTuningConfig(int32_t internalWidth,
                      int32_t presentQueueMax,
                      bool allowHighInputBypass,
                      int32_t cadenceBreakMs = 60);
-void setOutputWindow(ANativeWindow* nativeWindow);
+void setOutputWindow(ANativeWindow* nativeWindow,
+                     int32_t viewWidth = 0,
+                     int32_t viewHeight = 0);
 
 } // namespace FramegenPipeline

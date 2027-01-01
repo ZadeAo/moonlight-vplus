@@ -123,6 +123,18 @@
   - 该会话稳定段多次出现 `postInt max=16.5~74.9ms`、`contentInt max=16.67~108.33ms` 的偶发长间隔，需结合是否网络/采集突发或 2 帧缓冲换池压力继续核对。
 - 用户体感结论：1 帧输入抖动缓冲鬼影已解决；**2 帧缓冲仍偶尔出现鬼影**（待后续排查：2 帧延迟 48.67ms 时真实帧租约持有时间进一步拉长、释放回调 `releaseLag` 峰值 26.76ms 与偶发长间隔可能让 AHB 复用余量再次收紧）。
 
+### 1.12 渲染右侧黑边（SurfaceControl 显示几何用了流分辨率而非视图尺寸）
+- 现象：16:9 流在折叠屏展开态（StreamView 实际 bounds `0,370-2184,1598`，即 2184x1228）上，除正常的上下黑边外，右侧还有一条宽约 264px 的黑边。
+- 根因：
+  - `enqueueAhbToPresenterLocked` 把 `displayWidth/displayHeight` 直接设为 AHB 源尺寸 1920x1080，并传给 `ASurfaceTransaction_setGeometry(dst={0,0,displayW,displayH})`；
+  - 文档规定 `destination` 是父窗口坐标空间，即 SurfaceView 的视图像素尺寸 2184x1228，而不是视频缓冲尺寸；
+  - 于是子 SurfaceControl 只绘制在父视图左上 1920x1080 区域，右侧 264px（以及底部 148px 并入下黑边）露出背景黑色。
+  - 窗口/屏幕尺寸等于流分辨率（如 1920x1080 屏幕）时看不出，屏幕宽于流宽时才会暴露。
+- 修复：
+  - `FramegenInterceptor.configureOutputSurface(surface, viewWidth, viewHeight)` 从 `Game.surfaceChanged` 传入 active `StreamView` 的实际像素尺寸，经 JNI 传给 `setOutputWindow`；
+  - 同一 Surface 重新 layout/旋转/折叠时也更新视图尺寸并重置窗口配置缓存；
+  - 异步呈现的 `displayWidth/displayHeight` 改为视图尺寸（0 时回退源尺寸），完整填充 SurfaceView；上下黑边仍由 StreamView 的 16:9 布局自然产生。
+
 ## 2. 约束与不变量
 
 - 输出槽位映射必须严格单调：同一 vsync 槽位只保留最新帧；连续输出内容周期应等于 `1e9 / presentationFps`。

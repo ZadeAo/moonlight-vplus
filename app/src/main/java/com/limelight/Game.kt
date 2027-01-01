@@ -3575,7 +3575,12 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         controllerHandler.handleDs5HapticsState(controllerNumber, state)
     }
 
-    private fun prepareFramegenSurface(outputSurface: Surface, showEnabledToast: Boolean) {
+    private fun prepareFramegenSurface(
+        outputSurface: Surface,
+        showEnabledToast: Boolean,
+        viewWidth: Int,
+        viewHeight: Int
+    ) {
         releaseFramegenCapture()
 
         val config = FramegenRuntimePlanner.configForStream(
@@ -3608,7 +3613,9 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             outputSurface,
             config,
             capture.sessionId,
-            framegenSurfaceGeneration.incrementAndGet()
+            framegenSurfaceGeneration.incrementAndGet(),
+            viewWidth,
+            viewHeight
         )
 
         LimeLog.info(
@@ -3673,7 +3680,9 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         outputSurface: Surface,
         config: FramegenRuntimeConfig,
         sessionId: Long,
-        generation: Int
+        generation: Int,
+        viewWidth: Int,
+        viewHeight: Int
     ) {
         enqueueFramegenSurfaceTask {
             if (framegenSurfaceGeneration.get() != generation) {
@@ -3683,7 +3692,7 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             val startedAtMs = SystemClock.uptimeMillis()
             FramegenInterceptor.nativeResetFrameCounter(sessionId)
             applyFramegenNativeConfig(config)
-            FramegenInterceptor.configureOutputSurface(outputSurface)
+            FramegenInterceptor.configureOutputSurface(outputSurface, viewWidth, viewHeight)
             val ok = FramegenInterceptor.prewarmContext(prefConfig.width, prefConfig.height)
             if (framegenSurfaceGeneration.get() == generation) {
                 decoderRenderer?.setFramegenCaptureSwitchReady(ok)
@@ -3694,9 +3703,13 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
         }
     }
 
-    private fun configureFramegenOutputSurface(surface: Surface?) {
+    private fun configureFramegenOutputSurface(
+        surface: Surface?,
+        viewWidth: Int = 0,
+        viewHeight: Int = 0
+    ) {
         enqueueFramegenSurfaceTask {
-            FramegenInterceptor.configureOutputSurface(surface)
+            FramegenInterceptor.configureOutputSurface(surface, viewWidth, viewHeight)
         }
     }
 
@@ -3737,10 +3750,21 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
 
         decoderRenderer?.setRenderTarget(holder)
 
+        // Framegen 的 ASurfaceControl destination 使用 StreamView 父坐标空间，
+        // 必须传入视图实际像素尺寸；回退到 surfaceChanged 的 buffer 尺寸。
+        val outputView = activeStreamView
+        val outputViewWidth = outputView?.width?.takeIf { it > 0 } ?: width
+        val outputViewHeight = outputView?.height?.takeIf { it > 0 } ?: height
+
         if (shouldPrepareFramegen) {
-            prepareFramegenSurface(holder.surface, streamSession.canStartConnection)
+            prepareFramegenSurface(
+                holder.surface,
+                streamSession.canStartConnection,
+                outputViewWidth,
+                outputViewHeight
+            )
         } else if (framegenCapture != null) {
-            configureFramegenOutputSurface(holder.surface)
+            configureFramegenOutputSurface(holder.surface, outputViewWidth, outputViewHeight)
         }
 
         if (streamSession.markConnectionAttempted()) {

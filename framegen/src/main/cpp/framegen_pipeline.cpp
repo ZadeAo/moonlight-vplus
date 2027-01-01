@@ -876,6 +876,10 @@ std::unique_ptr<ContextResources> g_context;
 // 阶段 3.3c：output AHB → SurfaceView 回贴目标窗口。
 // 受 g_contextMutex 保护（与 dispatch 路径互斥）。本侧通过 ANativeWindow_release 归还。
 ANativeWindow* g_outputWindow = nullptr;
+// SurfaceView 在父窗口中的实际像素尺寸（用于 ASurfaceControl destination 几何与窗口缓冲，
+// 不能直接假设等于串流分辨率，否则在屏幕/视图尺寸大于流尺寸时右侧/底部会留黑边）。
+int32_t g_outputViewWidth = 0;
+int32_t g_outputViewHeight = 0;
 int32_t g_outputWindowConfiguredW = 0;
 int32_t g_outputWindowConfiguredH = 0;
 int32_t g_outputWindowConfiguredFormat = 0;
@@ -5398,6 +5402,8 @@ void reset(int64_t sessionId) {
         if (g_outputWindow != nullptr) {
             ANativeWindow_release(g_outputWindow);
             g_outputWindow = nullptr;
+            g_outputViewWidth = 0;
+            g_outputViewHeight = 0;
             g_outputWindowConfiguredW = 0;
             g_outputWindowConfiguredH = 0;
             g_outputWindowConfiguredFormat = 0;
@@ -5572,11 +5578,22 @@ void setTuningConfig(int32_t internalWidth,
     }
 }
 
-void setOutputWindow(ANativeWindow* nativeWindow) {
+void setOutputWindow(ANativeWindow* nativeWindow, int32_t viewWidth, int32_t viewHeight) {
     // 只依赖 enqueue 侧的 g_enqueueMutex，不再等 g_contextMutex，
     // 避免 dispatch 在 GPU fence 等待期间把 Surface 切换任务卡住。
     std::lock_guard<std::mutex> enqueueLock(g_enqueueMutex);
+    const int32_t clampedViewW = viewWidth > 0 ? viewWidth : 0;
+    const int32_t clampedViewH = viewHeight > 0 ? viewHeight : 0;
     if (g_outputWindow == nativeWindow) {
+        // 同一窗口但 SurfaceView 尺寸可能变化（旋转/折叠/分辨率切换），需要更新显示几何。
+        if (g_outputViewWidth != clampedViewW || g_outputViewHeight != clampedViewH) {
+            g_outputViewWidth = clampedViewW;
+            g_outputViewHeight = clampedViewH;
+            g_outputWindowConfiguredW = 0;
+            g_outputWindowConfiguredH = 0;
+            LOGI("stage3.3c: output view size updated %dx%d window=%p",
+                 g_outputViewWidth, g_outputViewHeight, nativeWindow);
+        }
         // 调用方通过 ANativeWindow_fromSurface 传入了新引用；同一窗口重复设置时
         // 必须归还这个引用，否则每次 configureOutputSurface 都会永久泄漏一份 Surface。
         if (nativeWindow != nullptr) {
@@ -5591,6 +5608,8 @@ void setOutputWindow(ANativeWindow* nativeWindow) {
         ANativeWindow_release(g_outputWindow);
     }
     g_outputWindow = nativeWindow;
+    g_outputViewWidth = clampedViewW;
+    g_outputViewHeight = clampedViewH;
     g_outputWindowConfiguredW = 0;
     g_outputWindowConfiguredH = 0;
     g_outputWindowConfiguredFormat = 0;
@@ -5615,7 +5634,8 @@ void setOutputWindow(ANativeWindow* nativeWindow) {
     g_surfaceControlHolder = std::move(newHolder);
     g_surfaceControlDirectEnabled.store(
         g_surfaceControlHolder != nullptr, std::memory_order_release);
-    LOGI("stage3.3c: setOutputWindow window=%p", nativeWindow);
+    LOGI("stage3.3c: setOutputWindow window=%p view=%dx%d",
+         nativeWindow, g_outputViewWidth, g_outputViewHeight);
     applyOutputWindowHintsLocked(false);
 }
 
@@ -6386,8 +6406,11 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
         return false;
     }
 
-    const int32_t displayW = srcW;
-    const int32_t displayH = srcH;
+    // ASurfaceControl setGeometry 的 destination 使用父窗口（StreamView）坐标空间：
+    // 必须铺满 SurfaceView 的实际视图尺寸，而不是流分辨率；否则屏幕比流宽时右侧留黑边。
+    // 未传入视图尺寸时退回源尺寸保持兼容。
+    const int32_t displayW = g_outputViewWidth > 0 ? g_outputViewWidth : srcW;
+    const int32_t displayH = g_outputViewHeight > 0 ? g_outputViewHeight : srcH;
     const uint32_t bytesPerPixel = g_context != nullptr ? g_context->bytesPerPixel : 4U;
     const int32_t windowFormat = g_context != nullptr ? g_context->windowFormat : WINDOW_FORMAT_RGBA_8888;
     const int32_t windowDataspace =
@@ -6413,8 +6436,9 @@ bool enqueueAhbToPresenterLocked(AHardwareBuffer* srcAhb,
         // 窗口几何刚变化时允许同一 fps 的 frame-rate hint 重试一次。
         g_outputWindowHintAttemptedFps = 0;
         applyOutputWindowHintsLocked(true);
-        LOGI("stage3.3c: configured async output window %dx%d fmt=%d dataspace=%d bpp=%u (src=%dx%d stride=%d px)",
-             displayW, displayH, windowFormat, windowDataspace, bytesPerPixel, srcW, srcH, srcStridePx);
+        LOGI("stage3.3c: configured async output window %dx%d fmt=%d dataspace=%d bpp=%u (src=%dx%d stride=%d px view=%dx%d)",
+             displayW, displayH, windowFormat, windowDataspace, bytesPerPixel,
+             srcW, srcH, srcStridePx, g_outputViewWidth, g_outputViewHeight);
     }
 
     // AHB 直通：不在入队线程做 CPU 拷贝，仅传递 AHB 引用和读取租约，

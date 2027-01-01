@@ -275,7 +275,8 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeSetTuningConfig(
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_framegen_FramegenInterceptor_nativeSetOutputSurface(
-        JNIEnv *env, jclass /* clazz */, jobject jSurface) {
+        JNIEnv *env, jclass /* clazz */, jobject jSurface,
+        jint viewWidth, jint viewHeight) {
     ANativeWindow* win = nullptr;
     if (jSurface != nullptr) {
         win = ANativeWindow_fromSurface(env, jSurface);
@@ -285,7 +286,9 @@ Java_com_limelight_framegen_FramegenInterceptor_nativeSetOutputSurface(
         }
     }
     // FramegenPipeline owns and releases the previous native window reference.
-    FramegenPipeline::setOutputWindow(win);
+    FramegenPipeline::setOutputWindow(win,
+                                      static_cast<int32_t>(viewWidth),
+                                      static_cast<int32_t>(viewHeight));
 }
 
 extern "C" JNIEXPORT jstring JNICALL
