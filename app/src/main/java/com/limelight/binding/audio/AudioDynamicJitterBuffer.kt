@@ -26,7 +26,8 @@ class AudioDynamicJitterBuffer(
     private val windowSeconds: Int,
     private val percentile: Int,
     private val maxDelayMs: Int,
-    private val extraDelayMs: Int
+    private val extraDelayMs: Int,
+    private val minDelayMs: Int
 ) {
     private class Chunk(
         val pcm: ShortArray?,
@@ -83,7 +84,10 @@ class AudioDynamicJitterBuffer(
             this.fadeFrames = max(1, this.sampleRate / 1000)
             this.maxQueueDurationNs = max(
                 2_000_000_000L,
-                (maxDelayMs.coerceIn(0, 1000) + extraDelayMs.coerceIn(0, 1000)) * 2_000_000L
+                (max(
+                    maxDelayMs.coerceIn(0, 1000),
+                    minDelayMs.coerceIn(0, 1000)
+                ) + extraDelayMs.coerceIn(0, 1000)) * 2_000_000L
             )
             if (estimatorHandle == 0L) {
                 estimatorHandle = MoonBridge.nativeAudioJitterCreate()
@@ -226,7 +230,7 @@ class AudioDynamicJitterBuffer(
         nextDropAllowedNs = 0L
         pendingDiscontinuity = true
         lastSamples = null
-        targetDelayNs = extraDelayNs()
+        targetDelayNs = maxOf(minDelayNs(), extraDelayNs())
         if (estimatorHandle != 0L) {
             try {
                 MoonBridge.nativeAudioJitterReset(estimatorHandle)
@@ -238,9 +242,12 @@ class AudioDynamicJitterBuffer(
     private fun extraDelayNs(): Long =
         extraDelayMs.coerceIn(0, 1000).toLong() * 1_000_000L
 
+    private fun minDelayNs(): Long =
+        minDelayMs.coerceIn(0, 1000).toLong() * 1_000_000L
+
     private fun updateEstimatorLocked(nowNs: Long) {
         if (estimatorHandle == 0L) {
-            targetDelayNs = extraDelayNs()
+            targetDelayNs = maxOf(minDelayNs(), extraDelayNs())
             return
         }
         try {
@@ -251,12 +258,13 @@ class AudioDynamicJitterBuffer(
                 windowSeconds.coerceIn(0, 300),
                 percentile.coerceIn(0, 100),
                 maxDelayMs.coerceIn(0, 1000),
-                extraDelayMs.coerceIn(0, 1000)
+                extraDelayMs.coerceIn(0, 1000),
+                minDelayMs.coerceIn(0, 1000)
             )
             targetDelayNs = delay.coerceIn(0L, 2_000_000_000L)
         } catch (t: Throwable) {
             LimeLog.warning("AudioJitterBuffer estimator failed: ${t.message}")
-            targetDelayNs = extraDelayNs()
+            targetDelayNs = maxOf(minDelayNs(), extraDelayNs())
         }
     }
 

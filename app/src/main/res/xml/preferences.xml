@@ -368,6 +368,18 @@
             android:summary="@string/summary_framegen_dynamic_extra_delay_ms"
             android:text="ms"
             android:title="@string/title_framegen_dynamic_extra_delay_ms" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_framegen_dynamic_min_delay_ms"
+            android:dialogMessage="@string/summary_framegen_dynamic_min_delay_ms"
+            seekbar:min="0"
+            android:max="1000"
+            android:defaultValue="0"
+            seekbar:step="1"
+            seekbar:keyStep="10"
+            seekbar:divisor="1"
+            android:summary="@string/summary_framegen_dynamic_min_delay_ms"
+            android:text="ms"
+            android:title="@string/title_framegen_dynamic_min_delay_ms" />
         <ListPreference
             android:key="list_framegen_frayxel_mode"
             android:title="@string/title_framegen_frayxel_mode"
@@ -531,6 +543,18 @@
             android:summary="@string/summary_audio_dynamic_extra_delay_ms"
             android:text="ms"
             android:title="@string/title_audio_dynamic_extra_delay_ms" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_audio_dynamic_min_delay_ms"
+            android:dialogMessage="@string/summary_audio_dynamic_min_delay_ms"
+            seekbar:min="0"
+            android:max="1000"
+            android:defaultValue="40"
+            seekbar:step="1"
+            seekbar:keyStep="10"
+            seekbar:divisor="1"
+            android:summary="@string/summary_audio_dynamic_min_delay_ms"
+            android:text="ms"
+            android:title="@string/title_audio_dynamic_min_delay_ms" />
         <PreferenceScreen
             android:key="settings_audio_passthrough"
             android:title="@string/settings_page_audio_passthrough_title"

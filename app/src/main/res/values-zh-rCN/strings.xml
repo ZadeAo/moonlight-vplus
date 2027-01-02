@@ -1845,6 +1845,8 @@
     <string name="summary_framegen_dynamic_max_delay_ms">动态延迟上限，单位毫秒（0–1000ms，默认 100ms）。下次串流生效。</string>
     <string name="title_framegen_dynamic_extra_delay_ms">动态延迟额外延迟</string>
     <string name="summary_framegen_dynamic_extra_delay_ms">动态延迟模式下在抖动分位值基础上额外叠加的固定延迟，单位毫秒（0–1000ms，默认 5ms）。与音频共用同一套算法，但参数独立配置。下次串流生效。</string>
+    <string name="title_framegen_dynamic_min_delay_ms">最小动态延迟</string>
+    <string name="summary_framegen_dynamic_min_delay_ms">动态延迟的保底下限，单位毫秒（0–1000ms，视频默认 0ms）。最终延迟 = max(最小延迟, 抖动分位值 + 额外延迟)。下次串流生效。</string>
     <string name="audio_pacing_mode_low_latency">低延迟</string>
     <string name="audio_pacing_mode_dynamic">动态延迟</string>
     <string name="title_audio_pacing_mode">音频抗抖模式</string>
@@ -1857,6 +1859,8 @@
     <string name="summary_audio_dynamic_max_delay_ms">音频动态延迟中抖动分位部分的上限，单位毫秒（0–1000ms，默认 100ms）。下次串流生效。</string>
     <string name="title_audio_dynamic_extra_delay_ms">音频额外延迟</string>
     <string name="summary_audio_dynamic_extra_delay_ms">音频动态延迟模式下在抖动分位值基础上额外叠加的固定延迟，单位毫秒（0–1000ms，默认 5ms）。下次串流生效。</string>
+    <string name="title_audio_dynamic_min_delay_ms">音频最小动态延迟</string>
+    <string name="summary_audio_dynamic_min_delay_ms">音频动态延迟的保底下限，单位毫秒（0–1000ms，音频默认 40ms）。最终延迟 = max(最小延迟, 抖动分位值 + 额外延迟)。下次串流生效。</string>
     <string name="suffix_audio_dynamic_seconds">秒</string>
     <string name="suffix_audio_dynamic_percent">%</string>
     <string name="suffix_framegen_seconds">秒</string>

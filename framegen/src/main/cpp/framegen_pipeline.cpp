@@ -859,6 +859,7 @@ std::atomic<int32_t> g_dynamicJitterWindowSec{30};
 std::atomic<int32_t> g_dynamicJitterPercentile{95};
 std::atomic<int32_t> g_dynamicJitterMaxDelayMs{100};
 std::atomic<int32_t> g_dynamicJitterExtraDelayMs{5};
+std::atomic<int32_t> g_dynamicJitterMinDelayMs{0};
 std::atomic<int64_t> g_dynamicPacingDelayNs{0};
 std::atomic<int64_t> g_outputPacingDelayNs{0};
 std::atomic<uint64_t> g_pacingConfigGeneration{0};
@@ -5933,12 +5934,14 @@ void setFramegenPacing(int32_t mode,
                        int32_t windowSeconds,
                        int32_t percentile,
                        int32_t maxDelayMs,
-                       int32_t extraDelayMs) {
+                       int32_t extraDelayMs,
+                       int32_t minDelayMs) {
     const int32_t clampedMode = mode == 1 ? 1 : 0;
     const int32_t clampedWindow = std::clamp(windowSeconds, 0, 300);
     const int32_t clampedPercentile = std::clamp(percentile, 0, 100);
     const int32_t clampedMaxDelay = std::clamp(maxDelayMs, 0, 1000);
     const int32_t clampedExtraDelay = std::clamp(extraDelayMs, 0, 1000);
+    const int32_t clampedMinDelay = std::clamp(minDelayMs, 0, 1000);
     const int32_t prevMode =
         g_framegenPacingMode.exchange(clampedMode, std::memory_order_acq_rel);
     const int32_t prevWindow =
@@ -5949,17 +5952,21 @@ void setFramegenPacing(int32_t mode,
         g_dynamicJitterMaxDelayMs.exchange(clampedMaxDelay, std::memory_order_acq_rel);
     const int32_t prevExtraDelay =
         g_dynamicJitterExtraDelayMs.exchange(clampedExtraDelay, std::memory_order_acq_rel);
+    const int32_t prevMinDelay =
+        g_dynamicJitterMinDelayMs.exchange(clampedMinDelay, std::memory_order_acq_rel);
     if (prevMode != clampedMode || prevWindow != clampedWindow ||
         prevPercentile != clampedPercentile || prevMaxDelay != clampedMaxDelay ||
-        prevExtraDelay != clampedExtraDelay) {
+        prevExtraDelay != clampedExtraDelay || prevMinDelay != clampedMinDelay) {
         g_dynamicPacingDelayNs.store(0, std::memory_order_release);
         g_outputPacingDelayNs.store(0, std::memory_order_release);
         g_pacingConfigGeneration.fetch_add(1, std::memory_order_acq_rel);
         resetOutputPhaseClock();
-        LOGI("stage3.3d: framegen pacing mode=%d window=%ds percentile=%d maxDelay=%dms extra=%dms "
-             "(prev mode=%d window=%ds percentile=%d maxDelay=%dms extra=%dms)",
+        LOGI("stage3.3d: framegen pacing mode=%d window=%ds percentile=%d maxDelay=%dms "
+             "extra=%dms min=%dms "
+             "(prev mode=%d window=%ds percentile=%d maxDelay=%dms extra=%dms min=%dms)",
              clampedMode, clampedWindow, clampedPercentile, clampedMaxDelay, clampedExtraDelay,
-             prevMode, prevWindow, prevPercentile, prevMaxDelay, prevExtraDelay);
+             clampedMinDelay,
+             prevMode, prevWindow, prevPercentile, prevMaxDelay, prevExtraDelay, prevMinDelay);
     }
 }
 
@@ -9347,7 +9354,7 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
     }
     int64_t pacingDelayNs = 0;
     if (pacingModeNow == 1) {
-        // 动态延迟：与音频侧共用同一套抖动估算算法（窗口分位 + 额外延迟），参数独立配置。
+        // 动态延迟：与音频侧共用同一套抖动估算算法（窗口分位 + 额外延迟 + 最小延迟保底），参数独立配置。
         moonlight::jitter::DynamicJitterConfig jitterConfig;
         jitterConfig.windowSeconds = std::clamp(
             g_dynamicJitterWindowSec.load(std::memory_order_acquire), 0, 300);
@@ -9357,16 +9364,19 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
             g_dynamicJitterMaxDelayMs.load(std::memory_order_acquire), 0, 1000);
         jitterConfig.extraDelayMs = std::clamp(
             g_dynamicJitterExtraDelayMs.load(std::memory_order_acquire), 0, 1000);
+        jitterConfig.minDelayMs = std::clamp(
+            g_dynamicJitterMinDelayMs.load(std::memory_order_acquire), 0, 1000);
         const int64_t prevDelayNs = ctx.pacingJitter.currentDelayNs();
         const moonlight::jitter::DynamicJitterUpdate update =
             ctx.pacingJitter.update(arrivalNowNs, inputIntervalNs, jitterConfig);
         if (update.recomputed && update.delayNs != prevDelayNs) {
             LOGI("stage3.3d: dynamic pacing delay %.2f -> %.2fms "
-                 "(jitter=%.2fms extra=%dms window=%ds percentile=%d max=%dms samples=%zu)",
+                 "(jitter=%.2fms extra=%dms min=%dms window=%ds percentile=%d max=%dms samples=%zu)",
                  static_cast<double>(prevDelayNs) / 1e6,
                  static_cast<double>(update.delayNs) / 1e6,
                  static_cast<double>(update.jitterDelayNs) / 1e6,
                  jitterConfig.extraDelayMs,
+                 jitterConfig.minDelayMs,
                  jitterConfig.windowSeconds,
                  jitterConfig.percentile,
                  jitterConfig.maxDelayMs,

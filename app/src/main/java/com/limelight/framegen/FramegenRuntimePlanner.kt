@@ -26,6 +26,7 @@ data class FramegenRuntimeConfig(
     val dynamicPercentile: Int,
     val dynamicMaxDelayMs: Int,
     val dynamicExtraDelayMs: Int,
+    val dynamicMinDelayMs: Int,
     val allowAdaptiveWithoutDoubling: Boolean,
     val internalWidth: Int,
     val outputScalePercent: Int,
@@ -206,6 +207,11 @@ object FramegenRuntimePlanner {
                 FramegenSettings.dynamicExtraDelayMs(prefs)
             } else {
                 FramegenSettings.DEFAULT_DYNAMIC_EXTRA_DELAY_MS
+            },
+            dynamicMinDelayMs = if (isFrayxel) {
+                FramegenSettings.dynamicMinDelayMs(prefs)
+            } else {
+                FramegenSettings.DEFAULT_DYNAMIC_MIN_DELAY_MS
             },
             allowAdaptiveWithoutDoubling = adaptivePtsEnabled && !regularEnabled,
             internalWidth = FramegenSettings.resolveInternalWidth(prefs, width),

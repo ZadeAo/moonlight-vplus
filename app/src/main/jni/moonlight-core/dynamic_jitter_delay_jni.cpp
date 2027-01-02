@@ -29,7 +29,8 @@ Java_com_limelight_nvstream_jni_MoonBridge_nativeAudioJitterUpdate(
         jint windowSeconds,
         jint percentile,
         jint maxDelayMs,
-        jint extraDelayMs) {
+        jint extraDelayMs,
+        jint minDelayMs) {
     auto* estimator = fromHandle(handle);
     if (estimator == nullptr) {
         return 0;
@@ -39,6 +40,7 @@ Java_com_limelight_nvstream_jni_MoonBridge_nativeAudioJitterUpdate(
     config.percentile = static_cast<int32_t>(percentile);
     config.maxDelayMs = static_cast<int32_t>(maxDelayMs);
     config.extraDelayMs = static_cast<int32_t>(extraDelayMs);
+    config.minDelayMs = static_cast<int32_t>(minDelayMs);
     const moonlight::jitter::DynamicJitterUpdate update = estimator->update(
         static_cast<int64_t>(arrivalNs),
         static_cast<int64_t>(inputIntervalNs),

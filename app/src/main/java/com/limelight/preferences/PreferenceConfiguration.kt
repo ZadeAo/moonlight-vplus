@@ -249,6 +249,7 @@ class PreferenceConfiguration internal constructor(val supportsDesktopMouseMode:
     var audioDynamicPercentile: Int = AudioPacingSettings.DEFAULT_DYNAMIC_PERCENTILE
     var audioDynamicMaxDelayMs: Int = AudioPacingSettings.DEFAULT_DYNAMIC_MAX_DELAY_MS
     var audioDynamicExtraDelayMs: Int = AudioPacingSettings.DEFAULT_DYNAMIC_EXTRA_DELAY_MS
+    var audioDynamicMinDelayMs: Int = AudioPacingSettings.DEFAULT_DYNAMIC_MIN_DELAY_MS
     var framePacing = 0
     var absoluteMouseMode = false
     var absoluteMouseLockEnabled = false
@@ -1681,6 +1682,7 @@ class PreferenceConfiguration internal constructor(val supportsDesktopMouseMode:
             config.audioDynamicPercentile = AudioPacingSettings.dynamicPercentile(prefs)
             config.audioDynamicMaxDelayMs = AudioPacingSettings.dynamicMaxDelayMs(prefs)
             config.audioDynamicExtraDelayMs = AudioPacingSettings.dynamicExtraDelayMs(prefs)
+            config.audioDynamicMinDelayMs = AudioPacingSettings.dynamicMinDelayMs(prefs)
 
             config.videoFormat = getVideoFormatValue(prefs)
             config.decoderInputBufferMode = DecoderInputBufferMode.fromPreferenceValue(

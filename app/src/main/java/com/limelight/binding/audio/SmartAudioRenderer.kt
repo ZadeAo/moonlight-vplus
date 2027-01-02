@@ -28,7 +28,8 @@ class SmartAudioRenderer(
     private val audioDynamicWindowSeconds: Int = AudioPacingSettings.DEFAULT_DYNAMIC_WINDOW_S,
     private val audioDynamicPercentile: Int = AudioPacingSettings.DEFAULT_DYNAMIC_PERCENTILE,
     private val audioDynamicMaxDelayMs: Int = AudioPacingSettings.DEFAULT_DYNAMIC_MAX_DELAY_MS,
-    private val audioDynamicExtraDelayMs: Int = AudioPacingSettings.DEFAULT_DYNAMIC_EXTRA_DELAY_MS
+    private val audioDynamicExtraDelayMs: Int = AudioPacingSettings.DEFAULT_DYNAMIC_EXTRA_DELAY_MS,
+    private val audioDynamicMinDelayMs: Int = AudioPacingSettings.DEFAULT_DYNAMIC_MIN_DELAY_MS
 ) : AudioRenderer {
 
     private var delegate: AudioRenderer? = null
@@ -51,14 +52,16 @@ class SmartAudioRenderer(
             audioDynamicWindowSeconds,
             audioDynamicPercentile,
             audioDynamicMaxDelayMs,
-            audioDynamicExtraDelayMs
+            audioDynamicExtraDelayMs,
+            audioDynamicMinDelayMs
         )
         buffer.configure(audioConfiguration, sampleRate, samplesPerFrame, codec)
         jitterBuffer = buffer
         LimeLog.info(
             "SmartAudioRenderer: audio dynamic jitter buffer enabled " +
                 "window=${audioDynamicWindowSeconds}s percentile=$audioDynamicPercentile " +
-                "max=${audioDynamicMaxDelayMs}ms extra=${audioDynamicExtraDelayMs}ms codec=$codec"
+                "max=${audioDynamicMaxDelayMs}ms extra=${audioDynamicExtraDelayMs}ms " +
+                "min=${audioDynamicMinDelayMs}ms codec=$codec"
         )
     }
 

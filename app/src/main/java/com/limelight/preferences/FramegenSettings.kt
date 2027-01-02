@@ -15,6 +15,7 @@ object FramegenSettings {
     const val PREF_DYNAMIC_PERCENTILE = "seekbar_framegen_dynamic_percentile"
     const val PREF_DYNAMIC_MAX_DELAY_MS = "seekbar_framegen_dynamic_max_delay_ms"
     const val PREF_DYNAMIC_EXTRA_DELAY_MS = "seekbar_framegen_dynamic_extra_delay_ms"
+    const val PREF_DYNAMIC_MIN_DELAY_MS = "seekbar_framegen_dynamic_min_delay_ms"
     const val PREF_ENGINE = "list_framegen_engine"
     const val PREF_FRAYXEL_MULTIPLIER = "list_framegen_frayxel_multiplier"
     const val PREF_FRAYXEL_MODE = "list_framegen_frayxel_mode"
@@ -73,6 +74,8 @@ object FramegenSettings {
     const val MAX_DYNAMIC_MAX_DELAY_MS = 1000
     const val DEFAULT_DYNAMIC_EXTRA_DELAY_MS = 5
     const val MAX_DYNAMIC_EXTRA_DELAY_MS = 1000
+    const val DEFAULT_DYNAMIC_MIN_DELAY_MS = 0
+    const val MAX_DYNAMIC_MIN_DELAY_MS = 1000
     const val DEFAULT_PRESENT_QUEUE_MAX = 2
     const val MAX_CAPTURE_PIXELS = 2560 * 2560
 
@@ -150,6 +153,11 @@ object FramegenSettings {
     fun dynamicExtraDelayMs(prefs: SharedPreferences): Int =
         prefs.getInt(PREF_DYNAMIC_EXTRA_DELAY_MS, DEFAULT_DYNAMIC_EXTRA_DELAY_MS)
             .coerceIn(0, MAX_DYNAMIC_EXTRA_DELAY_MS)
+
+    /** 动态延迟最小延迟保底：最终延迟 = max(minDelay, 抖动分位 + 额外延迟)，视频默认 0ms。 */
+    fun dynamicMinDelayMs(prefs: SharedPreferences): Int =
+        prefs.getInt(PREF_DYNAMIC_MIN_DELAY_MS, DEFAULT_DYNAMIC_MIN_DELAY_MS)
+            .coerceIn(0, MAX_DYNAMIC_MIN_DELAY_MS)
 
     fun cadenceBreakMs(prefs: SharedPreferences): Int =
         prefs.getInt(PREF_CADENCE_BREAK_MS, DEFAULT_CADENCE_BREAK_MS)

@@ -399,29 +399,29 @@
 - 真机验收补充：120fps 源出现源缺帧时日志应出现 `high-input gap fill interp=1/2`，大断档出现 `high-input gap fill skipped interp=3..5 (large gap)`，`pacing summary(surface)` 的 `contentInt max` 应尽量保持 8.33ms；稳态仍保持 `mult=1/mask=0` 不插帧。
 
 ### 1.30 音视频共用动态抖动延迟算法（独立参数 + 额外延迟）与音频抗抖模式
-- 需求：音频在原有低延迟直通模式之外新增“动态延迟”抗抖模式避免弱网破音；音视频动态延迟共用同一套算法实现，但窗口/分位/最大延迟/额外延迟参数各自独立配置；额外延迟默认 5ms、范围 0~1000ms。
+- 需求：音频在原有低延迟直通模式之外新增“动态延迟”抗抖模式避免弱网破音；音视频动态延迟共用同一套算法实现，但窗口/分位/最大延迟/额外延迟/最小延迟参数各自独立配置；额外延迟默认 5ms、范围 0~1000ms；最小延迟保底音频默认 40ms、视频默认 0ms，范围 0~1000ms，公式为 `max(minDelay, 抖动分位 + extraDelay)`。
 - 共享算法（`app/src/main/jni/moonlight-core/dynamic_jitter_delay.hpp`，header-only，视频 `framegen_pipeline.cpp` 与音频 JNI `dynamic_jitter_delay_jni.cpp` 编译同一份实现）：
   - 输入到达间隔 `gap∈(1ms,500ms)` 才采样；`late=max(0, gap - max(4ms, 期望间隔))`；样本保留最近 `windowSeconds` 秒（0~300，0 表示关闭抖动统计）；
   - 最多每 50ms 重算一次，按 `percentile`（0~100，默认 95）取晚到抖动分位值，并按 `maxDelayMs`（0~1000，默认 100）封顶；
-  - 最终延迟 = 抖动分位部分 + `extraDelayMs`（额外延迟固定叠加，默认 5ms，范围 0~1000ms）；因此动态模式空闲时也有一个额外延迟作为基础缓冲，最大总延迟上限为 1000+1000ms；
+  - 基础延迟 = 抖动分位部分 + `extraDelayMs`（额外延迟固定叠加，默认 5ms，范围 0~1000ms）；最终延迟 = `max(minDelayMs, 基础延迟)`（最小延迟保底，视频默认 0ms、音频默认 40ms，范围 0~1000ms）；`windowSeconds<=0` 时最终延迟为 `max(minDelayMs, extraDelayMs)`；
   - 配置变化自动清空历史样本（等价于视频旧 `pacingConfigGeneration` 重置）；视频侧仍受后续 `maxSafeDelayNs` 与 AHB 池安全预算钳制。
-- 视频侧：`setFramegenPacing` / `nativeSetFramegenPacing` / `FramegenInterceptor.configureFramegenPacing` 新增 `extraDelayMs`；`FramegenSettings` 新增 `PREF_DYNAMIC_EXTRA_DELAY_MS`（`seekbar_framegen_dynamic_extra_delay_ms`，默认 5ms），`FramegenRuntimeConfig.dynamicExtraDelayMs` 传递给原生；UI 在动态延迟模式下与窗口/分位/最大延迟一起显示。
+- 视频侧：`setFramegenPacing` / `nativeSetFramegenPacing` / `FramegenInterceptor.configureFramegenPacing` 新增 `extraDelayMs` 与 `minDelayMs`；`FramegenSettings` 新增 `PREF_DYNAMIC_EXTRA_DELAY_MS`（`seekbar_framegen_dynamic_extra_delay_ms`，默认 5ms）与 `PREF_DYNAMIC_MIN_DELAY_MS`（`seekbar_framegen_dynamic_min_delay_ms`，默认 0ms），`FramegenRuntimeConfig.dynamicExtraDelayMs/dynamicMinDelayMs` 传递给原生；UI 在动态延迟模式下与窗口/分位/最大延迟一起显示。
 - 音频侧：
-  - 新增 `AudioPacingSettings` 偏好：`list_audio_pacing_mode`（`low_latency` 默认 / `dynamic`）、`seekbar_audio_dynamic_window_s`（30s）、`seekbar_audio_dynamic_percentile`（95）、`seekbar_audio_dynamic_max_delay_ms`（100ms）、`seekbar_audio_dynamic_extra_delay_ms`（5ms），与视频参数完全独立；`PreferenceConfiguration` 读取并传给 `SmartAudioRenderer`，仅在动态模式下启用缓冲；
+  - 新增 `AudioPacingSettings` 偏好：`list_audio_pacing_mode`（`low_latency` 默认 / `dynamic`）、`seekbar_audio_dynamic_window_s`（30s）、`seekbar_audio_dynamic_percentile`（95）、`seekbar_audio_dynamic_max_delay_ms`（100ms）、`seekbar_audio_dynamic_extra_delay_ms`（5ms）、`seekbar_audio_dynamic_min_delay_ms`（40ms），与视频参数完全独立；`PreferenceConfiguration` 读取并传给 `SmartAudioRenderer`，仅在动态模式下启用缓冲；
   - 音频估算器通过 `MoonBridge.nativeAudioJitterCreate/Update/Reset/Destroy` 调用 moonlight-core 中的共享 `DynamicJitterDelay`，每个播放会话独立实例；
   - `AudioDynamicJitterBuffer` 对 Opus 解码 PCM 与 PCM_S16 直通（字节流转 short）做抗抖队列：native 解码回调入队即返回（避免解码线程被 AudioTrack 阻塞与 40ms backlog 硬丢帧），独立消费线程按目标延迟实时写入下游；欠载/需增加缓冲时写入 1ms 淡出的静音块再重新预缓冲，恢复/丢弃过旧帧后 1ms 淡入衔接，避免硬切破音；缓冲超过目标时按 100ms 间隔最多丢最旧一块以限制延迟增长；AC3/E-AC3 编码直通仅排队与限速丢弃，不注入无效静音帧；
   - 低延迟模式保持原有直通路径零改动；`pauseProcessing/resumeProcessing` 仍仅作用于 Opus `AndroidAudioRenderer`，动态缓冲同步清空/重置；不引入任何音视频同步逻辑。
 - 拟真结果（共享算法复刻 + 音频调度模型，5ms 包 / 48kHz 双声道 / 基础网络延迟 40ms）：
   - 视频既有回归：`fg_sim_matrix.py`（固定倍率/自适应 × 固定延迟 0/1/2 × 动态延迟(+5ms)，13 场景 × old_pi/min）无 catchup/brk 回归，动态延迟延迟只比固定 0 帧多约 8ms 且不超池安全预算；`fg_sim_ghost.py` 96 行全部 `newGhost=0/newDrop=0`（含动态延迟）；`fg_sim_highin.py` 动态延迟 30 行全部 `ghost=0/drop=0`，smooth/gapfill 稳态 8.3ms 无同槽；`fg_sim_highin` 与 `fg_sim_catchup` 的动态延迟公式均已同步额外 5ms（`fg_sim_anchor/lateshift` 无动态延迟复刻），`fg_sim_catchup` 的 dyn 行 catchF=45/max=135ms、interpInCatch=0、baseLat 51.8ms 与其他模式一致。
-  - 音频弱网拟真（新增 `fg_sim_audio.py`，2400 包≈12s）：
-    - 稳态 ±2ms：低延迟路径欠载/硬切 178 次 → 动态延迟 conceal 3 次、硬切 0 次，平均延迟约 42ms（低延迟 45.5ms，动态额外延迟 5ms 不抬高总延迟，因为省掉了低延迟抖动空洞）。
-    - ±10ms 抖动：低延迟硬切 178 次 → 动态默认 `extra=5ms` conceal 4 次/skip 0 次/硬切 0 次，平均延迟 56.5ms（+6ms，估算峰值 17.6ms）；`extra=0` 有 1 次 skip，`extra=20ms` 仅 1 次 conceal 且延迟 59.5ms。
-    - ±20ms 抖动：低延迟硬切 178 次 → `extra=5ms` conceal 10 次/skip 20 次、延迟 64.4ms；`extra=20ms` conceal 1 次/skip 0 次、延迟 69ms；`p99+extra5` conceal 4/skip3、峰值估算 34ms。
-    - 60ms 周期断档：低延迟 Opus 路径欠载 196 + 40ms 门限硬丢 18（硬切 214 次），PCM 直通欠载 178 → 动态延迟 conceal 10 次/skip 35 次/硬切 0 次，延迟 P95 96ms（低延迟 90.5~105.5ms）。
-    - 120ms 周期断档：低延迟 Opus 硬切 374 次（含 gateDrop 98），PCM 直通硬切 178 次且延迟 P95 165.5ms → 动态 `extra=5ms` conceal 9/skip 125（突发后丢弃过旧音频快速收敛），延迟 P95 71ms；`extra=20ms` skip 降至 35。
-    - 5 包突发扎堆（每 400ms）：低延迟硬切 181 次 → 默认 p95 因突发占比仅 1.25% 被分位过滤（估算峰值仅 8ms）conceal 33/skip 39；`p99+extra5` 降至 conceal 5/skip 3，`extra=20ms` 降至 conceal 2/skip 0；说明独立调高音频分位/额外延迟可覆盖低频突发。
-    - 混合弱网（±12ms + 80ms 断档 + 突发）：低延迟 Opus 硬切 307 次、PCM 硬切 181 次 → 动态 `extra=5ms` conceal 13/skip 38/硬切 0 次，延迟 P95 126ms。
-  - 结论：动态延迟在所有弱网场景把硬欠载/硬丢帧造成的爆音风险降为 0（全部经 1ms 淡入淡出衔接），默认 5ms 额外延迟只增加数 ms 平均延迟；高频突发可通过独立调高音频分位/额外延迟换取更低 conceal/skip。
+  - 音频弱网拟真（`fg_sim_audio.py`，2400 包≈12s；默认 `min=40ms, extra=5ms`，同时列出 `min=0` 对比）：
+    - 稳态 ±2ms：低延迟路径欠载/硬切 178 次 → 默认 `min=40ms` conceal 1 次/硬切 0 次、平均延迟 73.5ms；`min=0,extra=5ms` conceal 3 次、平均延迟 42ms。
+    - ±10ms 抖动：低延迟硬切 178 次 → 默认 `min=40ms` conceal 1 次/硬切 0 次、平均延迟 73.5ms；`min=0,extra=5ms` conceal 4 次/延迟 56.5ms；`min=0,extra=0` conceal 5 次 + 1 次 skip。
+    - ±20ms 抖动：低延迟硬切 178 次 → 默认 `min=40ms` conceal 1 次/skip 1 次、延迟 72.8ms；`min=0,extra=5ms` conceal 10/skip 20、延迟 64.4ms；`min=0,extra=0` conceal 26/skip 27。
+    - 60ms 周期断档：低延迟 Opus 路径欠载 196 + 40ms 门限硬丢 18（硬切 214 次），PCM 直通欠载 178 → 默认 `min=40ms` conceal 8 次/skip 12 次/硬切 0 次，延迟 P95 97ms；`min=0,extra=5ms` conceal 10 次/skip 35 次、延迟 P95 96ms。
+    - 120ms 周期断档：低延迟 Opus 硬切 374 次（含 gateDrop 98），PCM 直通硬切 178 次且延迟 P95 165.5ms → 默认 `min=40ms` conceal 7 次/skip 35 次、延迟 P95 157ms；`min=0,extra=5ms` conceal 9 次/skip 125 次、延迟 P95 71ms。
+    - 5 包突发扎堆（每 400ms）：低延迟硬切 181 次 → 默认 `min=40ms` conceal 1 次/skip 0 次、延迟 73.5ms；`min=0,extra=5ms` conceal 33 次/skip 39 次、延迟 65.7ms。
+    - 混合弱网（±12ms + 80ms 断档 + 突发）：低延迟 Opus 硬切 307 次、PCM 硬切 181 次 → 默认 `min=40ms` conceal 8 次/skip 35 次/硬切 0 次，延迟 P95 127ms；`min=0,extra=5ms` conceal 13 次/skip 38 次，延迟 P95 126ms。
+  - 结论：动态延迟在所有弱网场景把硬欠载/硬丢帧造成的爆音风险降为 0（全部经 1ms 淡入淡出衔接）；音频默认 40ms 最小延迟保底显著降低常见抖动/低频突发下的 conceal/skip（稳态/±10ms/突发仅 1 次），代价是比 `min=0` 平均多约 15~31ms 延迟；视频默认 `min=0ms`，行为与上一版等价。
 
 ## 2. 约束与不变量
 

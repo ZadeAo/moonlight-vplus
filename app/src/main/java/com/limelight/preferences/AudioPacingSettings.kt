@@ -14,6 +14,7 @@ object AudioPacingSettings {
     const val PREF_DYNAMIC_PERCENTILE = "seekbar_audio_dynamic_percentile"
     const val PREF_DYNAMIC_MAX_DELAY_MS = "seekbar_audio_dynamic_max_delay_ms"
     const val PREF_DYNAMIC_EXTRA_DELAY_MS = "seekbar_audio_dynamic_extra_delay_ms"
+    const val PREF_DYNAMIC_MIN_DELAY_MS = "seekbar_audio_dynamic_min_delay_ms"
 
     const val MODE_LOW_LATENCY = "low_latency"
     const val MODE_DYNAMIC = "dynamic"
@@ -25,6 +26,8 @@ object AudioPacingSettings {
     const val MAX_DYNAMIC_MAX_DELAY_MS = 1000
     const val DEFAULT_DYNAMIC_EXTRA_DELAY_MS = 5
     const val MAX_DYNAMIC_EXTRA_DELAY_MS = 1000
+    const val DEFAULT_DYNAMIC_MIN_DELAY_MS = 40
+    const val MAX_DYNAMIC_MIN_DELAY_MS = 1000
 
     /** 音频节奏模式：低延迟（原有直通）或动态延迟（窗口抖动分位 + 额外延迟）。 */
     fun pacingMode(prefs: SharedPreferences): String {
@@ -51,4 +54,9 @@ object AudioPacingSettings {
     fun dynamicExtraDelayMs(prefs: SharedPreferences): Int =
         prefs.getInt(PREF_DYNAMIC_EXTRA_DELAY_MS, DEFAULT_DYNAMIC_EXTRA_DELAY_MS)
             .coerceIn(0, MAX_DYNAMIC_EXTRA_DELAY_MS)
+
+    /** 动态延迟最小延迟保底：最终延迟 = max(minDelay, 抖动分位 + 额外延迟)，音频默认 40ms。 */
+    fun dynamicMinDelayMs(prefs: SharedPreferences): Int =
+        prefs.getInt(PREF_DYNAMIC_MIN_DELAY_MS, DEFAULT_DYNAMIC_MIN_DELAY_MS)
+            .coerceIn(0, MAX_DYNAMIC_MIN_DELAY_MS)
 }

@@ -403,7 +403,8 @@ public class MoonBridge {
             int windowSeconds,
             int percentile,
             int maxDelayMs,
-            int extraDelayMs);
+            int extraDelayMs,
+            int minDelayMs);
 
     public static native void nativeAudioJitterReset(long handle);
 

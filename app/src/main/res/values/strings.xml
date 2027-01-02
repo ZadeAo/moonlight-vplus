@@ -1603,6 +1603,8 @@
     <string name="summary_framegen_dynamic_max_delay_ms">Upper bound of the dynamic delay in milliseconds (0–1000 ms, default 100 ms). Applies on next stream start.</string>
     <string name="title_framegen_dynamic_extra_delay_ms">Extra dynamic delay</string>
     <string name="summary_framegen_dynamic_extra_delay_ms">Fixed delay added on top of the jitter percentile in dynamic pacing mode, in milliseconds (0–1000 ms, default 5 ms). Uses the same shared algorithm as audio but is configured independently. Applies on next stream start.</string>
+    <string name="title_framegen_dynamic_min_delay_ms">Minimum dynamic delay</string>
+    <string name="summary_framegen_dynamic_min_delay_ms">Lower bound of the dynamic pacing delay in milliseconds (0–1000 ms, default 0 ms for video). Final delay = max(minimum delay, jitter percentile + extra delay). Applies on next stream start.</string>
     <string name="audio_pacing_mode_low_latency">Low latency</string>
     <string name="audio_pacing_mode_dynamic">Dynamic delay</string>
     <string name="title_audio_pacing_mode">Audio anti-jitter mode</string>
@@ -1615,6 +1617,8 @@
     <string name="summary_audio_dynamic_max_delay_ms">Upper bound of the audio jitter percentile delay in milliseconds (0–1000 ms, default 100 ms). Applies on next stream start.</string>
     <string name="title_audio_dynamic_extra_delay_ms">Audio extra dynamic delay</string>
     <string name="summary_audio_dynamic_extra_delay_ms">Fixed delay added on top of the audio jitter percentile in dynamic delay mode, in milliseconds (0–1000 ms, default 5 ms). Applies on next stream start.</string>
+    <string name="title_audio_dynamic_min_delay_ms">Audio minimum dynamic delay</string>
+    <string name="summary_audio_dynamic_min_delay_ms">Lower bound of the audio dynamic delay in milliseconds (0–1000 ms, default 40 ms for audio). Final delay = max(minimum delay, jitter percentile + extra delay). Applies on next stream start.</string>
     <string name="suffix_audio_dynamic_seconds">s</string>
     <string name="suffix_audio_dynamic_percent">%</string>
     <string name="suffix_framegen_seconds">s</string>

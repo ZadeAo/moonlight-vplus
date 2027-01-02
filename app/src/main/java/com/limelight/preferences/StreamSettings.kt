@@ -4049,6 +4049,10 @@ class StreamSettings : ThemedAppCompatActivity() {
                 isFrayxel && dynamicPacing
             )
             updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_DYNAMIC_MIN_DELAY_MS),
+                isFrayxel && dynamicPacing
+            )
+            updateRuntimeVisibility(
                 findPreference("pref_framegen_pick_lossless_dll"),
                 !isFrayxel
             )
@@ -4129,6 +4133,10 @@ class StreamSettings : ThemedAppCompatActivity() {
                     )
                     updateRuntimeVisibility(
                         findPreference(FramegenSettings.PREF_DYNAMIC_EXTRA_DELAY_MS),
+                        isFrayxel && dynamic
+                    )
+                    updateRuntimeVisibility(
+                        findPreference(FramegenSettings.PREF_DYNAMIC_MIN_DELAY_MS),
                         isFrayxel && dynamic
                     )
                     true
@@ -4665,6 +4673,10 @@ class StreamSettings : ThemedAppCompatActivity() {
             )
             updateRuntimeVisibility(
                 findPreference(AudioPacingSettings.PREF_DYNAMIC_EXTRA_DELAY_MS),
+                audioDynamic
+            )
+            updateRuntimeVisibility(
+                findPreference(AudioPacingSettings.PREF_DYNAMIC_MIN_DELAY_MS),
                 audioDynamic
             )
         }

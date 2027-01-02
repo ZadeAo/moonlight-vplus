@@ -10,8 +10,9 @@
 //   - 样本保留最近 windowSeconds 秒；
 //   - 最多每 50ms 重算一次，按 percentile 取分位值；
 //   - 抖动分位部分封顶到 maxDelayMs；
-//   - 最终延迟 = 抖动分位部分 + extraDelayMs（额外延迟固定叠加，默认 5ms，范围 0~1000ms）。
-// windowSeconds <= 0 时关闭抖动统计，最终延迟只剩 extraDelayMs。
+//   - 基础延迟 = 抖动分位部分 + extraDelayMs（额外延迟固定叠加，默认 5ms，范围 0~1000ms）；
+//   - 最终延迟 = max(minDelayMs, 基础延迟)（最小延迟保底，默认视频 0ms、音频 40ms，范围 0~1000ms）。
+// windowSeconds <= 0 时关闭抖动统计，最终延迟 = max(minDelayMs, extraDelayMs)。
 
 #include <algorithm>
 #include <cstddef>
@@ -27,10 +28,11 @@ struct DynamicJitterConfig {
     int32_t percentile{95};
     int32_t maxDelayMs{100};
     int32_t extraDelayMs{5};
+    int32_t minDelayMs{0};
 };
 
 struct DynamicJitterUpdate {
-    // 最终延迟（抖动分位 + 额外延迟）。
+    // 最终延迟 = max(minDelayMs, 抖动分位 + 额外延迟)。
     int64_t delayNs{0};
     // 仅抖动分位部分（已按 maxDelayMs 封顶）。
     int64_t jitterDelayNs{0};
@@ -49,6 +51,7 @@ public:
     static constexpr int32_t kMaxPercentile = 100;
     static constexpr int32_t kMaxDelayMs = 1000;
     static constexpr int32_t kMaxExtraDelayMs = 1000;
+    static constexpr int32_t kMaxMinDelayMs = 1000;
 
     DynamicJitterDelay() = default;
 
@@ -95,6 +98,8 @@ public:
             static_cast<int64_t>(clamped.maxDelayMs) * 1'000'000LL;
         const int64_t extraDelayNs =
             static_cast<int64_t>(clamped.extraDelayMs) * 1'000'000LL;
+        const int64_t minDelayNs =
+            static_cast<int64_t>(clamped.minDelayMs) * 1'000'000LL;
         if (clamped.windowSeconds <= 0) {
             samples_.clear();
             jitterDelayNs_ = 0;
@@ -146,7 +151,8 @@ public:
             }
         }
 
-        currentDelayNs_ = jitterDelayNs_ + extraDelayNs;
+        const int64_t baseDelayNs = jitterDelayNs_ + extraDelayNs;
+        currentDelayNs_ = baseDelayNs > minDelayNs ? baseDelayNs : minDelayNs;
         result.jitterDelayNs = jitterDelayNs_;
         result.delayNs = currentDelayNs_;
         result.sampleCount = samples_.size();
@@ -163,6 +169,7 @@ public:
         clamped.percentile = clampInt(config.percentile, 0, kMaxPercentile);
         clamped.maxDelayMs = clampInt(config.maxDelayMs, 0, kMaxDelayMs);
         clamped.extraDelayMs = clampInt(config.extraDelayMs, 0, kMaxExtraDelayMs);
+        clamped.minDelayMs = clampInt(config.minDelayMs, 0, kMaxMinDelayMs);
         return clamped;
     }
 
@@ -180,7 +187,8 @@ private:
         return a.windowSeconds == b.windowSeconds &&
                a.percentile == b.percentile &&
                a.maxDelayMs == b.maxDelayMs &&
-               a.extraDelayMs == b.extraDelayMs;
+               a.extraDelayMs == b.extraDelayMs &&
+               a.minDelayMs == b.minDelayMs;
     }
 
     std::deque<Sample> samples_;

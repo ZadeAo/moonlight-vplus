@@ -215,14 +215,15 @@ class FramegenInterceptor {
             }
         }
 
-        /** 插帧节奏控制：mode 0=固定延迟，1=动态延迟（窗口抖动分位 + 额外延迟，最大延迟封顶分位部分）。 */
+        /** 插帧节奏控制：mode 0=固定延迟，1=动态延迟（max(minDelay, 抖动分位 + 额外延迟)）。 */
         @JvmStatic
         fun configureFramegenPacing(
             pacingMode: String?,
             windowSeconds: Int,
             percentile: Int,
             maxDelayMs: Int,
-            extraDelayMs: Int = 5
+            extraDelayMs: Int = 5,
+            minDelayMs: Int = 0
         ) {
             if (!isAvailable()) return
             try {
@@ -231,7 +232,8 @@ class FramegenInterceptor {
                     windowSeconds.coerceIn(0, 300),
                     percentile.coerceIn(0, 100),
                     maxDelayMs.coerceIn(0, 1000),
-                    extraDelayMs.coerceIn(0, 1000)
+                    extraDelayMs.coerceIn(0, 1000),
+                    minDelayMs.coerceIn(0, 1000)
                 )
             } catch (t: Throwable) {
                 Log.w(TAG, "failed to configure framegen pacing", t)
@@ -475,7 +477,8 @@ class FramegenInterceptor {
             windowSeconds: Int,
             percentile: Int,
             maxDelayMs: Int,
-            extraDelayMs: Int
+            extraDelayMs: Int,
+            minDelayMs: Int
         )
 
         @JvmStatic
