@@ -58,6 +58,7 @@ LOCAL_SRC_FILES := moonlight-common-c/src/AudioStream.c \
                    moonlight-common-c/enet/unix.c \
                    moonlight-common-c/enet/win32.c \
                    frame_timelines.cpp \
+                   dynamic_jitter_delay_jni.cpp \
                    simplejni.c \
                    callbacks.c \
                    usb_isochronous.c \
@@ -67,7 +68,8 @@ LOCAL_SRC_FILES := moonlight-common-c/src/AudioStream.c \
                    OpusEncoder.c \
                    audio_haptics_android_adapter_bridge.cpp
 
-LOCAL_C_INCLUDES := $(LOCAL_PATH)/moonlight-common-c/enet/include \
+LOCAL_C_INCLUDES := $(LOCAL_PATH) \
+                    $(LOCAL_PATH)/moonlight-common-c/enet/include \
                     $(LOCAL_PATH)/moonlight-common-c/nanors \
                     $(LOCAL_PATH)/moonlight-common-c/nanors/deps/obl \
                     $(LOCAL_PATH)/moonlight-common-c/nanors/deps \

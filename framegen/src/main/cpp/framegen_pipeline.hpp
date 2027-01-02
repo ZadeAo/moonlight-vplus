@@ -58,7 +58,8 @@ void setInputJitterBuffer(int32_t frames);
 void setFramegenPacing(int32_t mode,
                        int32_t windowSeconds,
                        int32_t percentile,
-                       int32_t maxDelayMs);
+                       int32_t maxDelayMs,
+                       int32_t extraDelayMs = 5);
 void setTuningConfig(int32_t internalWidth,
                      int32_t presentMode,
                      int32_t slowLsfgThresholdMs,

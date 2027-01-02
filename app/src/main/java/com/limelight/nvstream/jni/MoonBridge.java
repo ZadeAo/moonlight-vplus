@@ -393,6 +393,22 @@ public class MoonBridge {
         }
     }
 
+    // ---- 音频动态抖动延迟估算器（与视频侧共用同一套 native 算法实现） ----
+    public static native long nativeAudioJitterCreate();
+
+    public static native long nativeAudioJitterUpdate(
+            long handle,
+            long arrivalNs,
+            long inputIntervalNs,
+            int windowSeconds,
+            int percentile,
+            int maxDelayMs,
+            int extraDelayMs);
+
+    public static native void nativeAudioJitterReset(long handle);
+
+    public static native void nativeAudioJitterDestroy(long handle);
+
     public static void bridgeClStageStarting(int stage) {
         // LiStartConnection clears its interrupt flag before the first stage callback.
         // Reapply this attempt's cancellation even if its listener was detached meanwhile.

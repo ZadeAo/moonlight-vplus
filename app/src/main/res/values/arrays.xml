@@ -659,6 +659,14 @@
         <item>fixed</item>
         <item>dynamic</item>
     </string-array>
+    <string-array name="audio_pacing_mode_names">
+        <item>@string/audio_pacing_mode_low_latency</item>
+        <item>@string/audio_pacing_mode_dynamic</item>
+    </string-array>
+    <string-array name="audio_pacing_mode_values" translatable="false">
+        <item>low_latency</item>
+        <item>dynamic</item>
+    </string-array>
     <string-array name="framegen_frayxel_multiplier_names">
         <item>@string/framegen_multiplier_2x</item>
         <item>@string/framegen_multiplier_3x</item>

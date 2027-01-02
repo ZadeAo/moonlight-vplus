@@ -13,6 +13,8 @@
 #include "extract/trans.hpp"
 #include "fsr_upscaler.hpp"
 #include "frayxel_rt_vk.h"
+// 音视频共用动态抖动延迟算法（与 moonlight-core 的音频侧使用同一份实现）。
+#include "dynamic_jitter_delay.hpp"
 
 extern "C" int frayxel_vk_host_bind(VkDevice dev, VkInstance instance,
                                     PFN_vkGetInstanceProcAddr gipa,
@@ -463,15 +465,8 @@ struct ContextResources {
     bool inputCatchupActive{false};
     uint64_t inputCatchupFrames{0};
 
-    // 动态延迟：最近窗口内的输入抖动样本，用于计算分位延迟并驱动 PTS 输出槽位。
-    struct ArrivalJitterSample {
-        int64_t atNs{0};
-        int64_t jitterNs{0};
-    };
-    std::deque<ArrivalJitterSample> pacingJitterSamples;
-    int64_t pacingJitterLastArrivalNs{0};
-    int64_t pacingJitterLastComputeNs{0};
-    int64_t pacingJitterDelayNs{0};
+    // 动态延迟：与音频侧共用的动态抖动延迟估算器（窗口抖动分位 + 额外延迟）。
+    moonlight::jitter::DynamicJitterDelay pacingJitter;
     uint64_t pacingConfigGeneration{0};
     // 稳定输入间隔估计：取最近若干连续解码 PTS 间隔的中位数。
     // 不能直接用 fxSmoothedIntervalMs/到达间隔做 burstLead、抖动缓冲和期望间隔，
@@ -863,6 +858,7 @@ std::atomic<int32_t> g_framegenPacingMode{0}; // 0=固定延迟，1=动态延迟
 std::atomic<int32_t> g_dynamicJitterWindowSec{30};
 std::atomic<int32_t> g_dynamicJitterPercentile{95};
 std::atomic<int32_t> g_dynamicJitterMaxDelayMs{100};
+std::atomic<int32_t> g_dynamicJitterExtraDelayMs{5};
 std::atomic<int64_t> g_dynamicPacingDelayNs{0};
 std::atomic<int64_t> g_outputPacingDelayNs{0};
 std::atomic<uint64_t> g_pacingConfigGeneration{0};
@@ -5936,11 +5932,13 @@ void setInputJitterBuffer(int32_t frames) {
 void setFramegenPacing(int32_t mode,
                        int32_t windowSeconds,
                        int32_t percentile,
-                       int32_t maxDelayMs) {
+                       int32_t maxDelayMs,
+                       int32_t extraDelayMs) {
     const int32_t clampedMode = mode == 1 ? 1 : 0;
     const int32_t clampedWindow = std::clamp(windowSeconds, 0, 300);
     const int32_t clampedPercentile = std::clamp(percentile, 0, 100);
     const int32_t clampedMaxDelay = std::clamp(maxDelayMs, 0, 1000);
+    const int32_t clampedExtraDelay = std::clamp(extraDelayMs, 0, 1000);
     const int32_t prevMode =
         g_framegenPacingMode.exchange(clampedMode, std::memory_order_acq_rel);
     const int32_t prevWindow =
@@ -5949,16 +5947,19 @@ void setFramegenPacing(int32_t mode,
         g_dynamicJitterPercentile.exchange(clampedPercentile, std::memory_order_acq_rel);
     const int32_t prevMaxDelay =
         g_dynamicJitterMaxDelayMs.exchange(clampedMaxDelay, std::memory_order_acq_rel);
+    const int32_t prevExtraDelay =
+        g_dynamicJitterExtraDelayMs.exchange(clampedExtraDelay, std::memory_order_acq_rel);
     if (prevMode != clampedMode || prevWindow != clampedWindow ||
-        prevPercentile != clampedPercentile || prevMaxDelay != clampedMaxDelay) {
+        prevPercentile != clampedPercentile || prevMaxDelay != clampedMaxDelay ||
+        prevExtraDelay != clampedExtraDelay) {
         g_dynamicPacingDelayNs.store(0, std::memory_order_release);
         g_outputPacingDelayNs.store(0, std::memory_order_release);
         g_pacingConfigGeneration.fetch_add(1, std::memory_order_acq_rel);
         resetOutputPhaseClock();
-        LOGI("stage3.3d: framegen pacing mode=%d window=%ds percentile=%d maxDelay=%dms "
-             "(prev mode=%d window=%ds percentile=%d maxDelay=%dms)",
-             clampedMode, clampedWindow, clampedPercentile, clampedMaxDelay,
-             prevMode, prevWindow, prevPercentile, prevMaxDelay);
+        LOGI("stage3.3d: framegen pacing mode=%d window=%ds percentile=%d maxDelay=%dms extra=%dms "
+             "(prev mode=%d window=%ds percentile=%d maxDelay=%dms extra=%dms)",
+             clampedMode, clampedWindow, clampedPercentile, clampedMaxDelay, clampedExtraDelay,
+             prevMode, prevWindow, prevPercentile, prevMaxDelay, prevExtraDelay);
     }
 }
 
@@ -9342,99 +9343,38 @@ bool dispatchFrayxelLocked(DecoderAhbImport& decoderImport,
         g_pacingConfigGeneration.load(std::memory_order_acquire);
     if (ctx.pacingConfigGeneration != pacingConfigGenNow) {
         ctx.pacingConfigGeneration = pacingConfigGenNow;
-        ctx.pacingJitterSamples.clear();
-        ctx.pacingJitterLastArrivalNs = 0;
-        ctx.pacingJitterLastComputeNs = 0;
-        ctx.pacingJitterDelayNs = 0;
+        ctx.pacingJitter.reset();
     }
     int64_t pacingDelayNs = 0;
     if (pacingModeNow == 1) {
-        // 动态延迟：最近窗口内的输入到达抖动样本，按分位值计算并受最大延迟封顶。
-        if (ctx.pacingJitterLastArrivalNs > 0 &&
-            arrivalNowNs > ctx.pacingJitterLastArrivalNs) {
-            const int64_t arrivalGapNs =
-                arrivalNowNs - ctx.pacingJitterLastArrivalNs;
-            if (arrivalGapNs > 1'000'000LL && arrivalGapNs < 500'000'000LL) {
-                const int64_t expectedNs =
-                    std::max<int64_t>(4'000'000LL, inputIntervalNs);
-                // 只统计“晚到”抖动：worker 消化积压时的补帧短间隔不代表需要增加缓冲，
-                // 否则动态延迟会吸收自造的调度抖动并不断放大。
-                const int64_t lateNs =
-                    arrivalGapNs > expectedNs ? arrivalGapNs - expectedNs : 0;
-                ctx.pacingJitterSamples.push_back(
-                    ContextResources::ArrivalJitterSample{
-                        arrivalNowNs, lateNs});
-            }
-        }
-        ctx.pacingJitterLastArrivalNs = arrivalNowNs;
-        const int32_t windowSec = std::clamp(
+        // 动态延迟：与音频侧共用同一套抖动估算算法（窗口分位 + 额外延迟），参数独立配置。
+        moonlight::jitter::DynamicJitterConfig jitterConfig;
+        jitterConfig.windowSeconds = std::clamp(
             g_dynamicJitterWindowSec.load(std::memory_order_acquire), 0, 300);
-        const int32_t percentile = std::clamp(
+        jitterConfig.percentile = std::clamp(
             g_dynamicJitterPercentile.load(std::memory_order_acquire), 0, 100);
-        const int64_t maxDelayNs =
-            static_cast<int64_t>(std::clamp(
-                g_dynamicJitterMaxDelayMs.load(std::memory_order_acquire), 0, 1000)) *
-            1'000'000LL;
-        if (windowSec <= 0) {
-            ctx.pacingJitterSamples.clear();
-            ctx.pacingJitterDelayNs = 0;
-            ctx.pacingJitterLastComputeNs = arrivalNowNs;
-        } else {
-            const int64_t windowNs =
-                static_cast<int64_t>(windowSec) * 1'000'000'000LL;
-            const int64_t windowStartNs = arrivalNowNs - windowNs;
-            while (!ctx.pacingJitterSamples.empty() &&
-                   ctx.pacingJitterSamples.front().atNs < windowStartNs) {
-                ctx.pacingJitterSamples.pop_front();
-            }
-            if (ctx.pacingJitterLastComputeNs <= 0 ||
-                arrivalNowNs - ctx.pacingJitterLastComputeNs >= 50'000'000LL ||
-                ctx.pacingJitterLastComputeNs > arrivalNowNs) {
-                ctx.pacingJitterLastComputeNs = arrivalNowNs;
-                int64_t delayNs = 0;
-                if (!ctx.pacingJitterSamples.empty()) {
-                    std::vector<int64_t> values;
-                    values.reserve(ctx.pacingJitterSamples.size());
-                    for (const auto& sample : ctx.pacingJitterSamples) {
-                        values.push_back(sample.jitterNs);
-                    }
-                    const size_t count = values.size();
-                    size_t index = 0;
-                    if (percentile >= 100) {
-                        index = count - 1;
-                    } else if (percentile > 0) {
-                        const size_t rank =
-                            (static_cast<size_t>(percentile) * count + 99U) / 100U;
-                        index = rank > 0 ? rank - 1 : 0;
-                    }
-                    if (index >= count) {
-                        index = count - 1;
-                    }
-                    std::nth_element(
-                        values.begin(), values.begin() + static_cast<std::ptrdiff_t>(index),
-                        values.end());
-                    delayNs = values[index];
-                }
-                delayNs = std::clamp<int64_t>(delayNs, 0, maxDelayNs);
-                if (delayNs != ctx.pacingJitterDelayNs) {
-                    LOGI("stage3.3d: dynamic pacing delay %.2f -> %.2fms "
-                         "(window=%ds percentile=%d max=%.2fms samples=%zu)",
-                         static_cast<double>(ctx.pacingJitterDelayNs) / 1e6,
-                         static_cast<double>(delayNs) / 1e6,
-                         windowSec, percentile,
-                         static_cast<double>(maxDelayNs) / 1e6,
-                         ctx.pacingJitterSamples.size());
-                }
-                ctx.pacingJitterDelayNs = delayNs;
-            }
+        jitterConfig.maxDelayMs = std::clamp(
+            g_dynamicJitterMaxDelayMs.load(std::memory_order_acquire), 0, 1000);
+        jitterConfig.extraDelayMs = std::clamp(
+            g_dynamicJitterExtraDelayMs.load(std::memory_order_acquire), 0, 1000);
+        const int64_t prevDelayNs = ctx.pacingJitter.currentDelayNs();
+        const moonlight::jitter::DynamicJitterUpdate update =
+            ctx.pacingJitter.update(arrivalNowNs, inputIntervalNs, jitterConfig);
+        if (update.recomputed && update.delayNs != prevDelayNs) {
+            LOGI("stage3.3d: dynamic pacing delay %.2f -> %.2fms "
+                 "(jitter=%.2fms extra=%dms window=%ds percentile=%d max=%dms samples=%zu)",
+                 static_cast<double>(prevDelayNs) / 1e6,
+                 static_cast<double>(update.delayNs) / 1e6,
+                 static_cast<double>(update.jitterDelayNs) / 1e6,
+                 jitterConfig.extraDelayMs,
+                 jitterConfig.windowSeconds,
+                 jitterConfig.percentile,
+                 jitterConfig.maxDelayMs,
+                 update.sampleCount);
         }
-        pacingDelayNs = std::clamp<int64_t>(
-            ctx.pacingJitterDelayNs, 0, maxDelayNs);
+        pacingDelayNs = update.delayNs;
     } else {
-        ctx.pacingJitterSamples.clear();
-        ctx.pacingJitterLastArrivalNs = 0;
-        ctx.pacingJitterLastComputeNs = 0;
-        ctx.pacingJitterDelayNs = 0;
+        ctx.pacingJitter.reset();
         pacingDelayNs =
             bufferFrames > 0 ? static_cast<int64_t>(bufferFrames) * inputIntervalNs : 0;
     }

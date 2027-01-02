@@ -135,7 +135,28 @@ class PcmPassthroughRenderer(
     }
 
     override fun playDecodedAudio(audioData: ShortArray) {
-        // Unused.
+        // 动态延迟缓冲把原始 PCM 字节流转换为 short 数组后经此路径写入；
+        // 低延迟直通路径仍走 playEncodedAudio(ByteArray)。
+        val t = track ?: return
+        if (audioData.isEmpty()) return
+        try {
+            var offset = 0
+            while (offset < audioData.size) {
+                val written = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    t.write(audioData, offset, audioData.size - offset, AudioTrack.WRITE_BLOCKING)
+                } else {
+                    // The three-argument overload always blocks.
+                    t.write(audioData, offset, audioData.size - offset)
+                }
+                if (written <= 0) {
+                    LimeLog.warning("PcmPassthroughRenderer.write(short) returned $written")
+                    break
+                }
+                offset += written
+            }
+        } catch (e: Exception) {
+            LimeLog.warning("PcmPassthroughRenderer.write(short) failed: ${e.message}")
+        }
     }
 
     override fun playEncodedAudio(audioData: ByteArray, length: Int) {

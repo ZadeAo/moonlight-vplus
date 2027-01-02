@@ -243,6 +243,12 @@ class PreferenceConfiguration internal constructor(val supportsDesktopMouseMode:
     /** AC3 passthrough AudioTrack buffer size in bytes — trade jitter resilience for latency. */
     var audioPassthroughBufferBytes: Int = 16 * 1024
     var useAc3Iec61937: Boolean = false
+    /** 音频抗抖模式：低延迟直通或动态延迟（与插帧共用算法，参数独立）。 */
+    var audioPacingMode: String = AudioPacingSettings.MODE_LOW_LATENCY
+    var audioDynamicWindowSeconds: Int = AudioPacingSettings.DEFAULT_DYNAMIC_WINDOW_S
+    var audioDynamicPercentile: Int = AudioPacingSettings.DEFAULT_DYNAMIC_PERCENTILE
+    var audioDynamicMaxDelayMs: Int = AudioPacingSettings.DEFAULT_DYNAMIC_MAX_DELAY_MS
+    var audioDynamicExtraDelayMs: Int = AudioPacingSettings.DEFAULT_DYNAMIC_EXTRA_DELAY_MS
     var framePacing = 0
     var absoluteMouseMode = false
     var absoluteMouseLockEnabled = false
@@ -1670,6 +1676,11 @@ class PreferenceConfiguration internal constructor(val supportsDesktopMouseMode:
                 "high" -> 32 * 1024
                 else -> 16 * 1024
             }
+            config.audioPacingMode = AudioPacingSettings.pacingMode(prefs)
+            config.audioDynamicWindowSeconds = AudioPacingSettings.dynamicWindowSeconds(prefs)
+            config.audioDynamicPercentile = AudioPacingSettings.dynamicPercentile(prefs)
+            config.audioDynamicMaxDelayMs = AudioPacingSettings.dynamicMaxDelayMs(prefs)
+            config.audioDynamicExtraDelayMs = AudioPacingSettings.dynamicExtraDelayMs(prefs)
 
             config.videoFormat = getVideoFormatValue(prefs)
             config.decoderInputBufferMode = DecoderInputBufferMode.fromPreferenceValue(

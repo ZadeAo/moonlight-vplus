@@ -4045,6 +4045,10 @@ class StreamSettings : ThemedAppCompatActivity() {
                 isFrayxel && dynamicPacing
             )
             updateRuntimeVisibility(
+                findPreference(FramegenSettings.PREF_DYNAMIC_EXTRA_DELAY_MS),
+                isFrayxel && dynamicPacing
+            )
+            updateRuntimeVisibility(
                 findPreference("pref_framegen_pick_lossless_dll"),
                 !isFrayxel
             )
@@ -4121,6 +4125,10 @@ class StreamSettings : ThemedAppCompatActivity() {
                     )
                     updateRuntimeVisibility(
                         findPreference(FramegenSettings.PREF_DYNAMIC_MAX_DELAY_MS),
+                        isFrayxel && dynamic
+                    )
+                    updateRuntimeVisibility(
+                        findPreference(FramegenSettings.PREF_DYNAMIC_EXTRA_DELAY_MS),
                         isFrayxel && dynamic
                     )
                     true
@@ -4373,7 +4381,9 @@ class StreamSettings : ThemedAppCompatActivity() {
                 val fixed = findPreference<ListPreference>("list_fec_mode")?.value == "fixed"
                 updateRuntimeVisibility(findPreference("seekbar_fec_percentage"), fixed)
             }
-            if (changedKey == null || changedKey == "checkbox_enable_audio_passthrough") {
+            if (changedKey == null || changedKey == "checkbox_enable_audio_passthrough" ||
+                changedKey == AudioPacingSettings.PREF_PACING_MODE
+            ) {
                 updateAudioPipelineVisibility()
             }
             if (changedKey == null || changedKey == "checkbox_stretch_video") {
@@ -4636,6 +4646,26 @@ class StreamSettings : ThemedAppCompatActivity() {
             spatializer?.setSummary(
                 if (passthrough.isChecked) R.string.summary_checkbox_enable_spatializer_passthrough
                 else R.string.summary_checkbox_enable_spatializer
+            )
+
+            val prefs = preferenceManager.sharedPreferences
+                ?: PreferenceManager.getDefaultSharedPreferences(requireContext())
+            val audioDynamic = AudioPacingSettings.isDynamicPacing(prefs)
+            updateRuntimeVisibility(
+                findPreference(AudioPacingSettings.PREF_DYNAMIC_WINDOW_S),
+                audioDynamic
+            )
+            updateRuntimeVisibility(
+                findPreference(AudioPacingSettings.PREF_DYNAMIC_PERCENTILE),
+                audioDynamic
+            )
+            updateRuntimeVisibility(
+                findPreference(AudioPacingSettings.PREF_DYNAMIC_MAX_DELAY_MS),
+                audioDynamic
+            )
+            updateRuntimeVisibility(
+                findPreference(AudioPacingSettings.PREF_DYNAMIC_EXTRA_DELAY_MS),
+                audioDynamic
             )
         }
 

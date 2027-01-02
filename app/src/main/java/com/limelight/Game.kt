@@ -3644,7 +3644,8 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
             config.pacingMode,
             config.dynamicWindowSeconds,
             config.dynamicPercentile,
-            config.dynamicMaxDelayMs
+            config.dynamicMaxDelayMs,
+            config.dynamicExtraDelayMs
         )
         FramegenInterceptor.configureInputJitterBuffer(config.inputJitterBufferFrames)
         FramegenInterceptor.configureTuning(
@@ -3758,6 +3759,11 @@ class Game : ThemedComponentActivity(), SurfaceHolder.Callback,
                 enableSpatializer = prefConfig.enableSpatializer,
                 passthroughBufferBytes = prefConfig.audioPassthroughBufferBytes,
                 useAc3Iec61937 = prefConfig.useAc3Iec61937,
+                audioPacingMode = prefConfig.audioPacingMode,
+                audioDynamicWindowSeconds = prefConfig.audioDynamicWindowSeconds,
+                audioDynamicPercentile = prefConfig.audioDynamicPercentile,
+                audioDynamicMaxDelayMs = prefConfig.audioDynamicMaxDelayMs,
+                audioDynamicExtraDelayMs = prefConfig.audioDynamicExtraDelayMs,
                 enableSystemAudioHaptics = enableSystemAudioHaptics,
                 onSystemAudioHapticsActiveChanged = { active ->
                     audioVibrationService?.setSystemAudioCoupledDeviceActive(active)
